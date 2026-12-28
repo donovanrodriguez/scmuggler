@@ -22,7 +22,7 @@
       "end_time": 1,
       "start_time": 1,
       "resource_ids": [
-        "example-resource-ids"
+        "00000000-0000-4000-8000-000000001ccc"
       ],
       "sub_resource_type": "spoke",
       "resource_type": "site",

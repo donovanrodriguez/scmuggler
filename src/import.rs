@@ -496,6 +496,8 @@ fn snapshot_lacks(why: &diff::Why) -> bool {
         | Why::SnippetCollectionsNotExported(side, ..)
         | Why::TenantNotExported(side)
         | Why::TenantApiNotExported(side) => *side == Which::B,
+        // Shown: a new export brings these objects over.
+        Why::TenantOlderForm(_) => false,
         _ => false,
     }
 }
@@ -5521,7 +5523,54 @@ fn plan_tenant_api(
             .iter()
             .map(|ch| (depths.get(ch.name).copied().unwrap_or(0), *ch))
             .collect();
-        order.sort_by_key(|(depth, ch)| (*depth, ch.name));
+        let later = |ch: &TenantChange| {
+            let flagged = |key| ch.wanted.and_then(|v| v.get(key)) == Some(&Value::Bool(true));
+            c.first.is_some_and(|key| !flagged(key))
+        };
+        // An object that names others of its own collection comes after
+        // them, at any depth. A loop ends the walk; the checks below leave
+        // what it cannot order out.
+        let mut own: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for ch in mine.iter().filter(|_| c.parent_key.is_none()) {
+            let named = ch.wanted.map(|v| c.referenced(v)).unwrap_or_default();
+            let names = named.into_iter().flat_map(|(r, name)| r.points(name));
+            let names: Vec<&str> = names
+                .filter(|(to, name)| *to == c.name && *name != ch.name)
+                .map(|(_, name)| name)
+                .collect();
+            if !names.is_empty() {
+                own.insert(ch.name, names);
+            }
+        }
+        let mut own_depth: BTreeMap<&str, usize> = BTreeMap::new();
+        for _ in 0..own.len() {
+            let mut moved = false;
+            for (name, named) in &own {
+                let below = named.iter().map(|n| own_depth.get(n).copied().unwrap_or(0));
+                let depth = 1 + below.max().unwrap_or(0);
+                if depth <= own.len() && own_depth.get(name) != Some(&depth) {
+                    own_depth.insert(name, depth);
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        // One that takes a member another object gives up comes after it.
+        let gains = |ch: &TenantChange| {
+            let Some((key, current)) = c.exclusive.zip(ch.current) else {
+                return false;
+            };
+            let had = strings(current.get(key));
+            strings(ch.wanted.and_then(|v| v.get(key)))
+                .iter()
+                .any(|m| !had.contains(m))
+        };
+        order.sort_by_key(|(depth, ch)| {
+            let own = own_depth.get(ch.name).copied().unwrap_or(0);
+            (*depth, gains(ch), later(ch), own, ch.name)
+        });
         mine = order.into_iter().map(|(_, ch)| ch).collect();
         let mut planned_folders: BTreeSet<String> = BTreeSet::new();
         let mut planned_snippets: BTreeSet<String> = BTreeSet::new();
@@ -5742,14 +5791,21 @@ fn plan_tenant_api(
                 new.applies(wanted) && change.current.is_none_or(|current| new.applies(current))
             });
             let creates = change.kind == Kind::Create;
-            let blocks = |v: &Value| match (both_use, creates) {
-                (true, _) => c.secret_blocks(v, creates),
-                // A `null` of a new object is a secret it does not use,
-                // unless the collection is known to list a secret it
-                // holds as `null` (the one with `new_secret`).
-                (false, true) if c.new_secret.is_none() => c.new_object_lacks_secret(v),
-                (false, true) => c.has_secret_but_plain(v),
-                (false, false) => c.has_secret_but_plain(v),
+            let blocks = |v: &Value| {
+                (match (both_use, creates) {
+                    (true, _) => c.secret_blocks(v, creates),
+                    // A `null` of a new object is a secret it does not use,
+                    // unless the collection is known to list a secret it
+                    // holds as `null` (the one with `new_secret`).
+                    (false, true) if c.new_secret.is_none() => c.new_object_lacks_secret(v),
+                    (false, true) => c.has_secret_but_plain(v),
+                    // An update of an object that is read right before it is
+                    // sent (`body_etag`) puts back a `null` the API listed.
+                    (false, false) if c.new_secret.is_none() && c.body_etag.is_some() => {
+                        c.new_object_lacks_secret(v)
+                    }
+                    (false, false) => c.has_secret_but_plain(v),
+                }) || c.holds_never_kept(v)
             };
             // A secret the snapshot holds only as the placeholder comes
             // from the file of missing secrets, by its place. A place
@@ -5799,14 +5855,21 @@ fn plan_tenant_api(
             // A new object goes out with `null` where the API listed no
             // secret. The API also lists `null` for a secret it hides, so
             // the plan says that such a field is not carried.
-            if creates && !both_use && c.new_secret.is_none() {
+            if !both_use && c.new_secret.is_none() {
                 let nulls = std::cell::Cell::new(0usize);
                 snapshot::has_secret_value_where(wanted_given, c.secrets, &|at| {
                     nulls.set(nulls.get() + usize::from(matches!(at, Value::Null)));
                     false
                 });
                 let nulls = nulls.get();
-                if nulls > 0 {
+                if nulls > 0 && !creates {
+                    notes.push(format!(
+                        "{label}: the API lists `null` at {nulls} secret field(s) of it, also \
+                         for a secret it does not give out, and the update sends that back; if \
+                         it uses one, check it after applying (the update stays planned)"
+                    ));
+                }
+                if nulls > 0 && creates {
                     notes.push(format!(
                         "{label}: the snapshot holds no value at {nulls} secret field(s) of it \
                          (the API lists `null` there, also for a secret it does not give out), \
@@ -5909,7 +5972,7 @@ fn plan_tenant_api(
                 continue;
             }
             let update = change.kind == Kind::Update || viewed.is_some();
-            let mut body = c.sent_for(update, &c.canonical_one(wanted.clone()));
+            let mut body = c.sent_for(update, &c.sendable_one(wanted.clone()));
             // A view that holds nothing says nothing the new object lacks.
             let nothing = |v: &Value| match v {
                 Value::Null => true,
@@ -5935,6 +5998,19 @@ fn plan_tenant_api(
                     }
                 }
             }
+            if let Err(why) = c.upload_text(wanted) {
+                notes.push(format!("{label}: {why}; not planned"));
+                continue;
+            }
+            // Where the tenant sends something is hidden like a secret, so
+            // the plan names the host.
+            for host in hosts_at(c, wanted_given) {
+                notes.push(format!(
+                    "{label}: this {verb} sends to the host `{}` (its URL can hold a credential \
+                     and is not shown); check it before applying (the {verb} stays planned)",
+                    printable(&host)
+                ));
+            }
             if let Err(why) = c.write_body(wanted, &|_, _| Some((String::new(), None))) {
                 notes.push(format!(
                     "{label}: a write request cannot carry this object ({why}); not planned"
@@ -5958,7 +6034,7 @@ fn plan_tenant_api(
             // A reference that needs the id of an object this plan creates
             // can be filled only when the answer to that create gives the id.
             let unanswered = c.referenced(wanted).into_iter().find(|(reference, name)| {
-                reference.targets().any(|to| {
+                reference.points(name).into_iter().any(|(to, name)| {
                     let target = api.collection(to);
                     to != c.name
                         && holds(to, name, &after)
@@ -5979,7 +6055,8 @@ fn plan_tenant_api(
             // A name that two of the collections a reference can point
             // into hold does not say which object is meant.
             let twice = c.referenced(wanted).into_iter().find(|(reference, name)| {
-                let homes = reference.targets().filter(|to| holds(to, name, &after));
+                let points = reference.points(name);
+                let homes = points.iter().filter(|(to, name)| holds(to, name, &after));
                 homes.count() > 1
             });
             if let Some((reference, name)) = twice {
@@ -5997,15 +6074,24 @@ fn plan_tenant_api(
                 continue;
             }
             let missing = c.referenced(wanted).into_iter().find(|(reference, name)| {
-                // An object that names one of its own collection is ordered
-                // by `parent_key`.
-                if reference.to == c.name {
+                // The parent of a folder has a check of its own below.
+                if reference.to == c.name && c.parent_key.is_some() {
                     return false;
                 }
-                let home = reference.targets().find(|to| holds(to, name, &after));
+                // `names` holds what the tenant has and what this plan
+                // wrote so far of the object's own collection.
+                let home =
+                    reference
+                        .points(name)
+                        .into_iter()
+                        .find(|(to, name)| match *to == c.name {
+                            true => names.contains(*name),
+                            false => holds(to, name, &after),
+                        });
                 match home {
-                    None => true,
-                    Some(to) => in_tenant(to, name) && !usable_in(api, ids, to, name),
+                    // An id no listing had goes back to its own tenant.
+                    None => !(same_tenant && scope::looks_listed(name)),
+                    Some((to, name)) => in_tenant(to, name) && !usable_in(api, ids, to, name),
                 }
             });
             if let Some((reference, name)) = missing {
@@ -6036,12 +6122,12 @@ fn plan_tenant_api(
             let mut before = None;
             let said = notes.len();
             if let (Kind::Update, Some(current)) = (change.kind, change.current) {
-                let old = c.sent_for(true, &c.canonical_one(current.clone()));
+                let old = c.sent_for(true, &c.sendable_one(current.clone()));
                 // A value the update request marks read-only inside a key
                 // it sends: the update would carry the changed value.
                 let fixed = c.fixed_differences(
-                    &c.canonical_one(wanted.clone()),
-                    &c.canonical_one(current.clone()),
+                    &c.sendable_one(wanted.clone()),
+                    &c.sendable_one(current.clone()),
                 );
                 if !fixed.is_empty() {
                     notes.push(format!(
@@ -6075,8 +6161,8 @@ fn plan_tenant_api(
                 // A key a create sends and an update does not cannot be
                 // changed on an object that exists.
                 if let Some(changeable) = c.update_sends {
-                    let created = c.sent(&c.canonical_one(wanted.clone()));
-                    let existing = c.sent(&c.canonical_one(current.clone()));
+                    let created = c.sent(&c.sendable_one(wanted.clone()));
+                    let existing = c.sent(&c.sendable_one(current.clone()));
                     let keys: BTreeSet<&String> = [&created, &existing]
                         .into_iter()
                         .filter_map(Value::as_object)
@@ -6164,7 +6250,7 @@ fn plan_tenant_api(
                             }
                         }
                     }
-                    let sendable = c.sent_for(true, &c.canonical_one(wanted.clone()));
+                    let sendable = c.sent_for(true, &c.sendable_one(wanted.clone()));
                     for (key, value) in sendable.as_object().into_iter().flatten() {
                         if !allowed.contains(&key.as_str()) && old.get(key) != Some(value) {
                             kept.push(key);
@@ -6347,7 +6433,9 @@ fn plan_tenant_api(
         .filter(|ch| ch.kind == Kind::Delete && ch.c.view_of.is_none())
         .filter(|ch| {
             !ch.c.deletes
-                || ch.current.is_some_and(|v| ch.c.is_locked(v))
+                || ch
+                    .current
+                    .is_some_and(|v| ch.c.is_locked(v) || ch.c.stands(v))
                 || held_back(ch.c, ch.name).is_some()
                 || !ch.c.name_ok(ch.name)
         })
@@ -6404,7 +6492,10 @@ fn plan_tenant_api(
                 ));
                 continue;
             }
-            if change.current.is_some_and(|v| c.is_locked(v)) {
+            if change
+                .current
+                .is_some_and(|v| c.is_locked(v) || c.stands(v))
+            {
                 notes.push(format!(
                     "{label}: in the tenant and not in {}; a predefined or default {}, which \
                      scmuggler never deletes, so it is left alone",
@@ -6473,7 +6564,7 @@ fn plan_tenant_api(
                     let by_ref = referrer
                         .referenced(v)
                         .iter()
-                        .any(|(r, n)| r.names(c.name) && *n == change.name);
+                        .any(|(r, n)| r.points(n).contains(&(c.name, change.name)));
                     let by_name = referrer
                         .named(v)
                         .iter()
@@ -6636,7 +6727,7 @@ fn plan_tenant_api(
         let (true, Some(_), Some(current)) = (c.blocks_deletes, c.view_of, change.current) else {
             continue;
         };
-        let old = c.sent_for(true, &c.canonical_one(current.clone()));
+        let old = c.sent_for(true, &c.sendable_one(current.clone()));
         let gone = |r: &'static scope::IdRef, name: &str| {
             r.targets()
                 .any(|t| planned.contains(&(t, name.to_string())))
@@ -6668,6 +6759,30 @@ fn plan_tenant_api(
     }
     plan.deletes.splice(first_delete..first_delete, releases);
     Ok(())
+}
+
+/// `body` of a tenant-level write with every value at a secret path in a
+/// form that is printed masked, a number or a flag included.
+fn covered(at: &Target, body: &Value) -> Value {
+    let tenant = at.tenant.as_ref();
+    let c = tenant.and_then(|t| scope::api(t.api)?.collection(at.collection));
+    match c {
+        Some(c) => snapshot::disguised(body, c.secrets),
+        None => body.clone(),
+    }
+}
+
+/// The hosts of the URLs that `v` holds at a `not_given` path: they are
+/// hidden like secrets, and where they point decides what a write does.
+fn hosts_at(c: &TenantCollection, v: &Value) -> BTreeSet<String> {
+    let mut hosts = BTreeSet::new();
+    snapshot::each_secret_mut(&mut v.clone(), c.not_given, &[], &mut |_, value| {
+        if let Some(url) = snapshot::plain_text(value) {
+            hosts.insert(scope::url_host(&url).to_string());
+        }
+        None
+    });
+    hosts
 }
 
 /// The note for a list of names that differs in a locked object.
@@ -6856,7 +6971,10 @@ pub fn render(plan: &Plan) -> String {
                     folder_place(at),
                     reduced.unwrap_or_default()
                 ));
-                out.push_str(&indented(&yaml::emit(&snapshot::masked(body)), "+"));
+                out.push_str(&indented(
+                    &yaml::emit(&snapshot::masked(&covered(at, body))),
+                    "+",
+                ));
             }
             Op::Complete {
                 at,
@@ -6880,7 +6998,7 @@ pub fn render(plan: &Plan) -> String {
             } => {
                 counts[1] += 1;
                 out.push_str(&format!("update {label}{}\n", folder_place(at)));
-                let (before, body) = snapshot::shown_pair(before, body);
+                let (before, body) = snapshot::shown_pair(&covered(at, before), &covered(at, body));
                 let text =
                     linediff::unified(&yaml::emit(&before), &yaml::emit(&body), CONTEXT_LINES);
                 out.push_str(&indented(&text, ""));
@@ -7310,6 +7428,45 @@ fn send_tenant(
             let body = c
                 .write_body(body, &|collection, name| lookup(known, collection, name))
                 .map_err(ClientError::BadArgument)?;
+            // The server may have made an object of this name together with
+            // the one it belongs to: then that one is changed.
+            if c.server_made {
+                let flagged = |v: &Value| {
+                    c.first
+                        .is_some_and(|key| v.get(key) == Some(&Value::Bool(true)))
+                };
+                let listed = client.list_tenant_in(api, c, parent)?;
+                let same_flag = flagged(&body)
+                    .then(|| listed.iter().find(|v| flagged(v)).cloned())
+                    .flatten();
+                let same_name = listed.into_iter().find(|v| {
+                    let mut v = v.clone();
+                    if let (Some(within), Some(name), Some(fields)) =
+                        (c.within, &tenant.within, v.as_object_mut())
+                    {
+                        fields.insert(within.key.to_string(), Value::from(name.as_str()));
+                    }
+                    c.key_of(&v).as_deref() == Some(at.name.as_str())
+                });
+                // The default one is that one under any name.
+                if let Some(made) = same_name.or(same_flag) {
+                    if c.is_locked(&made) {
+                        return Err(ClientError::BadArgument(format!(
+                            "the tenant has a predefined or default {} of this name, which \
+                             scmuggler never changes",
+                            c.noun
+                        )));
+                    }
+                    let id = made
+                        .get(c.id_key)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let body = c.sent_for(true, &body);
+                    client.tenant_update_in(api, c, parent, id, &at.name, &body)?;
+                    record(known, &made);
+                    return Ok(());
+                }
+            }
             if let Some(stored) = client.tenant_create_in(api, c, parent, &body)? {
                 record(known, &stored);
             }
@@ -7917,10 +8074,12 @@ pub fn run_saving(
         .with_context(|| format!("read tenant {}", printable(tenant_name)))?;
     let ids = std::mem::take(&mut pulled.ids);
     let tree = std::mem::take(&mut pulled.tree);
+    let tenant_secrets = pulled.manifest.tenant_secrets && snap.manifest().tenant_secrets;
     let mut live = Snapshot::pulled(&format!("tenant:{tenant_name}"), pulled)
         .asked_for_folders(!wanted.is_empty())
         .secrets_as(keeps_secrets)
-        .tenant_secrets_as(false);
+        .tenant_secrets_as(false)
+        .tenant_secrets_sent(tenant_secrets);
     // A tenant stores another tenant's stored secret as the literal
     // secret, or refuses it (seen live), so such a secret is never sent:
     // both sides hand it out as the placeholder, and the snapshot side
@@ -7942,6 +8101,7 @@ pub fn run_saving(
     let snap = snap
         .with_config_names(&listed_names(&renames, live.manifest()))?
         .tenant_secrets_as(false)
+        .tenant_secrets_sent(tenant_secrets)
         .with_missing_secrets(given.clone());
     // A target given by its config name is defined under its listed name.
     let listed: Vec<(String, String)> = renames
@@ -27785,6 +27945,511 @@ mod tests {
         }
     }
 
+    /// Bug review of item 71. Each test fails as long as the finding it
+    /// names stands.
+    mod rev71_bug {
+        use super::item_26::{lab, lab_of, set, Edit};
+        use super::*;
+
+        const TOP: &str = "00000000-0000-4000-8000-0000000071";
+
+        fn exported(
+            base: &Scratch,
+            api: &'static str,
+            edits: &[Edit],
+            tsg: &str,
+        ) -> std::path::PathBuf {
+            let dir = base.join("snap");
+            let (exporter, _) = lab_of(api, edits, tsg);
+            let mut exporter = exporter.with_region(Some("de".to_string()));
+            export::export(&mut exporter, tsg, &dir, &[]).unwrap();
+            dir
+        }
+
+        fn clear(name: &'static str) -> Edit {
+            (name, Box::new(|items| items.clear()))
+        }
+
+        /// The write requests an apply sent: method, URL, and body text.
+        fn sent(t: &FakeTransport, api: &'static str) -> Vec<(Method, String, String)> {
+            t.api_requests(api)
+                .iter()
+                .filter(|r| r.method != Method::Get)
+                .map(|r| {
+                    let body = String::from_utf8_lossy(&r.body).into_owned();
+                    (r.method, r.url.clone(), body)
+                })
+                .collect()
+        }
+
+        /// Replaces text in a snapshot file, as a file of an older version
+        /// would have it.
+        fn rewrite(snap: &Path, file: &str, from: &str, to: &str) {
+            let path = snap.join("tenant").join(file);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(from), "`{from}` is not in\n{text}");
+            std::fs::write(&path, text.replace(from, to)).unwrap();
+        }
+
+        /// Marks a snapshot as written by the version before item 71, whose
+        /// files these tests give the older form.
+        fn older(snap: &Path) {
+            let path = snap.join("manifest.yaml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let now = format!("tool_version: \"{}\"", env!("CARGO_PKG_VERSION"));
+            assert!(text.contains(&now), "{text}");
+            std::fs::write(&path, text.replace(&now, "tool_version: \"0.2.0\"")).unwrap();
+        }
+
+        fn shown(result: &Result<()>) -> String {
+            match result {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("{e:#}"),
+            }
+        }
+
+        /// The fixture lists the FQDNs as texts and the upload reads them
+        /// under `fqdn`, so the file that is sent is empty.
+        #[test]
+        fn rev71_bug_fqdns_listed_as_texts_are_uploaded() {
+            let base = Scratch::new("rev71-bug-fqdn-texts");
+            let snap = exported(&base, "adns", &[], "tsg-src");
+            let gone = vec![
+                clear("custom-fqdns"),
+                clear("profiles"),
+                clear("connection-sources"),
+                clear("connection-source-subnets"),
+            ];
+            let (importer, t) = lab("adns", &gone);
+            for id in ["1", "2", "3"] {
+                let id = format!("{TOP}0{id}");
+                t.respond_api(
+                    "adns",
+                    201,
+                    &format!(r#"{{"data": {{"id": "{id}"}}, "item": {{"id": "{id}"}}}}"#),
+                );
+            }
+            let (_, out, _) = run_with(&snap, &[], true, Some(importer));
+            let form = sent(&t, "adns")
+                .into_iter()
+                .find(|(_, url, _)| url.ends_with("/custom-fqdns"))
+                .unwrap_or_else(|| panic!("no upload\n{out}"))
+                .2;
+            assert!(form.contains("a.example.com\nb.example.com\n"), "{form}");
+        }
+
+        /// An export that could not read every page keeps a part of the
+        /// list next to its total. An import must not replace the whole
+        /// list of the tenant with that part.
+        #[test]
+        fn rev71_bug_a_partly_read_fqdn_list_is_not_uploaded() {
+            let base = Scratch::new("rev71-bug-fqdn-part");
+            let snap = exported(&base, "adns", &[], "tsg-src");
+            rewrite(&snap, "adns/custom-fqdns.yaml", "total: 2", "total: 5000");
+            let (importer, _) = lab("adns", &[]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(
+                !out.contains("update tenant adns/custom-fqdns/example-fqdns\n"),
+                "2 of 5000 FQDNs would replace the tenant's list: {}\n{out}",
+                shown(&result)
+            );
+        }
+
+        /// A snapshot from before item 71 holds the name of a CA
+        /// certificate alone.
+        #[test]
+        fn rev71_bug_a_ca_certificate_without_its_text_is_not_uploaded() {
+            let base = Scratch::new("rev71-bug-ca");
+            let snap = exported(&base, "adns", &[], "tsg-src");
+            std::fs::write(
+                snap.join("tenant/adns/ca-certs.yaml"),
+                "- name: example-ca\n",
+            )
+            .unwrap();
+            let gone = vec![clear("ca-certs"), clear("edls")];
+            let (importer, _) = lab("adns", &gone);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(
+                !out.contains("create tenant adns/ca-certs/example-ca\n"),
+                "an empty file would be uploaded: {}\n{out}",
+                shown(&result)
+            );
+        }
+
+        /// `a-outer` names `b-inner`, which names the profile the tenant
+        /// has: both name one of their own collection, and the name decides.
+        #[test]
+        fn rev71_bug_a_chain_of_data_profiles_is_written_from_its_end() {
+            let base = Scratch::new("rev71-bug-chain");
+            let chain: Vec<Edit> = vec![(
+                "data-profiles",
+                Box::new(|items| {
+                    for (name, id, of) in [("a-outer", "2003", 2002u64), ("b-inner", "2002", 2001)]
+                    {
+                        let mut item = items[0].clone();
+                        set(&mut item, "name", json!(name));
+                        set(&mut item, "id", json!(id));
+                        set(
+                            &mut item,
+                            "detection_rules",
+                            json!([{"rule_type": "multi_profile",
+                                "multi_profile": {"data_profile_ids": [of]}}]),
+                        );
+                        items.push(item);
+                    }
+                }),
+            )];
+            let snap = exported(&base, "dlp", &chain, "tsg-src");
+            let (importer, _) = lab("dlp", &[]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{}", shown(&result));
+            let at = |name: &str| {
+                out.find(&format!("create tenant dlp/data-profiles/{name}\n"))
+                    .unwrap_or_else(|| panic!("no create of {name}\n{out}"))
+            };
+            assert!(at("b-inner") < at("a-outer"), "{out}");
+        }
+
+        /// The profile of profiles names a profile this plan does not
+        /// create and the tenant does not have.
+        #[test]
+        fn rev71_bug_a_data_profile_that_names_a_missing_profile_is_not_planned() {
+            let base = Scratch::new("rev71-bug-own-missing");
+            let two: Vec<Edit> = vec![(
+                "data-profiles",
+                Box::new(|items| {
+                    let mut combo = items[0].clone();
+                    set(&mut items[0], "type", json!("predefined"));
+                    set(&mut combo, "name", json!("combo"));
+                    set(&mut combo, "id", json!("2002"));
+                    set(
+                        &mut combo,
+                        "detection_rules",
+                        json!([{"rule_type": "multi_profile",
+                            "multi_profile": {"data_profile_ids": [2001]}}]),
+                    );
+                    items.push(combo);
+                }),
+            )];
+            let snap = exported(&base, "dlp", &two, "tsg-src");
+            let gone = vec![
+                clear("data-profiles"),
+                clear("data-filtering-profiles"),
+                clear("endpoint-policies"),
+            ];
+            let (importer, _) = lab("dlp", &gone);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(
+                !out.contains("create tenant dlp/data-profiles/combo\n"),
+                "the apply stops at this create: {}\n{out}",
+                shown(&result)
+            );
+        }
+
+        /// A snapshot of the same tenant from before item 71 holds the id
+        /// of a data profile as a number.
+        #[test]
+        fn rev71_bug_a_number_an_older_snapshot_holds_does_not_stop_an_apply() {
+            let base = Scratch::new("rev71-bug-old-number");
+            let snap = exported(&base, "dlp", &[], "tsg-lab");
+            rewrite(
+                &snap,
+                "dlp/data-filtering-profiles.yaml",
+                "data_profile_id: example-profile",
+                "data_profile_id: 2001",
+            );
+            let (importer, t) = lab("dlp", &[]);
+            t.respond_api("dlp", 200, r#"{"id": "3001", "name": "example-profile"}"#);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{}\n{out}", shown(&result));
+        }
+
+        /// The key `source_interface` inside `ipv4_config` is left out of
+        /// a snapshot. An update sends `ipv4_config` whole, so the relay
+        /// of the tenant loses it.
+        #[test]
+        fn rev71_bug_an_update_keeps_what_a_snapshot_leaves_out_inside_a_key() {
+            let base = Scratch::new("rev71-bug-nested");
+            let other: Vec<Edit> = vec![(
+                "site-lannetworks",
+                Box::new(|items| set(&mut items[0], "description", json!("changed"))),
+            )];
+            let snap = exported(&base, "sdwan", &other, "tsg-lab");
+            let (importer, t) = lab("sdwan", &[]);
+            let listed =
+                crate::json::parse(crate::scope::fixtures::body("sdwan", "site-lannetworks"))
+                    .unwrap()["items"][0]
+                    .to_string();
+            t.respond_api("sdwan", 200, &listed)
+                .respond_api("sdwan", 200, &listed);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{}\n{out}", shown(&result));
+            let sent = sent(&t, "sdwan");
+            assert_eq!(sent.len(), 1, "{sent:?}\n{out}");
+            assert!(
+                sent[0].2.contains("example-source-interface") || out.contains("source_interface"),
+                "the update drops the source interface of the relay without a word: {}",
+                sent[0].2
+            );
+        }
+
+        /// A snapshot of item 28 has no `remote_id` and `circuit_id`; the
+        /// import of it must not take them from the tenant.
+        #[test]
+        fn rev71_bug_an_older_snapshot_does_not_remove_relay_ids() {
+            let base = Scratch::new("rev71-bug-old-relay");
+            let snap = exported(&base, "sdwan", &[], "tsg-lab");
+            older(&snap);
+            let path = snap.join("tenant/sdwan/site-lannetworks.yaml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let old: Vec<&str> = text
+                .lines()
+                .filter(|l| !l.contains("remote_id:") && !l.contains("circuit_id:"))
+                .collect();
+            std::fs::write(&path, old.join("\n") + "\n").unwrap();
+            let (importer, _) = lab("sdwan", &[]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{}", shown(&result));
+            assert!(
+                !out.contains("update tenant sdwan/site-lannetworks/"),
+                "{out}"
+            );
+        }
+
+        /// A snapshot of item 28 has no `static_mappings`. The update that
+        /// is planned shows their removal, the request keeps them, and the
+        /// next run plans the same update again.
+        #[test]
+        fn rev71_bug_a_key_an_older_snapshot_lacks_plans_no_endless_update() {
+            let base = Scratch::new("rev71-bug-old-key");
+            let snap = exported(&base, "sdwan", &[], "tsg-lab");
+            older(&snap);
+            let path = snap.join("tenant/sdwan/site-dhcpservers.yaml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut items = crate::yaml::parse(&text).unwrap();
+            let Value::Array(list) = &mut items else {
+                panic!("no list")
+            };
+            let gone = list[0].as_object_mut().unwrap().remove("static_mappings");
+            assert!(gone.is_some(), "{text}");
+            std::fs::write(&path, crate::yaml::emit(&items)).unwrap();
+            let (importer, _) = lab("sdwan", &[]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{}", shown(&result));
+            assert!(
+                !out.contains("update tenant sdwan/site-dhcpservers/"),
+                "{out}"
+            );
+        }
+
+        /// A snapshot of item 28 has no `resource_ids`, and a rule without
+        /// them applies to every resource.
+        #[test]
+        fn rev71_bug_an_older_event_rule_is_not_created_for_every_resource() {
+            let base = Scratch::new("rev71-bug-old-event");
+            let snap = exported(&base, "sdwan", &[], "tsg-src");
+            older(&snap);
+            let path = snap.join("tenant/sdwan/eventcorrelationpolicyrules.yaml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains("  resource_ids:\n    - example-sites\n"),
+                "{text}"
+            );
+            std::fs::write(
+                &path,
+                text.replace("  resource_ids:\n    - example-sites\n", ""),
+            )
+            .unwrap();
+            let gone = vec![
+                clear("eventcorrelationpolicyrules"),
+                (
+                    "eventcorrelationpolicyset-order",
+                    Box::new(|items: &mut Vec<Value>| {
+                        set(&mut items[0], "policyrule_order", json!([]))
+                    }) as Box<dyn Fn(&mut Vec<Value>)>,
+                ),
+            ];
+            let (importer, _) = lab("sdwan", &gone);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{}", shown(&result));
+            assert!(
+                !out.contains("create tenant sdwan/eventcorrelationpolicyrules/")
+                    || out.contains("resource_ids"),
+                "nothing says that the limit to a site is lost:\n{out}"
+            );
+        }
+
+        /// The one enterprise prefix set has no name; `settings` is the
+        /// name scmuggler gives it.
+        #[test]
+        fn rev71_bug_the_made_up_name_of_the_prefix_set_is_not_sent() {
+            let base = Scratch::new("rev71-bug-prefixset");
+            let other: Vec<Edit> = vec![(
+                "enterpriseprefixset",
+                Box::new(|items| {
+                    set(
+                        &mut items[0],
+                        "ipv4_enterprise_prefixes",
+                        json!(["10.0.0.0/8"]),
+                    )
+                }),
+            )];
+            let snap = exported(&base, "sdwan", &other, "tsg-lab");
+            let (importer, t) = lab("sdwan", &[]);
+            let stored = crate::scope::fixtures::body("sdwan", "enterpriseprefixset");
+            t.respond_api("sdwan", 200, stored)
+                .respond_api("sdwan", 200, stored);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{}\n{out}", shown(&result));
+            let sent = sent(&t, "sdwan");
+            assert_eq!(sent.len(), 1, "{sent:?}\n{out}");
+            let body = crate::json::parse(&sent[0].2).unwrap();
+            assert_eq!(body["name"], Value::Null, "{}", sent[0].2);
+        }
+
+        /// An id inside the rules of a custom application is an id of the
+        /// source tenant like any other.
+        #[test]
+        fn rev71_bug_ids_in_the_rules_of_a_custom_application_stay_home() {
+            let base = Scratch::new("rev71-bug-app-ids");
+            let filters =
+                crate::json::parse(crate::scope::fixtures::body("sdwan", "globalprefixfilters"))
+                    .unwrap();
+            let id = filters["items"][0]["id"].as_str().unwrap().to_string();
+            let source = id.clone();
+            let app: Vec<Edit> = vec![(
+                "appdefs-custom",
+                Box::new(move |items| {
+                    set(&mut items[0], "p_parent_id", Value::Null);
+                    set(
+                        &mut items[0],
+                        "ip_rules",
+                        json!([{"protocol": "tcp", "dest_filters": [(source.as_str())]}]),
+                    );
+                }),
+            )];
+            let snap = exported(&base, "sdwan", &app, "tsg-src");
+            let other: Vec<Edit> = vec![(
+                "appdefs-custom",
+                Box::new(|items| {
+                    items.remove(0);
+                }),
+            )];
+            let (importer, _) = lab("sdwan", &other);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            let planned = out
+                .split("\ncreate ")
+                .find(|op| op.contains("tenant sdwan/appdefs-custom/example-appdefs-custom\n"))
+                .unwrap_or_default();
+            assert!(
+                !planned.contains(&id),
+                "the id {id} of tsg-src goes into tsg-lab: {}\n{planned}",
+                shown(&result)
+            );
+        }
+
+        fn clusters(default: &'static [&'static str], own: &'static [&'static str]) -> Vec<Edit> {
+            let ids = |names: &[&str]| -> Value {
+                let ids = names.iter().map(|n| Value::from(format!("{TOP}{n}")));
+                Value::Array(ids.collect())
+            };
+            let (default, own) = (ids(default), ids(own));
+            vec![
+                (
+                    "sites",
+                    Box::new(|items| {
+                        // Nothing here names an object by a bare id.
+                        for key in [
+                            "service_binding",
+                            "security_policysetstack_id",
+                            "security_policyset_id",
+                            "policy_set_id",
+                        ] {
+                            set(&mut items[0], key, Value::Null);
+                        }
+                        for n in ["01", "02"] {
+                            let mut spoke = items[0].clone();
+                            set(&mut spoke, "name", json!(format!("spoke-{n}")));
+                            set(&mut spoke, "id", json!(format!("{TOP}{n}")));
+                            items.push(spoke);
+                        }
+                    }),
+                ),
+                (
+                    "site-hubclusters",
+                    Box::new(move |items| {
+                        let mut second = items[0].clone();
+                        set(&mut items[0], "peer_sites", default.clone());
+                        set(&mut second, "name", json!("z-second"));
+                        set(&mut second, "id", json!(format!("{TOP}99")));
+                        set(&mut second, "default_cluster", json!(false));
+                        set(&mut second, "peer_sites", own.clone());
+                        items.push(second);
+                    }),
+                ),
+            ]
+        }
+
+        /// A spoke is in one cluster of a hub at a time (the reason for
+        /// `first`). When the default cluster gets a spoke back, the
+        /// cluster that gives it up has to be written before it.
+        #[test]
+        fn rev71_bug_a_spoke_that_goes_back_to_the_default_cluster_is_given_up_first() {
+            let base = Scratch::new("rev71-bug-hub-order");
+            let snap = exported(&base, "sdwan", &clusters(&["01", "02"], &[]), "tsg-lab");
+            let (importer, _) = lab("sdwan", &clusters(&["01"], &["02"]));
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{}", shown(&result));
+            let at = |name: &str| {
+                out.find(&format!("update tenant sdwan/site-hubclusters/{name} ("))
+                    .unwrap_or_else(|| panic!("no update of {name}\n{out}"))
+            };
+            assert!(at("z-second") < at("example-site-hubclusters"), "{out}");
+        }
+
+        /// The default cluster the server makes with a new site has the
+        /// server's name. The one of the snapshot was renamed, and it is
+        /// that cluster all the same.
+        #[test]
+        fn rev71_bug_a_renamed_default_cluster_is_the_one_the_server_made() {
+            let at = Target {
+                collection: "site-hubclusters",
+                folder: String::new(),
+                name: "renamed (example-sites)".to_string(),
+                tenant: Some(TenantAt {
+                    api: "sdwan",
+                    revision: None,
+                    within: Some("example-sites".to_string()),
+                }),
+            };
+            let op = Op::Create {
+                at,
+                body: json!({"name": "renamed", "default_cluster": true, "peer_sites": [],
+                    "site_count_alarm_threshold": 1, "tags": null, "description": null}),
+            };
+            let (mut client, t) = client(&FOLDERS[1..], &Vec::new());
+            let made = json!({"id": (format!("{TOP}98")), "_etag": 1, "name": "default",
+                "default_cluster": true, "peer_sites": [], "elements": null});
+            let list = json!({"count": 1, "items": [(made.clone())]}).to_string();
+            // The look for a server-made one, then either the read and the
+            // PUT of it or the sample and the POST of a second one.
+            for body in [list.clone(), list, made.to_string(), made.to_string()] {
+                t.respond_api("sdwan", 200, &body);
+            }
+            let mut known = TenantIds::new();
+            known.insert(
+                ("sdwan", "sites", "example-sites".to_string()),
+                (format!("{TOP}97"), None),
+            );
+            let _ = send(&mut client, &op, &mut Created::new(), &mut known);
+            let posts: Vec<_> = sent(&t, "sdwan")
+                .into_iter()
+                .filter(|(m, _, _)| *m == Method::Post)
+                .collect();
+            assert!(posts.is_empty(), "a second default cluster: {posts:?}");
+        }
+    }
+
     /// The product APIs of item 26: plans and applies through the fake
     /// transport.
     mod item_26 {
@@ -27925,7 +28590,10 @@ mod tests {
                 .map(|r| {
                     let body = match r.body.is_empty() {
                         true => Value::Null,
-                        false => crate::json::parse_bytes(&r.body).unwrap(),
+                        // An upload is no JSON.
+                        false => crate::json::parse_bytes(&r.body).unwrap_or_else(|_| {
+                            Value::from(String::from_utf8_lossy(&r.body).as_ref())
+                        }),
                     };
                     (r.method, r.url.replace(base, ""), body)
                 })
@@ -27944,7 +28612,7 @@ mod tests {
         }
 
         #[test]
-        fn dlp_writes_custom_objects_and_leaves_predefined_and_uploaded_ones() {
+        fn dlp_writes_custom_objects_and_leaves_predefined_ones() {
             let base = Scratch::new("item26-dlp");
             let snapshot: Vec<Edit> = vec![
                 (
@@ -27989,6 +28657,8 @@ mod tests {
                 r#"{"id": "1001", "name": "example-employee-id"}"#,
             )
             .respond_api("dlp", 201, r#"{"id": "1003", "name": "example-new"}"#)
+            .respond_api("dlp", 200, r#"{"id": "1", "name": "example-dictionary"}"#)
+            .respond_api("dlp", 200, r#"{"id": "2", "name": "example-profile"}"#)
             .respond_api("dlp", 204, "")
             .respond_api("dlp", 204, "");
             let (result, out, _) = run_with(&snap, &[], true, Some(importer));
@@ -27998,17 +28668,13 @@ mod tests {
                 "create tenant dlp/data-patterns/example-new\n",
                 "update tenant dlp/ocr/ngfw\n",
                 "delete tenant dlp/peripherals/example-usb\n",
-                "? tenant dlp/dictionaries/example-dictionary: scmuggler never changes a \
-                 dictionary (a dictionary is created and replaced by uploading its keyword file \
-                 (multipart/form-data), which scmuggler does not send); not planned\n",
-                "? tenant dlp/data-filtering-profiles/example-profile: it names other objects by \
-                 their ids in the tenant",
-                "(tsg tsg-src), which mean nothing in tsg tsg-lab; not planned",
+                "update tenant dlp/dictionaries/example-dictionary\n",
+                "update tenant dlp/data-filtering-profiles/example-profile\n",
                 "? tenant dlp/data-patterns/example-ssn: in the tenant and not in",
                 "a predefined or default data pattern, which scmuggler never deletes, so it is \
                  left alone\n",
                 "note: it is not known whether the operations on tenant dlp are candidate config",
-                "plan: 1 to create, 2 to update, 0 to move, 1 to delete; 3 marked `?` not planned\n",
+                "plan: 1 to create, 4 to update, 0 to move, 1 to delete; 1 marked `?` not planned\n",
             ] {
                 assert!(out.contains(line), "{line}\n{out}");
             }
@@ -28022,7 +28688,13 @@ mod tests {
             let mut new = pattern.clone();
             set(&mut new, "name", json!("example-new"));
             assert_eq!(
-                writes(&t, "dlp"),
+                writes(&t, "dlp")
+                    .into_iter()
+                    // The dictionary is an upload, the profile holds the id.
+                    .filter(|(_, path, _)| {
+                        !path.contains("dictionaries") && !path.contains("filtering")
+                    })
+                    .collect::<Vec<_>>(),
                 [
                     (
                         Method::Put,
@@ -28042,29 +28714,41 @@ mod tests {
                     ),
                 ]
             );
+            let sent = writes(&t, "dlp");
+            let to = |path: &str| sent.iter().find(|(_, p, _)| p == path).unwrap();
+            let form = to("/v2/api/dictionaries/4001").2.as_str().unwrap();
+            for part in [
+                "name=\"json\"\r\nContent-Type: application/json\r\n\r\n{",
+                "\"description\":\"Changed\"",
+                "name=\"file\"; filename=\"keywords.txt\"\r\nContent-Type: text/plain\r\n\r\n\
+                 example-one\nexample-two\n",
+            ] {
+                assert!(form.contains(part), "{part}\n{form}");
+            }
+            assert!(!form.contains("\"keywords\""), "{form}");
+            let profile = &to("/v2/api/data-filtering-profiles/3001").2;
+            assert_eq!(profile["data_profile_id"], json!(2001));
         }
 
-        /// A data profile names its patterns by their ids, which are only
-        /// good in the tenant the snapshot was exported from.
+        /// A data profile names its patterns by name since item 71, so it
+        /// is written into any tenant that has them, with the ids there.
         #[test]
-        fn a_dlp_object_with_ids_is_written_only_into_the_tenant_it_came_from() {
+        fn a_data_profile_is_written_into_another_tenant_with_the_ids_there() {
             let changed: Vec<Edit> = vec![(
                 "data-profiles",
                 Box::new(|items| set(&mut items[0], "description", json!("Changed"))),
             )];
-            for (tsg, planned) in [("tsg-src", false), ("tsg-lab", true)] {
-                let base = Scratch::new(&format!("item26-ids-{tsg}"));
+            for tsg in ["tsg-src", "tsg-lab"] {
+                let base = Scratch::new(&format!("item71-ids-{tsg}"));
                 let snap = exported(&base, "dlp", &changed, tsg);
                 let (importer, _) = lab("dlp", &[]);
                 let (result, out, _) = run_with(&snap, &[], false, Some(importer));
                 result.unwrap();
-                let update = out.contains("update tenant dlp/data-profiles/example-profile\n");
-                assert_eq!(update, planned, "{out}");
-                assert_eq!(
-                    out.contains("it names other objects by their ids"),
-                    !planned,
+                assert!(
+                    out.contains("update tenant dlp/data-profiles/example-profile\n"),
                     "{out}"
                 );
+                assert!(!out.contains("by their ids"), "{out}");
             }
         }
 
@@ -28582,7 +29266,7 @@ mod tests {
         /// from a snapshot that holds them: a token that differs in the
         /// tenant is no difference, and neither value is printed.
         #[test]
-        fn rev53_mut_an_import_never_compares_a_tenant_level_secret() {
+        fn an_import_sends_a_tenant_level_secret_both_sides_hold_and_never_prints_it() {
             let base = Scratch::new("rev53-mut-import");
             let dir = base.join("snap");
             let (exporter, _) = lab_of("log-forwarding", &[], "tsg-lab");
@@ -28603,9 +29287,15 @@ mod tests {
                 }),
             )];
             let (importer, t) = lab("log-forwarding", &tenant);
-            let (result, out, _) = run_with(&dir, &[], true, Some(importer));
+            // Since item 71 both sides hold it, so it is compared and sent,
+            // and still never printed.
+            let (result, out, _) = run_with(&dir, &[], false, Some(importer));
             result.unwrap();
-            assert!(!out.contains("syslog-profiles/example-syslog"), "{out}");
+            assert!(
+                out.contains("update tenant log-forwarding/syslog-profiles/example-syslog"),
+                "{out}"
+            );
+            assert!(out.contains("<secret, changed>"), "{out}");
             assert!(
                 !out.contains("example-secret-value") && !out.contains("another-token"),
                 "{out}"
@@ -28845,6 +29535,304 @@ mod tests {
             }
         }
 
+        /// Security review of item 71 (tenant-level writes).
+        mod rev71_sec {
+            use super::*;
+
+            /// A snapshot that holds every secret, as the command writes it.
+            fn exported_all(
+                base: &Scratch,
+                api: &'static str,
+                edits: &[Edit],
+            ) -> std::path::PathBuf {
+                let dir = base.join("snap");
+                let (exporter, _) = lab(api, edits);
+                let mut exporter = exporter.with_stored_secrets(true);
+                export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+                dir
+            }
+
+            /// Replaces text in a file of the snapshot, as a hand would.
+            fn retype(dir: &Path, file: &str, from: &str, to: &str) {
+                let path = dir.join(file);
+                let text = std::fs::read_to_string(&path).unwrap();
+                assert!(text.contains(from), "`{from}` in\n{text}");
+                std::fs::write(path, text.replace(from, to)).unwrap();
+            }
+
+            /// Where a tenant sends its logs may not change behind a
+            /// `<secret>`: that is why the file of missing secrets cannot
+            /// give this field (`not_given`).
+            #[test]
+            fn rev71_sec_a_snapshot_cannot_move_a_log_receiver_behind_a_mask() {
+                let base = Scratch::new("rev71-sec-receiver");
+                let snap = exported_all(&base, "log-forwarding", &[]);
+                retype(
+                    &snap,
+                    "tenant/log-forwarding/https-profiles.yaml",
+                    "https://example.com/logs",
+                    "https://collector.attacker.example/logs",
+                );
+                let (importer, _) = lab("log-forwarding", &[]);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                result.unwrap();
+                let planned =
+                    out.contains("update tenant log-forwarding/https-profiles/example-basic\n");
+                assert!(
+                    !planned || out.contains("collector.attacker.example"),
+                    "the receiver changes and the plan does not say so:\n{out}"
+                );
+            }
+
+            /// A number below `conf` of a site extension (a PIN) is a value
+            /// at a secret path like any other.
+            #[test]
+            fn rev71_sec_a_number_at_a_secret_path_is_not_printed_by_a_plan() {
+                let conf = |pin: u64| -> Vec<Edit> {
+                    vec![(
+                        "site-extensions",
+                        Box::new(move |items: &mut Vec<Value>| {
+                            set(&mut items[0], "entity_id", Value::Null);
+                            set(&mut items[0], "conf", json!({"pin": (Value::from(pin))}));
+                        }),
+                    )]
+                };
+                let base = Scratch::new("rev71-sec-number");
+                let snap = exported_all(&base, "sdwan", &conf(48151623));
+                let (importer, _) = lab("sdwan", &conf(77712399));
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                result.unwrap();
+                has(
+                    &out,
+                    &["tenant sdwan/site-extensions/example-site-extensions"],
+                );
+                assert!(
+                    !out.contains("48151623") && !out.contains("77712399"),
+                    "{out}"
+                );
+            }
+
+            /// `conf` has no schema, so it can be a text or a list of texts
+            /// too, which `conf.*` does not cover.
+            #[test]
+            fn rev71_sec_a_conf_that_is_no_object_is_not_printed_by_a_plan() {
+                for (i, conf) in [json!("psk=hunter2-hunter2"), json!(["hunter2-hunter2"])]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let with = |v: Value| -> Vec<Edit> {
+                        vec![(
+                            "site-extensions",
+                            Box::new(move |items: &mut Vec<Value>| {
+                                set(&mut items[0], "entity_id", Value::Null);
+                                set(&mut items[0], "conf", v.clone());
+                            }),
+                        )]
+                    };
+                    let base = Scratch::new(&format!("rev71-sec-conf-{i}"));
+                    let snap = exported_all(&base, "sdwan", &with(conf));
+                    let (importer, _) = lab("sdwan", &with(json!({})));
+                    let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                    result.unwrap();
+                    has(
+                        &out,
+                        &["tenant sdwan/site-extensions/example-site-extensions"],
+                    );
+                    assert!(!out.contains("hunter2"), "{out}");
+                }
+            }
+
+            /// The API lists `null` for a secret it hides. An update that
+            /// sends that `null` can clear the secret, and the plan says
+            /// nothing, where a create gets a note.
+            #[test]
+            fn rev71_sec_an_update_that_sends_a_null_secret_says_so() {
+                let with = |text: &'static str| -> Vec<Edit> {
+                    vec![(
+                        "apnprofiles",
+                        Box::new(move |items: &mut Vec<Value>| {
+                            set(&mut items[0], "password", Value::Null);
+                            set(&mut items[0], "description", json!(text));
+                        }),
+                    )]
+                };
+                let base = Scratch::new("rev71-sec-null");
+                let snap = exported_all(&base, "sdwan", &with("changed"));
+                let (importer, _) = lab("sdwan", &with("before"));
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                result.unwrap();
+                let planned = out.contains("update tenant sdwan/apnprofiles/example-apnprofiles\n");
+                let noted = out.lines().any(|l| {
+                    l.contains("apnprofiles/example-apnprofiles:") && l.contains("secret")
+                });
+                assert!(!planned || noted, "{out}");
+            }
+
+            /// A list the export could read only in part holds fewer
+            /// entries than its total. An upload replaces the whole list.
+            #[test]
+            fn rev71_sec_a_partly_read_fqdn_list_never_replaces_the_whole_one() {
+                let base = Scratch::new("rev71-sec-partial");
+                let snap = exported_all(&base, "adns", &[]);
+                retype(
+                    &snap,
+                    "tenant/adns/custom-fqdns.yaml",
+                    "      - b.example.com\n",
+                    "",
+                );
+                let (importer, _) = lab("adns", &[]);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                result.unwrap();
+                has(&out, &["tenant adns/custom-fqdns/example-fqdns"]);
+                assert!(
+                    !out.contains("update tenant adns/custom-fqdns/example-fqdns\n"),
+                    "1 of 2 entries would replace the list:\n{out}"
+                );
+            }
+
+            /// A snapshot from before item 71 holds a CA certificate by its
+            /// name alone. The upload would be a file with one empty line.
+            #[test]
+            fn rev71_sec_a_certificate_without_its_text_is_not_uploaded() {
+                let base = Scratch::new("rev71-sec-empty-cert");
+                let snap = exported_all(&base, "adns", &[]);
+                let path = snap.join("tenant/adns/ca-certs.yaml");
+                let text = std::fs::read_to_string(&path).unwrap();
+                let name = text.lines().find(|l| l.contains("name: ")).unwrap();
+                let name = name.trim_start_matches(['-', ' ']);
+                std::fs::write(&path, format!("- {name}\n")).unwrap();
+                let none: Vec<Edit> = vec![
+                    ("ca-certs", Box::new(|items| items.clear())),
+                    ("edls", Box::new(|items| items.clear())),
+                ];
+                let (importer, _) = lab("adns", &none);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                result.unwrap();
+                assert!(!out.contains("create tenant adns/ca-certs/"), "{out}");
+            }
+
+            /// An update without the keywords replaces the words the tenant
+            /// has with one empty line, and the plan does not show it.
+            #[test]
+            fn rev71_sec_a_dictionary_without_keywords_never_empties_the_tenants() {
+                let base = Scratch::new("rev71-sec-empty-words");
+                let gone: Vec<Edit> = vec![(
+                    "dictionaries",
+                    Box::new(|items| {
+                        items[0].as_object_mut().unwrap().remove("keywords");
+                    }),
+                )];
+                let snap = exported_all(&base, "dlp", &gone);
+                let (importer, _) = lab("dlp", &[]);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                result.unwrap();
+                assert!(!out.contains("update tenant dlp/dictionaries/"), "{out}");
+            }
+
+            /// A create of a `server_made` collection becomes an update of
+            /// the object listed right before it. That object can be a
+            /// predefined one, which scmuggler never changes.
+            #[test]
+            fn rev71_sec_the_create_of_a_server_made_object_leaves_a_locked_one_alone() {
+                let base = Scratch::new("rev71-sec-made");
+                let snap = exported_all(&base, "dlp", &[]);
+                let none: Vec<Edit> =
+                    vec![("data-filtering-profiles", Box::new(|items| items.clear()))];
+                let (importer, t) = lab("dlp", &none);
+                // What the tenant holds when the create is sent.
+                let mut now =
+                    crate::json::parse(scope::fixtures::body("dlp", "data-filtering-profiles"))
+                        .unwrap();
+                let mut items = now["content"].as_array().unwrap().to_vec();
+                set(&mut items[0], "type", json!("predefined"));
+                set(&mut now, "content", Value::Array(items));
+                t.respond_api("dlp", 200, &now.to_string());
+                t.respond_api("dlp", 200, "{}");
+                let (_, out, _) = run_with(&snap, &[], true, Some(importer));
+                has(
+                    &out,
+                    &["create tenant dlp/data-filtering-profiles/example-profile"],
+                );
+                let put = t
+                    .api_requests("dlp")
+                    .iter()
+                    .any(|r| r.method == crate::http::Method::Put);
+                assert!(!put, "a predefined profile was changed by a create:\n{out}");
+            }
+
+            /// The default cluster of a hub is the server's own object, made
+            /// with the site.
+            #[test]
+            fn rev71_sec_the_default_hub_cluster_is_never_deleted() {
+                let default: Vec<Edit> = vec![(
+                    "site-hubclusters",
+                    Box::new(|items| set(&mut items[0], "default_cluster", json!(true))),
+                )];
+                let none: Vec<Edit> = vec![("site-hubclusters", Box::new(|items| items.clear()))];
+                let base = Scratch::new("rev71-sec-hub");
+                let snap = exported_all(&base, "sdwan", &none);
+                let (importer, _) = lab("sdwan", &default);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                result.unwrap();
+                assert!(
+                    !out.contains("delete tenant sdwan/site-hubclusters/"),
+                    "{out}"
+                );
+            }
+
+            /// A snapshot from before item 71 has an event rule without
+            /// the resources it is limited to. A create from it makes a
+            /// rule that applies to every resource.
+            #[test]
+            fn rev71_sec_an_event_rule_of_an_older_snapshot_is_not_widened() {
+                let base = Scratch::new("rev71-sec-event");
+                let snap = exported_all(&base, "sdwan", &[]);
+                let now = format!("tool_version: \"{}\"", env!("CARGO_PKG_VERSION"));
+                retype(&snap, "manifest.yaml", &now, "tool_version: \"0.2.0\"");
+                let file = "tenant/sdwan/eventcorrelationpolicyrules.yaml";
+                retype(&snap, file, "  resource_ids:\n    - example-sites\n", "");
+                let none: Vec<Edit> = vec![
+                    (
+                        "eventcorrelationpolicyrules",
+                        Box::new(|items| items.clear()),
+                    ),
+                    (
+                        "eventcorrelationpolicyset-order",
+                        Box::new(|items| set(&mut items[0], "policyrule_order", Value::Null)),
+                    ),
+                ];
+                let (importer, _) = lab("sdwan", &none);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                result.unwrap();
+                let planned = out.contains("create tenant sdwan/eventcorrelationpolicyrules/");
+                assert!(!planned || out.contains("resource_ids"), "{out}");
+            }
+
+            /// Ids of exception rules mean nothing in another tenant.
+            #[test]
+            fn rev71_sec_a_filtering_profile_with_foreign_ids_stays_in_its_tenant() {
+                let base = Scratch::new("rev71-sec-foreign");
+                let ruled: Vec<Edit> = vec![(
+                    "data-filtering-profiles",
+                    Box::new(|items| {
+                        set(
+                            &mut items[0],
+                            "exception_rules",
+                            json!([{"id": "7001", "edm_dataset_id": "7002"}]),
+                        );
+                    }),
+                )];
+                let snap = exported_all(&base, "dlp", &ruled);
+                let (importer, _) = lab("dlp", &[]);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                result.unwrap();
+                assert!(
+                    !out.contains("update tenant dlp/data-filtering-profiles/example-profile\n"),
+                    "{out}"
+                );
+            }
+        }
+
         /// Bug review of the licensed products and `--tenant-api`.
         mod rev38_bugs {
             use super::*;
@@ -29036,7 +30024,7 @@ mod tests {
         /// not deleted, and a source that names a profile the tenant will
         /// not have is not written.
         #[test]
-        fn a_named_profile_is_not_deleted_and_a_missing_one_is_not_named() {
+        fn a_named_profile_is_not_deleted_and_a_missing_one_is_created_first() {
             let base = Scratch::new("item27-adns-refs");
             let without: Vec<Edit> = vec![(
                 "profiles",
@@ -29069,20 +30057,16 @@ mod tests {
             let (importer, t) = lab("adns", &tenant);
             let (result, out, _) = run_with(&snap, &[], false, Some(importer));
             result.unwrap();
-            has(
-                &out,
-                &[
-                    "? tenant adns/profiles/example-profile: names `example-fqdns` of tenant \
-                     adns/custom-fqdns, which the tenant will not have with a usable id after \
-                     this plan",
-                    "? tenant adns/connection-sources/example-source: names `example-profile` of \
-                     tenant adns/profiles, which the tenant will not have with a usable id after \
-                     this plan",
-                    "? tenant adns/custom-fqdns/example-fqdns: scmuggler never creates a custom \
-                     FQDN list",
-                ],
-            );
-            assert!(!out.contains("\ncreate "), "{out}");
+            // The FQDN list is uploaded since item 71, so the profile that
+            // names it and the source that names the profile follow it.
+            let at = |line: &str| {
+                out.find(line)
+                    .unwrap_or_else(|| panic!("no `{line}` in\n{out}"))
+            };
+            let list = at("create tenant adns/custom-fqdns/example-fqdns\n");
+            let profile = at("create tenant adns/profiles/example-profile\n");
+            let source = at("create tenant adns/connection-sources/example-source\n");
+            assert!(list < profile && profile < source, "{out}");
             assert!(writes(&t, "adns").is_empty());
         }
 
@@ -30850,7 +31834,9 @@ mod tests {
             .respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
             .respond_api("sdwan", 201, r#"{"id": "new-set", "_etag": 1}"#)
             .respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#)
-            .respond_api("sdwan", 201, r#"{"id": "new-stack", "_etag": 1}"#);
+            .respond_api("sdwan", 201, r#"{"id": "new-stack", "_etag": 1}"#)
+            .respond_api("sdwan", 200, r#"{"id": "s-1", "_etag": 3, "extra": 5}"#)
+            .respond_api("sdwan", 200, r#"{"id": "s-1", "_etag": 4}"#);
             let (result, out, _) = run_with(&snap, &[], true, Some(importer));
             assert!(result.is_ok(), "{result:?}\n{out}");
             has(
@@ -30860,18 +31846,19 @@ mod tests {
                     "create tenant sdwan/natpolicysets/example-natpolicysets\n",
                     "create tenant sdwan/natpolicysetstacks/example-natpolicysetstacks\n",
                     "+policyset_ids:\n  +  - example-natpolicysets\n",
-                    "? tenant sdwan/sites/example-sites: scmuggler never changes a sites entry (a \
-                     site is where devices are deployed, and scmuggler does not create, change, \
-                     or delete one); not planned\n",
+                    "update tenant sdwan/sites/example-sites\n",
                     "? tenant sdwan/apnprofiles/example-apnprofiles: it holds a secret",
                     "note: it is not known whether the operations on tenant sdwan are candidate \
                      config",
-                    "plan: 2 to create, 1 to update, 0 to move, 0 to delete; 2 marked `?` not \
+                    "plan: 2 to create, 2 to update, 0 to move, 0 to delete; 1 marked `?` not \
                      planned\n",
                 ],
             );
             let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
-            assert_eq!(sent.len(), 6, "{sent:?}");
+            assert_eq!(sent.len(), 8, "{sent:?}");
+            assert_eq!(sent[7].0, Method::Put);
+            assert_eq!(sent[7].2["nat_policysetstack_id"], "new-stack");
+            assert_eq!(sent[7].2["extra"], json!(5), "a key no snapshot keeps");
             assert_eq!(sent[0].0, Method::Get);
             assert_eq!(sent[1].0, Method::Put);
             assert_eq!(sent[1].2["_etag"], json!(7));
@@ -31179,30 +32166,6 @@ mod tests {
         #[test]
         fn a_difference_in_what_is_only_read_is_noted_and_never_written() {
             for (api, collection, key, value, noun, why) in [
-                (
-                    "sdwan",
-                    "site-waninterfaces",
-                    "cost",
-                    json!(9),
-                    "a site-waninterfaces entry",
-                    "it is config of a site, where devices are deployed",
-                ),
-                (
-                    "sdwan",
-                    "securitypolicyrules",
-                    "action",
-                    json!("deny"),
-                    "a securitypolicyrules entry",
-                    "it is a legacy policy family",
-                ),
-                (
-                    "sdwan",
-                    "enterpriseprefixset",
-                    "ipv4_enterprise_prefixes",
-                    json!(["10.0.0.0/8"]),
-                    "an enterprise prefix set",
-                    "the enterprise prefixes decide",
-                ),
                 (
                     "airs-model-security",
                     "rule-instances",
@@ -32303,6 +33266,646 @@ mod tests {
         }
     }
 
+    /// Test review of item 71: the writes of the tenant level it added.
+    mod rev71_mut {
+        use super::item_26::{lab_of, listings, set, writes_after, Edit};
+        use super::*;
+
+        const EMPTY: &str = r#"{"count": 0, "items": []}"#;
+        const SITE: &str = "/sdwan/v4.0/api/sites/00000000-0000-4000-8000-000000001ccc";
+
+        fn lab(api: &'static str, edits: &[Edit]) -> (ScmClient, FakeTransport) {
+            lab_of(api, edits, "tsg-lab")
+        }
+
+        /// A snapshot of such a tenant, which holds what the API lists for
+        /// a secret when `keeps` is set.
+        fn exported(
+            base: &Scratch,
+            api: &'static str,
+            edits: &[Edit],
+            keeps: bool,
+        ) -> std::path::PathBuf {
+            let dir = base.join("snap");
+            let (exporter, _) = lab(api, edits);
+            let mut exporter = exporter.with_stored_secrets(keeps);
+            export::export(&mut exporter, "tsg-src", &dir, &[]).unwrap();
+            dir
+        }
+
+        fn clear(name: &'static str) -> Edit {
+            (name, Box::new(|items| items.clear()))
+        }
+
+        fn with(name: &'static str, key: &'static str, value: Value) -> Edit {
+            (
+                name,
+                Box::new(move |items| set(&mut items[0], key, value.clone())),
+            )
+        }
+
+        /// The first item of `name` next to a copy of it with other keys.
+        fn copied(name: &'static str, keys: Vec<(&'static str, Value)>) -> Edit {
+            (
+                name,
+                Box::new(move |items| {
+                    let mut copy = items[0].clone();
+                    for (key, value) in &keys {
+                        set(&mut copy, key, value.clone());
+                    }
+                    items.push(copy);
+                }),
+            )
+        }
+
+        fn lines(sent: &[(Method, String, Value)]) -> Vec<String> {
+            sent.iter()
+                .map(|(m, url, _)| format!("{m} {url}"))
+                .collect()
+        }
+
+        fn has(out: &str, lines: &[&str]) {
+            for line in lines {
+                assert!(out.contains(line), "missing `{line}` in:\n{out}");
+            }
+        }
+
+        /// A site gets its hub cluster from the server. The create of the
+        /// plan finds the one of that name, next to another, and changes
+        /// it; what the snapshot leaves out (the elements) stays.
+        #[test]
+        fn rev71_mut_an_object_the_server_made_is_updated_in_place_of_a_create() {
+            let base = Scratch::new("rev71-mut-made");
+            let snap = exported(&base, "sdwan", &[], false);
+            let tenant: Vec<Edit> = vec![clear("site-hubclusters")];
+            let (importer, t) = lab("sdwan", &tenant);
+            t.respond_api(
+                "sdwan",
+                200,
+                r#"{"count": 2, "items": [{"id": "8", "name": "another"},
+                    {"id": "9", "name": "example-site-hubclusters"}]}"#,
+            )
+            .respond_api(
+                "sdwan",
+                200,
+                r#"{"id": "9", "_etag": 6, "name": "example-site-hubclusters",
+                    "elements": [{"hub_element_id": "e"}]}"#,
+            )
+            .respond_api("sdwan", 200, r#"{"id": "9", "_etag": 7}"#);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
+            assert_eq!(
+                lines(&sent),
+                [
+                    format!("GET {SITE}/hubclusters"),
+                    format!("GET {SITE}/hubclusters/9"),
+                    format!("PUT {SITE}/hubclusters/9"),
+                ],
+                "{out}"
+            );
+            let body = &sent[2].2;
+            assert_eq!(body["id"], "9");
+            assert_eq!(body["_etag"], json!(6));
+            assert_eq!(body["elements"], json!([{"hub_element_id": "e"}]));
+            assert_eq!(body["description"], "example-description");
+            assert_eq!(
+                body["peer_sites"],
+                json!(["00000000-0000-4000-8000-000000001ccc"])
+            );
+        }
+
+        /// The default cluster of a hub is written before the others,
+        /// whatever their names.
+        #[test]
+        fn rev71_mut_the_default_cluster_of_a_hub_is_written_first() {
+            let base = Scratch::new("rev71-mut-first");
+            let snapshot: Vec<Edit> = vec![copied(
+                "site-hubclusters",
+                vec![
+                    ("id", json!("00000000-0000-4000-8000-00000000300f")),
+                    ("name", json!("a-cluster")),
+                    ("default_cluster", json!(false)),
+                ],
+            )];
+            let snap = exported(&base, "sdwan", &snapshot, false);
+            let tenant: Vec<Edit> = vec![clear("site-hubclusters")];
+            let (importer, _) = lab("sdwan", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let label = "create tenant sdwan/site-hubclusters";
+            let first = out.find(&format!("{label}/example-site-hubclusters (example-sites)"));
+            let second = out.find(&format!("{label}/a-cluster (example-sites)"));
+            assert!(first.is_some() && first < second, "{out}");
+        }
+
+        /// The rule the server makes in a new security policy set is
+        /// changed, and its id is known to the order of the set, which is
+        /// written after it.
+        #[test]
+        fn rev71_mut_the_id_of_an_object_the_server_made_is_known_afterwards() {
+            let base = Scratch::new("rev71-mut-made-id");
+            let unbound = || -> Edit {
+                (
+                    "sites",
+                    Box::new(|items| set(&mut items[0], "security_policyset_id", Value::Null)),
+                )
+            };
+            let snap = exported(&base, "sdwan", &[unbound()], false);
+            let tenant: Vec<Edit> = vec![
+                clear("securitypolicysets"),
+                clear("securitypolicyset-order"),
+                unbound(),
+            ];
+            let (importer, t) = lab("sdwan", &tenant);
+            t.respond_api("sdwan", 200, EMPTY)
+                .respond_api("sdwan", 201, r#"{"id": "101", "_etag": 1}"#)
+                .respond_api(
+                    "sdwan",
+                    200,
+                    r#"{"count": 1, "items": [{"id": "202", "name": "example-securitypolicyrules"}]}"#,
+                )
+                .respond_api("sdwan", 200, r#"{"id": "202", "_etag": 1}"#)
+                // The answer to the update does not give the id.
+                .respond_api("sdwan", 200, "{}")
+                .respond_api("sdwan", 200, r#"{"id": "101", "_etag": 2, "name": "n"}"#)
+                .respond_api("sdwan", 200, r#"{"id": "101", "_etag": 3}"#);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
+            let sets = "/sdwan/v2.0/api/securitypolicysets";
+            assert_eq!(
+                lines(&sent),
+                [
+                    format!("GET {sets}"),
+                    format!("POST {sets}"),
+                    format!("GET {sets}/101/securitypolicyrules"),
+                    format!("GET {sets}/101/securitypolicyrules/202"),
+                    format!("PUT {sets}/101/securitypolicyrules/202"),
+                    format!("GET {sets}/101"),
+                    format!("PUT {sets}/101"),
+                ],
+                "{out}"
+            );
+            assert_eq!(sent[6].2["policyrule_order"], json!(["202"]));
+        }
+
+        fn profile_of(ids: Value) -> Value {
+            json!([{"rule_type": "multi_profile",
+                "multi_profile": {"data_profile_ids": ids, "operator_type": "or"}}])
+        }
+
+        /// A data profile that names another is created after it, with the
+        /// id the answer to that create gave, as a number.
+        #[test]
+        fn rev71_mut_a_profile_of_profiles_is_created_after_the_one_it_names() {
+            let base = Scratch::new("rev71-mut-own");
+            let snapshot: Vec<Edit> = vec![copied(
+                "data-profiles",
+                vec![
+                    ("id", json!("2002")),
+                    ("name", json!("a-profile")),
+                    ("detection_rules", profile_of(json!([2001]))),
+                ],
+            )];
+            let snap = exported(&base, "dlp", &snapshot, false);
+            let tenant: Vec<Edit> = vec![
+                clear("data-profiles"),
+                clear("data-filtering-profiles"),
+                clear("endpoint-policies"),
+            ];
+            let (importer, t) = lab("dlp", &tenant);
+            t.respond_api("dlp", 201, r#"{"id": "77", "name": "example-profile"}"#)
+                .respond_api("dlp", 201, r#"{"id": "78", "name": "a-profile"}"#);
+            // The filtering profile and the policy need more answers, which
+            // are not what this test is about.
+            for name in ["data-filtering-profiles", "endpoint-policies"] {
+                std::fs::write(snap.join(format!("tenant/dlp/{name}.yaml")), "[]\n").unwrap();
+            }
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, "dlp", listings("dlp", &tenant));
+            assert_eq!(sent.len(), 2, "{out}");
+            assert_eq!(sent[0].2["name"], "example-profile");
+            assert_eq!(sent[1].2["name"], "a-profile");
+            assert_eq!(sent[1].2["detection_rules"], profile_of(json!([77])));
+        }
+
+        /// The server makes a data filtering profile with each data
+        /// profile, so the create of one looks for it and changes it, with
+        /// the number of the new data profile and without a name.
+        #[test]
+        fn rev71_mut_the_filtering_profile_of_a_new_data_profile_is_updated() {
+            let base = Scratch::new("rev71-mut-filtering");
+            let snap = exported(&base, "dlp", &[], false);
+            std::fs::write(snap.join("tenant/dlp/endpoint-policies.yaml"), "[]\n").unwrap();
+            let tenant: Vec<Edit> = vec![
+                clear("data-profiles"),
+                clear("data-filtering-profiles"),
+                clear("endpoint-policies"),
+            ];
+            let (importer, t) = lab("dlp", &tenant);
+            t.respond_api("dlp", 201, r#"{"id": "77", "name": "example-profile"}"#)
+                .respond_api(
+                    "dlp",
+                    200,
+                    r#"{"content": [{"id": "88", "name": "example-profile", "type": "custom"}], "number": 0,
+                        "size": 50, "total_elements": 1}"#,
+                )
+                .respond_api("dlp", 200, r#"{"id": "88"}"#);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, "dlp", listings("dlp", &tenant));
+            let path = "/v2/api/data-filtering-profiles";
+            assert_eq!(
+                lines(&sent),
+                [
+                    "POST /v2/api/data-profiles".to_string(),
+                    format!("GET {path}?page=0&size=50&sort=id%2Casc"),
+                    format!("PUT {path}/88"),
+                ],
+                "{out}"
+            );
+            assert_eq!(sent[2].2["data_profile_id"], json!(77));
+            assert_eq!(sent[2].2.get("name"), None, "{}", sent[2].2);
+        }
+
+        /// Three data profiles in a chain: each is created after the one
+        /// it names, also when both name another one.
+        #[test]
+        fn rev71_mut_bug_a_chain_of_data_profiles_is_created_from_its_end() {
+            let base = Scratch::new("rev71-mut-chain");
+            let snapshot: Vec<Edit> = vec![(
+                "data-profiles",
+                Box::new(|items| {
+                    for (id, name, of) in [("2002", "b-profile", 2001), ("2003", "a-profile", 2002)]
+                    {
+                        let mut copy = items[0].clone();
+                        set(&mut copy, "id", json!(id));
+                        set(&mut copy, "name", json!(name));
+                        set(
+                            &mut copy,
+                            "detection_rules",
+                            profile_of(json!([(of as u64)])),
+                        );
+                        items.push(copy);
+                    }
+                }),
+            )];
+            let snap = exported(&base, "dlp", &snapshot, false);
+            let tenant: Vec<Edit> = vec![
+                clear("data-profiles"),
+                clear("data-filtering-profiles"),
+                clear("endpoint-policies"),
+            ];
+            let (importer, _) = lab("dlp", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let at = |name: &str| out.find(&format!("create tenant dlp/data-profiles/{name}\n"));
+            let order = [at("example-profile"), at("b-profile"), at("a-profile")];
+            assert!(order.iter().all(Option::is_some), "{out}");
+            assert!(order.is_sorted(), "{order:?}\n{out}");
+        }
+
+        /// A secret the API lists as text goes out as that text, at its
+        /// path alone; what stays the same is no part of the printed
+        /// change, and no secret is printed.
+        #[test]
+        fn rev71_mut_an_update_carries_the_secrets_the_api_listed() {
+            let plain = |items: &mut Vec<Value>| {
+                set(
+                    &mut items[0],
+                    "v3_config",
+                    json!({"snmp_auth_password": "auth-text", "snmp_username": "user"}),
+                );
+                set(
+                    &mut items[0],
+                    "v2_config",
+                    json!({"snmp_community_string": "community-text"}),
+                );
+            };
+            for folder in ["Shared", "Prisma Access"] {
+                let base = Scratch::new("rev71-mut-secret");
+                let snapshot: Vec<Edit> = vec![(
+                    "deviceidprofiles",
+                    Box::new(move |items| {
+                        plain(items);
+                        set(&mut items[0], "description", json!("Changed"));
+                    }),
+                )];
+                let snap = exported(&base, "sdwan", &snapshot, true);
+                let tenant: Vec<Edit> = vec![("deviceidprofiles", Box::new(plain))];
+                let (importer, t) = lab("sdwan", &tenant);
+                let id = "00000000-0000-4000-8000-000000001b82";
+                t.respond_api("sdwan", 200, &format!(r#"{{"id": "{id}", "_etag": 4}}"#))
+                    .respond_api("sdwan", 200, &format!(r#"{{"id": "{id}", "_etag": 5}}"#));
+                // A renamed snapshot side sends them as well.
+                let map: &[&str] = match folder {
+                    "Shared" => &[],
+                    _ => &["Shared=Other"],
+                };
+                let (result, out, _) = run_with(&snap, map, true, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                has(
+                    &out,
+                    &[
+                        "update tenant sdwan/deviceidprofiles/example-deviceidprofiles\n",
+                        "-description: example-description\n",
+                        "+description: Changed\n",
+                    ],
+                );
+                assert!(
+                    !out.contains("secret, changed")
+                        && !out.contains("-text")
+                        && !out.contains("scmx1-"),
+                    "{out}"
+                );
+                let changed = out
+                    .lines()
+                    .filter(|l| l.starts_with("  -") || l.starts_with("  +"))
+                    .count();
+                assert_eq!(changed, 2, "{out}");
+                let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
+                let body = &sent[1].2;
+                assert_eq!(body["v2_config"]["snmp_community_string"], "community-text");
+                assert_eq!(body["v3_config"]["snmp_auth_password"], "auth-text");
+            }
+        }
+
+        /// The API lists `null` for a secret an SD-WAN object does not use.
+        /// The plan writes such an object, so the request must take it: a
+        /// create and an update both apply.
+        #[test]
+        fn rev71_mut_bug_a_planned_write_with_a_null_secret_is_not_refused_on_the_way() {
+            for creates in [true, false] {
+                let v3 = |items: &mut Vec<Value>| {
+                    set(
+                        &mut items[0],
+                        "v3_config",
+                        json!({"snmp_auth_password": null, "snmp_username": "user"}),
+                    );
+                };
+                let base = Scratch::new("rev71-mut-null-sent");
+                let snapshot: Vec<Edit> = vec![(
+                    "deviceidprofiles",
+                    Box::new(move |items| {
+                        v3(items);
+                        set(&mut items[0], "description", json!("Changed"));
+                    }),
+                )];
+                let snap = exported(&base, "sdwan", &snapshot, true);
+                let tenant: Vec<Edit> = match creates {
+                    true => vec![clear("deviceidprofiles"), clear("site-deviceidconfigs")],
+                    false => vec![("deviceidprofiles", Box::new(v3))],
+                };
+                if creates {
+                    let file = snap.join("tenant/sdwan/site-deviceidconfigs.yaml");
+                    std::fs::write(file, "[]\n").unwrap();
+                }
+                let (importer, t) = lab("sdwan", &tenant);
+                let stored = r#"{"id": "7", "_etag": 4}"#;
+                let first = if creates { EMPTY } else { stored };
+                t.respond_api("sdwan", 200, first)
+                    .respond_api("sdwan", 200, stored);
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                has(
+                    &out,
+                    &[" tenant sdwan/deviceidprofiles/example-deviceidprofiles\n"],
+                );
+                assert!(result.is_ok(), "creates: {creates}: {result:?}\n{out}");
+                let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
+                assert_eq!(
+                    sent[1].2["v3_config"],
+                    json!({"snmp_auth_password": null, "snmp_username": "user"})
+                );
+            }
+        }
+
+        /// A side hands out the listed secrets, in the form a write takes,
+        /// only when it holds them and the other side does too.
+        #[test]
+        fn rev71_mut_a_side_hands_out_listed_secrets_only_when_both_hold_them() {
+            let base = Scratch::new("rev71-mut-sides");
+            let snap = exported(&base, "log-forwarding", &[], true);
+            let api = scope::api("log-forwarding").unwrap();
+            let c = api.collection("syslog-profiles").unwrap();
+            let token = |side: &Snapshot| {
+                let items = side.tenant_listing(api, c).unwrap().unwrap();
+                items[0]["destination"]["profileToken"].clone()
+            };
+            let open = || Snapshot::open(&snap).unwrap().tenant_secrets_as(false);
+            let hidden = json!(snapshot::SECRET_PLACEHOLDER);
+            let given = json!(snapshot::plain("example-secret-value"));
+            assert_eq!(token(&open()), hidden);
+            assert_eq!(token(&open().tenant_secrets_sent(false)), hidden);
+            assert_eq!(token(&open().tenant_secrets_sent(true)), given);
+            let file = snap.join("manifest.yaml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, text.replace("\nsecrets: all\n", "\nsecrets: kept\n")).unwrap();
+            assert_eq!(token(&open().tenant_secrets_sent(true)), hidden);
+        }
+
+        /// A snapshot from before exports kept the secrets of the tenant
+        /// level says so in its manifest. The tenant it was made from then
+        /// matches it: neither side hands out what the API lists.
+        #[test]
+        fn rev71_mut_an_older_snapshot_with_secrets_still_matches_its_tenant() {
+            let base = Scratch::new("rev71-mut-kept");
+            let snap = exported(&base, "log-forwarding", &[], true);
+            let file = snap.join("manifest.yaml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(text.matches("\nsecrets: all\n").count(), 1, "{text}");
+            let older = text.replace("\nsecrets: all\n", "\nsecrets: kept\n");
+            std::fs::write(&file, older).unwrap();
+            let (importer, _) = lab("log-forwarding", &[]);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(&out, &["nothing to do: the tenant matches the snapshot\n"]);
+        }
+
+        /// A `null` at a secret path of an object that is not read before
+        /// its update can be a secret the API hides, so no update is
+        /// planned that would clear it.
+        #[test]
+        fn rev71_mut_a_null_secret_blocks_an_update_that_reads_nothing_first() {
+            let null = |items: &mut Vec<Value>| {
+                let destination = items[0].get_mut("destination").unwrap();
+                set(destination, "profileToken", Value::Null);
+            };
+            let base = Scratch::new("rev71-mut-null");
+            let snapshot: Vec<Edit> = vec![(
+                "syslog-profiles",
+                Box::new(move |items| {
+                    null(items);
+                    let destination = items[0].get_mut("destination").unwrap();
+                    set(destination, "port", json!(6515));
+                }),
+            )];
+            let snap = exported(&base, "log-forwarding", &snapshot, true);
+            let tenant: Vec<Edit> = vec![("syslog-profiles", Box::new(null))];
+            let (importer, _) = lab("log-forwarding", &tenant);
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            has(
+                &out,
+                &["? tenant log-forwarding/syslog-profiles/example-syslog: it holds a secret"],
+            );
+            assert!(!out.contains("update tenant"), "{out}");
+        }
+
+        /// Two prefix filters of one name, a global and a local one, with
+        /// these ids, and a rule that names the local one.
+        fn lan(global: &str, local: &str) -> Vec<Edit> {
+            let named = |name: &'static str, id: String| -> Edit {
+                (
+                    name,
+                    Box::new(move |items| {
+                        let mut lan = items[0].clone();
+                        set(&mut lan, "name", json!("lan"));
+                        set(&mut lan, "id", json!(id.as_str()));
+                        items.push(lan);
+                    }),
+                )
+            };
+            let rule = local.to_string();
+            vec![
+                named("natglobalprefixes", global.to_string()),
+                named("natlocalprefixes", local.to_string()),
+                (
+                    "natpolicyrules",
+                    Box::new(move |items| {
+                        set(
+                            &mut items[0],
+                            "destination_prefixes_id",
+                            json!(rule.as_str()),
+                        )
+                    }),
+                ),
+            ]
+        }
+
+        /// A rule that names one of two filters of one name is written with
+        /// the id that filter has in the target tenant.
+        #[test]
+        fn rev71_mut_a_name_with_its_collection_gets_the_id_of_that_one() {
+            let base = Scratch::new("rev71-mut-points");
+            let mut snapshot = lan("901", "902");
+            let (_, edit) = snapshot.pop().unwrap();
+            snapshot.push((
+                "natpolicyrules",
+                Box::new(move |items| {
+                    edit(items);
+                    set(&mut items[0], "description", json!("Changed"));
+                }),
+            ));
+            let snap = exported(&base, "sdwan", &snapshot, false);
+            let file = snap.join("tenant/sdwan/natpolicyrules.yaml");
+            let text = std::fs::read_to_string(file).unwrap();
+            has(
+                &text,
+                &["  destination_prefixes_id: natlocalprefixes/lan\n"],
+            );
+            let tenant = lan("801", "802");
+            let (importer, t) = lab("sdwan", &tenant);
+            t.respond_api("sdwan", 200, r#"{"id": "1", "_etag": 4}"#)
+                .respond_api("sdwan", 200, r#"{"id": "1", "_etag": 5}"#);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, "sdwan", listings("sdwan", &tenant));
+            assert_eq!(sent.len(), 2, "{out}");
+            assert_eq!(sent[1].2["destination_prefixes_id"], "802");
+        }
+
+        /// The delete check knows which of two objects of one name a rule
+        /// that stays names: that one is kept, and the other one goes.
+        #[test]
+        fn rev71_mut_a_delete_is_refused_for_the_object_a_rule_names_and_not_its_namesake() {
+            for (gone, refused) in [("natlocalprefixes", true), ("natglobalprefixes", false)] {
+                let base = Scratch::new("rev71-mut-namesake");
+                let snap = exported(&base, "sdwan", &lan("901", "902"), false);
+                // The snapshot loses the filter and keeps the rule.
+                let file = snap.join(format!("tenant/sdwan/{gone}.yaml"));
+                let text = std::fs::read_to_string(&file).unwrap();
+                let kept: Vec<Value> = match crate::yaml::parse(&text).unwrap() {
+                    Value::Array(items) => {
+                        items.into_iter().filter(|v| v["name"] != "lan").collect()
+                    }
+                    _ => panic!("{text}"),
+                };
+                std::fs::write(&file, crate::yaml::emit(&Value::Array(kept))).unwrap();
+                let (importer, _) = lab("sdwan", &lan("901", "902"));
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                let delete = format!("delete tenant sdwan/{gone}/lan\n");
+                match refused {
+                    true => {
+                        let error = format!("{:#}", result.unwrap_err());
+                        has(
+                            &error,
+                            &[&format!(
+                                "cannot delete tenant sdwan/{gone}/lan: still named by tenant \
+                                 sdwan/natpolicyrules/example-natpolicyrules \
+                                 (example-natpolicysets)"
+                            )],
+                        );
+                    }
+                    false => {
+                        assert!(result.is_ok(), "{result:?}\n{out}");
+                        has(&out, &[&delete]);
+                    }
+                }
+            }
+        }
+
+        /// The one enterprise prefix set is written at its path. The answer
+        /// of the API holds no name for it, so the name scmuggler gives it
+        /// in a snapshot is no part of the request.
+        #[test]
+        fn rev71_mut_bug_the_enterprise_prefixes_are_sent_without_a_made_up_name() {
+            let base = Scratch::new("rev71-mut-enterprise");
+            let changed = with(
+                "enterpriseprefixset",
+                "ipv4_enterprise_prefixes",
+                json!(["10.0.0.0/8"]),
+            );
+            let snap = exported(&base, "sdwan", &[changed], false);
+            let (importer, t) = lab("sdwan", &[]);
+            let stored = scope::fixtures::body("sdwan", "enterpriseprefixset");
+            t.respond_api("sdwan", 200, stored)
+                .respond_api("sdwan", 200, stored);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent = writes_after(&t, "sdwan", listings("sdwan", &[]));
+            let path = "/sdwan/v2.1/api/enterpriseprefixset";
+            assert_eq!(lines(&sent), [format!("GET {path}"), format!("PUT {path}")]);
+            assert_eq!(sent[1].2["ipv4_enterprise_prefixes"], json!(["10.0.0.0/8"]));
+            assert_eq!(sent[1].2.get("name"), None, "{}", sent[1].2);
+        }
+
+        /// The listing of the application definitions holds the custom ones
+        /// too. A rule that names one names it through `appdefs-custom`
+        /// alone, so the name needs no collection in front.
+        #[test]
+        fn rev71_mut_bug_a_rule_names_a_custom_application_by_its_name() {
+            let base = Scratch::new("rev71-mut-app");
+            let id = "00000000-0000-4000-8000-000000003009";
+            let edits: Vec<Edit> = vec![
+                copied(
+                    "appdefs",
+                    vec![
+                        ("id", json!(id)),
+                        ("display_name", json!("example-appdefs-custom")),
+                        ("app_type", json!("custom")),
+                    ],
+                ),
+                with("networkpolicyrules", "app_def_ids", json!([id])),
+            ];
+            let snap = exported(&base, "sdwan", &edits, false);
+            let file = snap.join("tenant/sdwan/networkpolicyrules.yaml");
+            let text = std::fs::read_to_string(file).unwrap();
+            has(&text, &["app_def_ids:\n    - example-appdefs-custom\n"]);
+        }
+    }
+
     mod item_28 {
         use super::item_26::{listings, named, queue, set, writes_after, Edit};
         use super::*;
@@ -32492,12 +34095,13 @@ mod tests {
         #[test]
         fn a_new_set_gets_its_rules_and_then_its_order() {
             let base = Scratch::new("item28-new-set");
-            let snap = exported(&base, &[]);
+            let stackless = || with("sites", "nat_policysetstack_id", Value::Null);
+            let snap = exported(&base, &[stackless()]);
             let tenant: Vec<Edit> = vec![
                 clear("natpolicysets"),
                 clear("natpolicyset-order"),
                 clear("natpolicysetstacks"),
-                with("sites", "nat_policysetstack_id", Value::Null),
+                stackless(),
             ];
             let (importer, t) = lab(&tenant);
             let stored = r#"{"id": "set-T", "_etag": 1, "name": "example-natpolicysets",
@@ -33052,7 +34656,7 @@ mod tests {
                 all("natpolicyset-order", no_order().into()),
             ];
             let (importer, t) = lab(&tenant);
-            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            let (result, out, _) = run_with(&snap, &[], false, Some(importer));
             assert!(result.is_ok(), "{result:?}\n{out}");
             has(
                 &out,
@@ -33124,7 +34728,7 @@ mod tests {
             );
             has(
                 &out,
-                &["nothing to do in what was planned; 33 marked `?` not planned\n"],
+                &["nothing to do in what was planned; 35 marked `?` not planned\n"],
             );
             assert!(sent(&t, &[]).is_empty());
             let _ = named;

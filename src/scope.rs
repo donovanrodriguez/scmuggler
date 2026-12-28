@@ -69,6 +69,8 @@ pub enum RefForm {
     Id,
     /// As `Id`, with the ids in one string, separated by commas.
     IdsWithCommas,
+    /// As `Id`, with ids the listing gives as numbers.
+    Number,
 }
 
 impl IdRef {
@@ -81,6 +83,20 @@ impl IdRef {
             id_key: key,
             revision_key: None,
             form: RefForm::Id,
+            or: &[],
+        }
+    }
+
+    /// A reference of the `RefForm::Number` form.
+    pub const fn number(path: &'static str, key: &'static str, to: &'static str) -> Self {
+        let id = IdRef::id(path, key, to);
+        IdRef {
+            path: id.path,
+            to: id.to,
+            name_key: id.name_key,
+            id_key: id.id_key,
+            revision_key: None,
+            form: RefForm::Number,
             or: &[],
         }
     }
@@ -103,6 +119,21 @@ impl IdRef {
         std::iter::once(self.to).chain(self.or.iter().copied())
     }
 
+    /// The collections and names a value of this reference can mean. A
+    /// name that objects of two of its collections have is stored with the
+    /// collection in front (`data-patterns/Name`), so it means one.
+    pub fn points<'n>(&self, name: &'n str) -> Vec<(&'static str, &'n str)> {
+        if !self.or.is_empty() {
+            let told = self
+                .targets()
+                .find_map(|to| Some((to, name.strip_prefix(to)?.strip_prefix('/')?)));
+            if let Some(told) = told {
+                return vec![told];
+            }
+        }
+        self.targets().map(|to| (to, name)).collect()
+    }
+
     /// True when the reference can name an object of `collection`.
     pub fn names(&self, collection: &str) -> bool {
         self.targets().any(|t| t == collection)
@@ -110,7 +141,10 @@ impl IdRef {
 
     /// True when the snapshot holds names where the listing held ids.
     pub fn swaps(&self) -> bool {
-        matches!(self.form, RefForm::Id | RefForm::IdsWithCommas)
+        matches!(
+            self.form,
+            RefForm::Id | RefForm::IdsWithCommas | RefForm::Number
+        )
     }
 }
 
@@ -129,12 +163,45 @@ fn swap_values(form: RefForm, v: Option<&Value>) -> Vec<&str> {
 }
 
 /// Replaces each string a swap key holds with what `change` gives for it.
+///
+/// `naming` is true when ids become names, and false when names become ids.
 fn swap_each(
     form: RefForm,
+    naming: bool,
     holder: &mut json::Map,
     key: &str,
     change: &mut dyn FnMut(&str) -> Result<String, String>,
 ) -> Result<(), String> {
+    // A number the listing gives becomes a name (a text, also when the
+    // name is made of digits), or stays when no listing has it; an id that
+    // goes out for a name becomes a number again.
+    let mut number = |v: &mut Value| -> Result<(), String> {
+        match (&*v, naming) {
+            (Value::Number(n), true) => {
+                let was = n.to_string();
+                let now = change(&was)?;
+                if now != was {
+                    *v = Value::from(now);
+                }
+            }
+            (Value::String(s), false) if !s.is_empty() => {
+                let now = change(s)?;
+                *v = match now.parse::<u64>() {
+                    Ok(id) => Value::from(id),
+                    Err(_) => Value::from(now),
+                };
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+    if form == RefForm::Number {
+        return match holder.get_mut(key) {
+            Some(Value::Array(members)) => members.iter_mut().try_for_each(number),
+            Some(v) => number(v),
+            None => Ok(()),
+        };
+    }
     match (form, holder.get_mut(key)) {
         (RefForm::IdsWithCommas, Some(Value::String(s))) => {
             let parts: Vec<&str> = s
@@ -164,6 +231,9 @@ fn swap_each(
 pub enum At {
     /// `<path>/<id>`.
     IdInPath,
+    /// `<path>` alone, which names the one object there is (the ciphers of
+    /// a site, the enterprise prefix set).
+    Path,
     /// `<path>/<name>`, the name percent-encoded.
     NameInPath,
     /// `<path>?<param>=<name>`.
@@ -171,6 +241,80 @@ pub enum At {
     /// `<path>` alone. An update adds these keys to the object it sends; a
     /// delete sends a body of these keys alone.
     Body(&'static [(&'static str, Part)]),
+}
+
+/// An id that an update adds to its body (`TenantCollection::update_adds`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Added {
+    /// The id of the object this one belongs to.
+    Parent,
+    /// The id of the tenant service group.
+    Tenant,
+}
+
+/// How an object goes out as `multipart/form-data`. The file is built from
+/// the object, so a snapshot holds what is in it as ordinary YAML.
+#[derive(Debug, Clone, Copy)]
+pub struct Upload {
+    /// The part that holds the other keys as one JSON object; without it
+    /// each key is a part of its own.
+    pub json: Option<&'static str>,
+    /// The part that holds the file.
+    pub file: &'static str,
+    /// The file name, unless the object holds one under this key of `json`.
+    pub file_name: &'static str,
+    /// The content type of the file; the API checks it (seen live).
+    pub kind: &'static str,
+    pub named_by: Option<&'static str>,
+    /// The path of what the file holds: a text, a list of texts, or a list
+    /// of objects with the text under the last key. One line each.
+    pub from: &'static str,
+}
+
+impl Upload {
+    /// What the file holds: the text at `from`, or one line per entry of
+    /// the list there. An entry is a text, or an object with the text under
+    /// the last key of `from`. A file without text, an entry of another
+    /// form, and an entry with a line break are errors, because the file
+    /// would say something else than the snapshot.
+    pub fn text(&self, body: &Value) -> Result<String, String> {
+        fn lines(v: &Value, path: &[&str], out: &mut Vec<String>) -> Result<(), ()> {
+            match (v, path) {
+                (Value::Array(members), _) => members.iter().try_for_each(|m| lines(m, path, out)),
+                (Value::Object(map), [key, rest @ ..]) => match map.get(*key) {
+                    Some(child) => lines(child, rest, out),
+                    None => Err(()),
+                },
+                (Value::String(text), [] | [_]) => {
+                    out.push(text.clone());
+                    Ok(())
+                }
+                _ => Err(()),
+            }
+        }
+        let path: Vec<&str> = self.from.split('.').collect();
+        let mut found = Vec::new();
+        let read = lines(body, &path, &mut found);
+        if read.is_err() || found.iter().all(|line| line.trim().is_empty()) {
+            return Err(format!(
+                "the snapshot does not hold the text of `{}` that the upload needs",
+                path[0]
+            ));
+        }
+        // A list is one line per entry; a certificate is one text.
+        let list = matches!(body.get(path[0]), Some(Value::Array(_) | Value::Object(_)));
+        if list && found.iter().any(|line| line.contains(['\n', '\r'])) {
+            return Err(format!(
+                "an entry of `{}` holds a line break, which would make two entries of it",
+                path[0]
+            ));
+        }
+        let mut text = found.join("\n");
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        Ok(text)
+    }
 }
 
 /// A value that `At::Body` puts into a request body.
@@ -478,6 +622,43 @@ pub struct TenantCollection {
     /// collection and adds the keys of a listed object that the body
     /// lacks: `false` for a lock flag, `null` for any other.
     pub whole_schema: bool,
+    /// True when the server makes objects of this collection itself, with
+    /// the object they belong to (the default hub cluster of a site, its
+    /// ciphers). A create first looks whether the server made one under
+    /// the name and then updates that one.
+    pub server_made: bool,
+    /// Lists whose order says nothing (a path like one of `refs`): the API
+    /// gives them in another order each time (seen live), so a snapshot
+    /// sorts them.
+    pub sets: &'static [&'static str],
+    /// The object is written as a form with a file (`Upload`).
+    pub upload: Option<Upload>,
+    /// The key that takes the text of `GET <list_path>/<id>/<segment>`:
+    /// the segment and the key (a certificate the listing only names).
+    pub download: Option<(&'static str, &'static str)>,
+    /// Attributes a create sends as `null` when the body lacks them: the
+    /// API refuses a create without them, and a snapshot does not hold
+    /// them (they name devices, or the listing never shows them).
+    pub create_nulls: &'static [&'static str],
+    /// Keys an update adds: the id of the object this one belongs to, or
+    /// of the tenant service group.
+    pub update_adds: &'static [(&'static str, Added)],
+    /// The flag of the objects that are written before the others of the
+    /// collection (the default cluster of a hub holds every spoke until
+    /// its update gives them up).
+    pub first: Option<&'static str>,
+    /// A list whose members belong to one object of the collection at a
+    /// time (the spokes of a hub): an object that gets a member is written
+    /// after the ones that give one up.
+    pub exclusive: Option<&'static str>,
+    /// The flag of an object that every place has and that is changed and
+    /// never deleted (the default cluster of a hub, the baseline rule of a
+    /// browser policy).
+    pub standing: Option<&'static str>,
+    /// The first version whose exports hold objects of this collection
+    /// whole. An older snapshot lacks a part of them (or holds ids in place
+    /// of names), so it is neither compared nor imported.
+    pub whole_since: (u32, u32),
     /// With `detail`: only the items that are not locked are read by id
     /// (a predefined posture check is kept as listed).
     pub detail_unlocked: bool,
@@ -596,6 +777,10 @@ pub struct TenantCollection {
     /// total must equal that page's count or the first total.
     pub page_total: bool,
 }
+
+/// The version since which the collections that item 71 made writable are
+/// held whole.
+pub const WHOLE_71: (u32, u32) = (0, 3);
 
 /// The `type` values of a browser application that a tenant can create;
 /// every other application is shipped content.
@@ -832,6 +1017,16 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     headers: &[],
     body_etag: None,
     whole_schema: false,
+    server_made: false,
+    sets: &[],
+    upload: None,
+    download: None,
+    create_nulls: &[],
+    update_adds: &[],
+    first: None,
+    exclusive: None,
+    standing: None,
+    whole_since: (0, 0),
     detail_unlocked: false,
     secret_urls: &[],
     never_kept: &[],
@@ -1085,22 +1280,6 @@ pub static SETUP: TenantApi = TenantApi {
 /// rest of what the server adds (`license_type`, `status`).
 const DLP_STRIP: &[&str] = &["id", "version", "tenant_id", "audit_metadata"];
 
-/// Keys under which a DLP object holds the id of another object: the
-/// patterns, dictionaries, and document types of a detection rule, an EDM
-/// dataset, data profiles, exception rules, and end-user coaching templates,
-/// and the directory users and groups of a policy scope.
-const DLP_IDS: &[&str] = &[
-    "id",
-    "edm_dataset_id",
-    "data_profile_id",
-    "data_profile_ids",
-    "dataProfileId",
-    "euc_template_id",
-    "unique_id",
-    "user_ids",
-    "user_group_ids",
-];
-
 /// A predefined DLP object, one with a type this version does not know,
 /// and one a parent tenant manages are never written.
 const DLP_LOCKS: &[Lock] = &[
@@ -1125,25 +1304,6 @@ fn is_deleted_pattern(v: &Value) -> bool {
 fn is_deleted_profile(v: &Value) -> bool {
     v.get("profile_status").and_then(Value::as_str) == Some("deleted")
 }
-
-/// The data profiles a DLP object names by their ids.
-const BY_DATA_PROFILE_ID: &[IdLink] = &[
-    IdLink {
-        under: "",
-        key: "data_profile_id",
-        to: &["data-profiles"],
-    },
-    IdLink {
-        under: "",
-        key: "dataProfileId",
-        to: &["data-profiles"],
-    },
-    IdLink {
-        under: "",
-        key: "data_profile_ids",
-        to: &["data-profiles"],
-    },
-];
 
 const DATA_PATTERNS: &str = "/v2/api/data-patterns";
 const DATA_PROFILES: &str = "/v2/api/data-profiles";
@@ -1262,6 +1422,7 @@ pub static DLP: TenantApi = TenantApi {
         },
         TenantCollection {
             name: "dictionaries",
+            whole_since: WHOLE_71,
             list_path: "/v2/api/dictionaries",
             list_key: "content",
             query: &[("keywords", "true")],
@@ -1278,10 +1439,29 @@ pub static DLP: TenantApi = TenantApi {
                 "keywords",
                 "is_parent_managed",
             ]),
-            reason: "a dictionary is created and replaced by uploading its keyword file \
-                     (multipart/form-data), which scmuggler does not send",
+            sends: Some(&[
+                "name",
+                "category",
+                "description",
+                "is_case_sensitive",
+                "region_name",
+                "keywords",
+            ]),
+            // The API takes a second dictionary under a name (seen live).
+            same_name_twice: true,
+            upload: Some(Upload {
+                json: Some("json"),
+                file: "file",
+                file_name: "keywords.txt",
+                kind: "text/plain",
+                named_by: Some("original_file_name"),
+                from: "keywords",
+            }),
+            create_path: "/v2/api/dictionaries",
+            update_path: "/v2/api/dictionaries",
+            delete_path: "/v2/api/dictionaries",
             noun: "dictionary",
-            ..READ_ONLY
+            ..PLAIN
         },
         TenantCollection {
             name: "document-types",
@@ -1315,27 +1495,24 @@ pub static DLP: TenantApi = TenantApi {
         },
         TenantCollection {
             name: "data-profiles",
+            whole_since: WHOLE_71,
             list_path: DATA_PROFILES,
             list_key: "content",
-            strip: DLP_STRIP,
+            // The version a rule names is the one the object has now, and
+            // the API fills it in (seen live).
+            strip: &[
+                "id",
+                "version",
+                "tenant_id",
+                "audit_metadata",
+                "detection_rules.**.version",
+            ],
             id_shape: IdShape::Token,
-            id_keys: DLP_IDS,
-            id_links: &[
-                IdLink {
-                    under: "detection_rules",
-                    key: "id",
-                    to: &["data-patterns", "dictionaries", "document-types"],
-                },
-                IdLink {
-                    under: "detection_rules",
-                    key: "edm_dataset_id",
-                    to: &["edm-datasets"],
-                },
-                IdLink {
-                    under: "detection_rules",
-                    key: "data_profile_ids",
-                    to: &["data-profiles"],
-                },
+            refs: &[
+                IdRef::id("detection_rules.**", "id", "data-patterns")
+                    .or(&["dictionaries", "document-types"]),
+                IdRef::id("detection_rules.**", "edm_dataset_id", "edm-datasets"),
+                IdRef::number("detection_rules.**", "data_profile_ids", "data-profiles"),
             ],
             archived: Some(is_deleted_profile),
             locked: DLP_TYPED_LOCKS,
@@ -1350,6 +1527,8 @@ pub static DLP: TenantApi = TenantApi {
             sends: Some(PROFILE_KEYS),
             create_path: DATA_PROFILES,
             update_path: DATA_PROFILES,
+            // The lab tenant answered a delete with 204 and kept the
+            // profile (seen live on 2026-12-27).
             deletes: false,
             reason: "the API has no delete request for a data profile",
             noun: "data profile",
@@ -1357,12 +1536,24 @@ pub static DLP: TenantApi = TenantApi {
         },
         TenantCollection {
             name: "data-filtering-profiles",
+            whole_since: WHOLE_71,
             list_path: DATA_FILTERING,
             list_key: "content",
             strip: DLP_STRIP,
             id_shape: IdShape::Token,
-            id_keys: DLP_IDS,
-            id_links: BY_DATA_PROFILE_ID,
+            id_keys: &[
+                "id",
+                "edm_dataset_id",
+                "data_profile_ids",
+                "euc_template_id",
+                "unique_id",
+                "user_ids",
+                "user_group_ids",
+            ],
+            refs: &[
+                IdRef::number("**", "data_profile_id", "data-profiles"),
+                IdRef::number("**", "dataProfileId", "data-profiles"),
+            ],
             locked: DLP_TYPED_LOCKS,
             keep: Some(&[
                 "name",
@@ -1388,9 +1579,12 @@ pub static DLP: TenantApi = TenantApi {
             // The request schema has no `name`.
             sends: Some(FILTERING_KEYS),
             update_path: DATA_FILTERING,
-            creates: false,
+            // The server makes one with each data profile and takes it away
+            // with it (seen live).
+            server_made: true,
+            create_path: DATA_FILTERING,
             deletes: false,
-            reason: "the API has no create or delete request for a data filtering profile",
+            reason: "a data filtering profile goes with its data profile",
             noun: "data filtering profile",
             ..PLAIN
         },
@@ -1413,12 +1607,23 @@ pub static DLP: TenantApi = TenantApi {
         },
         TenantCollection {
             name: "endpoint-policies",
+            whole_since: WHOLE_71,
             list_path: ENDPOINT_POLICIES,
             list_key: "content",
             strip: DLP_STRIP,
             id_shape: IdShape::Token,
-            id_keys: DLP_IDS,
-            id_links: BY_DATA_PROFILE_ID,
+            id_keys: &[
+                "id",
+                "edm_dataset_id",
+                "euc_template_id",
+                "unique_id",
+                "user_ids",
+                "user_group_ids",
+            ],
+            refs: &[
+                IdRef::number("**", "data_profile_id", "data-profiles"),
+                IdRef::number("**", "data_profile_ids", "data-profiles"),
+            ],
             keep: Some(ENDPOINT_KEYS),
             sends: Some(ENDPOINT_KEYS),
             create_path: ENDPOINT_POLICIES,
@@ -1939,16 +2144,27 @@ pub static ADNS: TenantApi = TenantApi {
     collections: &[
         TenantCollection {
             name: "ca-certs",
+            whole_since: WHOLE_71,
             list_path: "/adns-resolver/v1/ca-certs",
             paging: ADNS_ONE_PAGE,
             strip: &["id", "download_path"],
-            keep: Some(&["name"]),
-            reason: "a CA certificate is uploaded as a file (multipart/form-data), which \
-                     scmuggler does not send",
-            noun: "CA certificate",
-            creates: false,
+            keep: Some(&["name", "certificate"]),
+            sends: Some(&["name", "certificate"]),
+            download: Some(("download", "certificate")),
+            upload: Some(Upload {
+                json: None,
+                file: "cert",
+                file_name: "ca.pem",
+                kind: "application/x-pem-file",
+                named_by: None,
+                from: "certificate",
+            }),
+            create_path: "/adns-resolver/v1/ca-certs:upload",
+            create_reply: Reply::Under("item"),
+            delete_path: "/adns-resolver/v1/ca-certs",
             changes: false,
-            deletes: false,
+            reason: "the API has no request that replaces a CA certificate",
+            noun: "CA certificate",
             ..UNDER_DATA
         },
         TenantCollection {
@@ -1981,6 +2197,7 @@ pub static ADNS: TenantApi = TenantApi {
         },
         TenantCollection {
             name: "custom-fqdns",
+            whole_since: WHOLE_71,
             list_path: "/adns-resolver/v1/custom-fqdns",
             // The answer by id holds the FQDNs as a page (`{data, limit,
             // offset, total}`) under `item`, and the client reads every
@@ -1999,12 +2216,21 @@ pub static ADNS: TenantApi = TenantApi {
                 limit: ("fqdn-limit", 1000),
                 offset: "fqdn-offset",
             }),
-            reason: "a custom FQDN list is created and replaced by uploading its FQDN file \
-                     (multipart/form-data), which scmuggler does not send",
+            sends: Some(&["name", "description", "fqdns"]),
+            upload: Some(Upload {
+                json: None,
+                file: "fqdns",
+                file_name: "fqdns.txt",
+                kind: "text/plain",
+                named_by: None,
+                from: "fqdns.data.fqdn",
+            }),
+            create_path: "/adns-resolver/v1/custom-fqdns",
+            create_reply: Reply::Under("data"),
+            update_path: "/adns-resolver/v1/custom-fqdns",
+            update_reply: Reply::Ignored,
+            delete_path: "/adns-resolver/v1/custom-fqdns",
             noun: "custom FQDN list",
-            creates: false,
-            changes: false,
-            deletes: false,
             ..UNDER_DATA
         },
         TenantCollection {
@@ -3603,6 +3829,11 @@ fn each<'v>(v: &'v Value, parts: &[&str], found: &mut Vec<&'v Value>) {
                 each(m, parts, found);
             }
         }
+        // `**` stands for every object below, at any depth.
+        Value::Object(map) if parts.first() == Some(&"**") => {
+            each(v, &parts[1..], found);
+            map.values().for_each(|child| each(child, parts, found));
+        }
         Value::Object(map) => match parts.split_first() {
             None => found.push(v),
             Some((key, rest)) => {
@@ -3624,6 +3855,15 @@ fn each_mut(
         Value::Array(members) => members
             .iter_mut()
             .try_for_each(|m| each_mut(m, parts, change)),
+        Value::Object(_) if parts.first() == Some(&"**") => {
+            each_mut(v, &parts[1..], change)?;
+            match v.as_object_mut() {
+                Some(map) => map
+                    .values_mut()
+                    .try_for_each(|child| each_mut(child, parts, change)),
+                None => Ok(()),
+            }
+        }
         Value::Object(map) => match parts.split_first() {
             None => change(map),
             Some((key, rest)) => match map.get_mut(*key) {
@@ -3666,8 +3906,64 @@ fn take_at(fields: &mut json::Map, path: &[&str]) -> Option<Value> {
     }
 }
 
+/// True for a text that has the form of a server id: twelve or more digits
+/// (Prisma SD-WAN), 24 hex digits (Enterprise DLP), or a UUID. No name was
+/// seen to have one of these forms.
+pub fn looks_listed(s: &str) -> bool {
+    (s.len() >= 12 && s.bytes().all(|b| b.is_ascii_digit()))
+        || (s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        || crate::client::is_uuid(s)
+}
+
+/// The host of a URL without its user info, for a plan line.
+pub fn url_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    host.rsplit('@').next().unwrap_or_default()
+}
+
+/// Puts what `path` names in `from` and `to` lacks back into `to`. A
+/// member of an array gets it from the member of `from` that is equal to it
+/// without that value; one without such a partner stays as it is.
+fn carry_at(from: &Value, to: &mut Value, path: &[&str]) {
+    match (from, to, path) {
+        (Value::Array(old), Value::Array(new), _) => {
+            for member in new.iter_mut() {
+                let partner = old.iter().find(|o| {
+                    let mut bare = (*o).clone();
+                    remove_at(&mut bare, path);
+                    bare == *member
+                });
+                if let Some(partner) = partner {
+                    carry_at(partner, member, path);
+                }
+            }
+        }
+        (Value::Object(old), Value::Object(new), [last]) => {
+            if let (Some(value), false) = (old.get(*last), new.contains_key(*last)) {
+                new.insert(last.to_string(), value.clone());
+            }
+        }
+        (Value::Object(old), Value::Object(new), [first, rest @ ..]) => {
+            if let (Some(old), Some(new)) = (old.get(*first), new.get_mut(*first)) {
+                carry_at(old, new, rest);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Removes what `path` names below `v`; an array on the way adds no part.
 fn remove_at(v: &mut Value, path: &[&str]) {
+    if path.first() == Some(&"**") {
+        remove_at(v, &path[1..]);
+        match v {
+            Value::Object(fields) => fields.values_mut().for_each(|c| remove_at(c, path)),
+            Value::Array(members) => members.iter_mut().for_each(|m| remove_at(m, path)),
+            _ => {}
+        }
+        return;
+    }
     match (v, path) {
         (Value::Array(members), _) => members.iter_mut().for_each(|m| remove_at(m, path)),
         (Value::Object(fields), [last]) => {
@@ -4000,7 +4296,7 @@ impl TenantCollection {
         let by_id = |at: At| match at {
             At::IdInPath => true,
             At::Body(parts) => parts.iter().any(|(_, p)| *p == Part::IdList),
-            At::NameInPath | At::NameInQuery(_) => false,
+            At::NameInPath | At::NameInQuery(_) | At::Path => false,
         };
         (self.changes && by_id(self.update_at))
             || (self.deletes && by_id(self.delete_at))
@@ -4026,8 +4322,8 @@ impl TenantCollection {
     /// `null` at a secret path is no secret (the API lists `null` there
     /// and an update takes it back, seen live for the pre-shared key),
     /// and the made secret itself is allowed in a create and in nothing
-    /// else. For every other object any other value at a secret path
-    /// counts, a `null` too.
+    /// else. For an object of such a collection that does not use that
+    /// secret any other value at a secret path counts, a `null` too.
     pub fn secret_blocks(&self, v: &Value, create: bool) -> bool {
         let uses_new = self.new_secret.filter(|new| new.applies(v));
         let mut rest = v.clone();
@@ -4037,11 +4333,11 @@ impl TenantCollection {
             }
             new.set(&mut rest, Value::Null);
         }
-        let null_is_none = uses_new.is_some();
+        // The planner says what a `null` means for the other collections.
+        let null_is_none = uses_new.is_some() || self.new_secret.is_none();
         self.secret_in_url(&rest)
             || crate::snapshot::has_secret_value_where(&rest, self.secrets, &|at| {
-                let given = crate::snapshot::plain_text(at).is_some();
-                !(given || (null_is_none && matches!(at, Value::Null)))
+                !crate::snapshot::sendable_as_listed(at, null_is_none)
             })
     }
 
@@ -4073,7 +4369,7 @@ impl TenantCollection {
     pub fn new_object_lacks_secret(&self, v: &Value) -> bool {
         self.secret_in_url(v)
             || crate::snapshot::has_secret_value_where(v, self.secrets, &|at| {
-                !(crate::snapshot::plain_text(at).is_some() || matches!(at, Value::Null))
+                !crate::snapshot::sendable_as_listed(at, true)
             })
     }
 
@@ -4081,7 +4377,7 @@ impl TenantCollection {
     pub fn has_secret_but_plain(&self, v: &Value) -> bool {
         self.secret_in_url(v)
             || crate::snapshot::has_secret_value_where(v, self.secrets, &|at| {
-                crate::snapshot::plain_text(at).is_none()
+                !crate::snapshot::sendable_as_listed(at, false)
             })
     }
 
@@ -4117,7 +4413,7 @@ impl TenantCollection {
             At::Body(parts) => parts
                 .iter()
                 .any(|(_, p)| matches!(p, Part::Name | Part::NameList)),
-            At::IdInPath => false,
+            At::Path | At::IdInPath => false,
         };
         let usable = !name.trim().is_empty();
         match in_path {
@@ -4236,23 +4532,86 @@ impl TenantCollection {
                 _ => false,
             }
         }
-        (!self.id_keys.is_empty() && walk(v, self.id_keys)) || !self.unresolved_ids(v).is_empty()
+        (!self.id_keys.is_empty() && walk(v, self.id_keys))
+            || !self.unresolved_ids(v).is_empty()
+            || self.holds_number_id(v)
     }
 
-    /// The ids `v` still holds under a reference to more than one
-    /// collection (`IdRef::or`). `localize_with` leaves the listed id in
-    /// place of a name that two of those collections hold, and nothing in
-    /// the snapshot says so but the value itself: an id of the one API
-    /// with such references (Prisma SD-WAN) is a number of many digits,
-    /// which no name of that API was seen to be, so a value of twelve or
-    /// more digits, or a UUID, counts as an id. Such an object is written
-    /// only into the tenant it came from.
-    pub fn unresolved_ids<'v>(&self, v: &'v Value) -> Vec<&'v str> {
-        let looks_listed = |s: &str| {
-            (s.len() >= 12 && s.bytes().all(|b| b.is_ascii_digit())) || crate::client::is_uuid(s)
+    /// Puts back into `body` what a snapshot leaves out inside the keys an
+    /// update sends (`strip` paths with a `.`: a name of a device inside an
+    /// object), from the object as the tenant has it.
+    pub fn carry_stripped(&self, stored: &Value, body: &mut Value) {
+        for path in self.strip.iter().filter(|p| p.contains('.')) {
+            carry_at(stored, body, &parts(path));
+        }
+    }
+
+    /// True for an object that is never deleted because every place has
+    /// one (`standing`).
+    pub fn stands(&self, v: &Value) -> bool {
+        self.standing
+            .is_some_and(|key| v.get(key) == Some(&Value::Bool(true)))
+    }
+
+    /// True when a key that is there to stay out of snapshots holds
+    /// something else than the placeholder (typed by hand).
+    pub fn holds_never_kept(&self, v: &Value) -> bool {
+        crate::snapshot::has_secret_value_where(v, self.never_kept, &|at| {
+            !matches!(at, Value::Null) && at.as_str() != Some(crate::snapshot::SECRET_PLACEHOLDER)
+        })
+    }
+
+    /// The text of the file an upload of `v` carries, or why there is
+    /// none: an upload replaces what the tenant has, so a list that was
+    /// read in part, or that is not there, is never sent.
+    pub fn upload_text(&self, v: &Value) -> Result<Option<String>, String> {
+        let Some(upload) = self.upload else {
+            return Ok(None);
         };
+        if let Some(pages) = self.detail_pages {
+            let list = v.get(pages.key);
+            let read = list
+                .and_then(|l| l.get(pages.items)?.as_array())
+                .map(Vec::len);
+            let total = list.and_then(|l| l.get(pages.total)?.as_u64());
+            if let (Some(read), Some(total)) = (read, total) {
+                if (read as u64) < total {
+                    return Err(format!(
+                        "it holds {read} of the {total} entries of `{}`, and an upload replaces \
+                         the whole list",
+                        pages.key
+                    ));
+                }
+            }
+        }
+        upload.text(v).map(Some)
+    }
+
+    /// Whether a reference by number (`RefForm::Number`) still holds one:
+    /// an export puts the name of the object there, so a number is an id of
+    /// the source tenant that no listing had.
+    fn holds_number_id(&self, v: &Value) -> bool {
+        let number = |held: &Value| match held {
+            Value::Array(members) => members.iter().any(|m| matches!(m, Value::Number(_))),
+            held => matches!(held, Value::Number(_)),
+        };
+        let by_number = self.refs.iter().filter(|r| r.form == RefForm::Number);
+        by_number.into_iter().any(|r| {
+            let mut holders = Vec::new();
+            each(v, &parts(r.path), &mut holders);
+            holders
+                .iter()
+                .any(|holder| holder.get(r.id_key).is_some_and(number))
+        })
+    }
+
+    /// The ids `v` still holds under a reference. `localize_with` leaves
+    /// the listed id of an object that no listing has, and nothing in the
+    /// snapshot says so but the value itself (`looks_listed`). Such an
+    /// object is written only into the tenant it came from.
+    pub fn unresolved_ids<'v>(&self, v: &'v Value) -> Vec<&'v str> {
         let mut found = Vec::new();
-        for reference in self.refs.iter().filter(|r| r.swaps() && !r.or.is_empty()) {
+        for reference in self.refs.iter().filter(|r| r.swaps()) {
             let mut holders = Vec::new();
             each(v, &parts(reference.path), &mut holders);
             for holder in holders {
@@ -4365,17 +4724,25 @@ impl TenantCollection {
         for reference in self.refs.iter().filter(|r| r.swaps()) {
             for item in raw.iter_mut() {
                 each_mut(item, &parts(reference.path), &mut |holder| {
-                    swap_each(reference.form, holder, reference.id_key, &mut |id| {
+                    swap_each(reference.form, true, holder, reference.id_key, &mut |id| {
                         let found = reference
                             .targets()
                             .find_map(|to| Some((to, name_of(to, id)?)));
                         let name = match found {
                             Some((to, name)) => {
-                                let twice = reference
-                                    .targets()
-                                    .any(|other| other != to && has_name(other, &name));
+                                // A name that itself looks told is told
+                                // too, so that it reads back as itself.
+                                let looks = !reference.or.is_empty()
+                                    && reference.targets().any(|other| {
+                                        name.strip_prefix(other)
+                                            .is_some_and(|rest| rest.starts_with('/'))
+                                    });
+                                let twice = looks
+                                    || reference
+                                        .targets()
+                                        .any(|other| other != to && has_name(other, &name));
                                 match twice {
-                                    true => id.to_string(),
+                                    true => format!("{to}/{name}"),
                                     false => name,
                                 }
                             }
@@ -4659,6 +5026,26 @@ impl TenantCollection {
         item
     }
 
+    /// As `canonical_one`, with the secrets a write can carry (texts in
+    /// the plain form) in place.
+    pub fn sendable_one(&self, item: Value) -> Value {
+        let mut body = self.canonical_one_keeping(item, true);
+        crate::snapshot::each_secret_mut(&mut body, self.secrets, &[], &mut |_, value| {
+            match crate::snapshot::plain_text(value) {
+                Some(_) => None,
+                None => Some(Value::from(crate::snapshot::SECRET_PLACEHOLDER)),
+            }
+        });
+        body
+    }
+
+    /// `item` as an import hands it out when both sides hold the secrets
+    /// the API listed (`snapshot::listed_form`).
+    pub fn with_listed_secrets(&self, mut item: Value) -> Value {
+        crate::snapshot::listed_form(&mut item, self.secrets);
+        item
+    }
+
     /// As `canonical_one`; with `keep_secrets` the values at the `secrets`
     /// paths stay.
     pub fn canonical_one_keeping(&self, mut item: Value, keep_secrets: bool) -> Value {
@@ -4699,12 +5086,23 @@ impl TenantCollection {
                 let path = parts(path);
                 if let Some((last, above)) = path.split_last() {
                     let _ = each_mut(item, above, &mut |holder| {
-                        swap_each(RefForm::Id, holder, last, &mut |url| {
+                        swap_each(RefForm::Id, true, holder, last, &mut |url| {
                             Ok(match is_secret_url(url) {
                                 true => crate::snapshot::SECRET_PLACEHOLDER.to_string(),
                                 false => url.to_string(),
                             })
                         })
+                    });
+                }
+            }
+            for path in self.sets {
+                let path = parts(path);
+                if let Some((last, above)) = path.split_last() {
+                    let _ = each_mut(item, above, &mut |holder| {
+                        if let Some(Value::Array(members)) = holder.get_mut(*last) {
+                            members.sort_by_cached_key(Value::to_string);
+                        }
+                        Ok(())
                     });
                 }
             }
@@ -4734,35 +5132,24 @@ impl TenantCollection {
         if object.as_object().is_none() {
             return Err("the object to write must be a JSON object".to_string());
         }
-        if self.name_of(object).is_none_or(str::is_empty) {
+        // A request that takes no name (a site's settings, a data
+        // filtering profile) is built without one.
+        let unnamed = self
+            .sends
+            .is_some_and(|keys| !keys.contains(&self.name_key));
+        if !unnamed && self.name_of(object).is_none_or(str::is_empty) {
             return Err(format!("the object has no `{}`", self.name_key));
         }
-        // The canonical form holds no secret. A secret scmuggler made for
-        // a new object is the one thing that goes back in.
+        // A secret goes out when scmuggler made it for a new object, when
+        // the user gave it in the file of missing secrets, or when the API
+        // listed it as text (the last two are in the plain form). Any
+        // other text at a secret path is the placeholder.
         let made = self
             .new_secret
             .and_then(|new| new.made(object).cloned().map(|secret| (new, secret)));
-        // So does a secret the user gave in the file of missing secrets,
-        // which is in the plain form at its place.
-        let mut given: Vec<(String, Value)> = Vec::new();
-        let mut probe = object.clone();
-        crate::snapshot::each_secret_mut(&mut probe, self.secrets, &[], &mut |path, value| {
-            if crate::snapshot::plain_text(value).is_some() {
-                given.push((path.to_string(), value.clone()));
-            }
-            None
-        });
-        let mut body = self.canonical_one(object.clone());
+        let mut body = self.sendable_one(object.clone());
         if let Some((new, secret)) = made {
             new.set(&mut body, secret);
-        }
-        if !given.is_empty() {
-            crate::snapshot::each_secret_mut(&mut body, self.secrets, &[], &mut |path, _| {
-                given
-                    .iter()
-                    .find(|(place, _)| place == path)
-                    .map(|(_, value)| value.clone())
-            });
         }
         self.fill_refs(body, known)
     }
@@ -4788,26 +5175,36 @@ impl TenantCollection {
             };
             if reference.swaps() {
                 each_mut(&mut body, &parts(reference.path), &mut |holder| {
-                    swap_each(reference.form, holder, reference.id_key, &mut |name| {
-                        // Two collections that give one id for the name
-                        // mean one object (a caller that only checks the
-                        // shape of a body answers every question alike).
-                        let mut found: Vec<String> = reference
-                            .targets()
-                            .filter_map(|to| known(to, name))
-                            .map(|(id, _)| id)
-                            .collect();
-                        found.dedup();
-                        match found.as_slice() {
-                            [id] => Ok(id.clone()),
-                            [] => Err(unknown()),
-                            _ => Err(format!(
-                                "a reference under `{}` names an object by a name that more \
+                    swap_each(
+                        reference.form,
+                        false,
+                        holder,
+                        reference.id_key,
+                        &mut |name| {
+                            // Two collections that give one id for the name
+                            // mean one object (a caller that only checks the
+                            // shape of a body answers every question alike).
+                            let mut found: Vec<String> = reference
+                                .points(name)
+                                .into_iter()
+                                .filter_map(|(to, name)| known(to, name))
+                                .map(|(id, _)| id)
+                                .collect();
+                            found.dedup();
+                            match found.as_slice() {
+                                [id] => Ok(id.clone()),
+                                // An id no listing had, which the planner lets
+                                // only into the tenant it came from.
+                                [] if looks_listed(name) => Ok(name.to_string()),
+                                [] => Err(unknown()),
+                                _ => Err(format!(
+                                    "a reference under `{}` names an object by a name that more \
                                  than one of the collections it can be in holds",
-                                reference.path
-                            )),
-                        }
-                    })
+                                    reference.path
+                                )),
+                            }
+                        },
+                    )
                 })?;
                 continue;
             }
@@ -4991,7 +5388,10 @@ mod tests {
             for (i, c) in a.collections.iter().enumerate() {
                 for r in c.refs {
                     let at = a.collections.iter().position(|d| d.name == r.to);
-                    assert!(at.is_some_and(|at| at < i), "{} -> {}", c.name, r.to);
+                    // A profile of profiles names its own collection, and is
+                    // written after the ones it names.
+                    let before = |at| at < i || (at == i && r.form == RefForm::Number);
+                    assert!(at.is_some_and(before), "{} -> {}", c.name, r.to);
                 }
             }
         }
@@ -5444,6 +5844,136 @@ mod tests {
         super::api(api).unwrap().collection(name).unwrap()
     }
 
+    /// Test review of item 71: the forms of a reference it added.
+    mod rev71_mut {
+        use super::*;
+
+        /// A name with a collection of the reference in front means that
+        /// one alone. A reference to one collection takes every name whole,
+        /// also one that looks like it.
+        #[test]
+        fn rev71_mut_only_a_reference_to_several_collections_reads_a_prefix() {
+            const TWO: IdRef = IdRef::id("", "k", "aa").or(&["bb"]);
+            assert_eq!(TWO.points("x"), [("aa", "x"), ("bb", "x")]);
+            assert_eq!(TWO.points("bb/x"), [("bb", "x")]);
+            assert_eq!(TWO.points("cc/x"), [("aa", "cc/x"), ("bb", "cc/x")]);
+            assert_eq!(TWO.points("aax"), [("aa", "aax"), ("bb", "aax")]);
+            const ONE: IdRef = IdRef::id("", "k", "aa");
+            assert_eq!(ONE.points("aa/x"), [("aa", "aa/x")]);
+        }
+
+        /// A number at the top of an object and below it becomes the name,
+        /// and goes back as a number; an empty text is no id.
+        #[test]
+        fn rev71_mut_an_id_that_is_a_number_becomes_a_name_and_a_number_again() {
+            let policies = product("dlp", "endpoint-policies");
+            let mut items = vec![json!({"name": "p", "data_profile_id": 7,
+                "classifiers": {"data_profile_id": 8, "data_profile_ids": [7, 9]},
+                "list": [{"data_profile_id": ""}]})];
+            let name = |to: &str, id: &str| match (to, id) {
+                ("data-profiles", "7") => Some("seven".to_string()),
+                ("data-profiles", "8") => Some("eight".to_string()),
+                ("data-profiles", "") => Some("empty".to_string()),
+                _ => None,
+            };
+            policies
+                .localize_with(&mut items, &name, &|_, _| false)
+                .unwrap();
+            assert_eq!(
+                items[0],
+                json!({"name": "p", "data_profile_id": "seven",
+                    "classifiers": {"data_profile_id": "eight", "data_profile_ids": ["seven", 9]},
+                    "list": [{"data_profile_id": ""}]})
+            );
+            // The number no listing had is an id of the source tenant.
+            assert!(policies.holds_ids(&items[0]));
+            assert!(policies.holds_ids(&json!({"name": "p", "data_profile_id": 9})));
+            assert!(!policies.holds_ids(&json!({"name": "p", "data_profile_ids": ["seven"]})));
+            let sent = policies
+                .fill_refs(
+                    json!({"name": "p", "data_profile_id": "seven", "data_profile_ids": ["seven"]}),
+                    &|_, _| Some(("70".to_string(), None)),
+                )
+                .unwrap();
+            assert_eq!(
+                sent,
+                json!({"name": "p", "data_profile_id": 70, "data_profile_ids": [70]})
+            );
+        }
+
+        /// The version a detection rule names is left out at any depth,
+        /// also in the lists of an expression tree, and a version anywhere
+        /// else stays.
+        #[test]
+        fn rev71_mut_the_versions_of_detection_rules_go_at_any_depth() {
+            let profiles = product("dlp", "data-profiles");
+            let item = json!({"name": "p", "version": 9, "detection_rules": [
+                {"version": 1, "expression_tree": {"sub_expressions": [
+                    [{"rule_item": {"id": "x", "version": 2}}], {"version": 3}]}}]});
+            assert_eq!(
+                profiles.canonical_one(item),
+                json!({"name": "p", "detection_rules": [
+                    {"expression_tree": {"sub_expressions": [
+                        [{"rule_item": {"id": "x"}}], {}]}}]})
+            );
+        }
+
+        /// The endpoints of a service binding come in another order each
+        /// time, and the bindings themselves keep theirs.
+        #[test]
+        fn rev71_mut_a_set_is_sorted_and_the_list_that_holds_it_is_not() {
+            let maps = product("sdwan", "servicebindingmaps");
+            let of = |label: &str, ids: Value| json!({"service_label_id": label, "service_endpoint_ids": ids});
+            let map = |first: Value, second: Value| {
+                maps.canonical_one(json!({"name": "m", "service_bindings": [
+                    (of("z", first)), (of("a", second))]}))
+            };
+            let sorted = map(json!(["a", "b", "c"]), json!(["d", "e"]));
+            assert_eq!(map(json!(["c", "a", "b"]), json!(["e", "d"])), sorted);
+            assert_eq!(sorted["service_bindings"][0]["service_label_id"], "z");
+            assert_eq!(
+                sorted["service_bindings"][0]["service_endpoint_ids"],
+                json!(["a", "b", "c"])
+            );
+        }
+
+        /// What goes into a body at a secret path is a text in the plain
+        /// form, a `null`, or the placeholder, and never another text.
+        #[test]
+        fn rev71_mut_a_body_holds_no_secret_that_is_not_in_the_plain_form() {
+            let profiles = product("sdwan", "deviceidprofiles");
+            let given = crate::snapshot::plain("given");
+            let sendable = profiles.sendable_one(json!({"name": "d",
+                "v2_config": {"snmp_community_string": "typed"},
+                "v3_config": {"snmp_auth_password": (given.as_str()),
+                    "snmp_privacy_password": null}}));
+            assert_eq!(
+                sendable,
+                json!({"name": "d",
+                    "v2_config": {"snmp_community_string": (crate::snapshot::SECRET_PLACEHOLDER)},
+                    "v3_config": {"snmp_auth_password": (given.as_str()),
+                        "snmp_privacy_password": null}})
+            );
+        }
+
+        /// A request that takes no name is built for an object without one,
+        /// and one that takes a name is not.
+        #[test]
+        fn rev71_mut_a_body_without_a_name_is_built_only_for_a_request_that_takes_none() {
+            let none = |_: &str, _: &str| None;
+            let filtering = product("dlp", "data-filtering-profiles");
+            let body = filtering
+                .write_body(&json!({"description": "d"}), &none)
+                .unwrap();
+            assert_eq!(body, json!({"description": "d"}));
+            let patterns = product("dlp", "data-patterns");
+            assert_eq!(
+                patterns.write_body(&json!({"description": "d"}), &none),
+                Err("the object has no `name`".to_string())
+            );
+        }
+    }
+
     /// The raw items of a product fixture, as the listing gives them. The
     /// items of a collection whose objects belong to another one get the
     /// name of the first fixture object of that one, as the client gives it.
@@ -5498,11 +6028,11 @@ mod tests {
             table,
             [
                 ("dlp", "data-patterns", true, true, true),
-                ("dlp", "dictionaries", false, false, false),
+                ("dlp", "dictionaries", true, true, true),
                 ("dlp", "document-types", false, false, false),
                 ("dlp", "edm-datasets", false, false, false),
                 ("dlp", "data-profiles", true, true, false),
-                ("dlp", "data-filtering-profiles", false, true, false),
+                ("dlp", "data-filtering-profiles", true, true, false),
                 ("dlp", "peripherals", true, true, true),
                 ("dlp", "endpoint-policies", true, true, true),
                 ("dlp", "ocr", false, true, false),
@@ -5615,7 +6145,8 @@ mod tests {
                 "deviceidprofiles",
                 "ipsecprofiles",
                 "tacacs-plus-profiles",
-                "useridagents"
+                "useridagents",
+                "site-extensions"
             ]
         );
     }
@@ -5710,10 +6241,10 @@ mod tests {
     fn an_id_of_another_object_is_found_at_any_depth() {
         let profiles = product("dlp", "data-profiles");
         let listed = profiles.canonicalize(raw("dlp", "data-profiles"));
-        assert!(profiles.holds_ids(&listed[0]));
-        assert!(!profiles.holds_ids(&json!({"name": "p", "detection_rules": []})));
-        assert!(!profiles.holds_ids(&json!({"name": "p", "data_profile_id": null})));
-        assert!(profiles.holds_ids(&json!({"name": "p", "a": [{"b": {"edm_dataset_id": "1"}}]})));
+        assert!(!profiles.holds_ids(&listed[0]), "item 71: names, no ids");
+        let policies = product("dlp", "endpoint-policies");
+        assert!(!policies.holds_ids(&json!({"name": "p", "euc_template_id": null})));
+        assert!(policies.holds_ids(&json!({"name": "p", "a": [{"b": {"euc_template_id": "1"}}]})));
         let patterns = product("dlp", "data-patterns");
         assert!(!patterns.holds_ids(&json!({"name": "p", "x": {"id": "1"}})));
     }
@@ -5915,24 +6446,12 @@ mod tests {
             .filter(|c| !c.id_keys.is_empty())
             .map(|c| c.name)
             .collect();
-        assert_eq!(
-            holding,
-            [
-                "data-profiles",
-                "data-filtering-profiles",
-                "endpoint-policies"
-            ]
-        );
+        // Since item 71 the ids of data profiles, patterns, dictionaries,
+        // and document types are names in a snapshot.
+        assert_eq!(holding, ["data-filtering-profiles", "endpoint-policies"]);
         for name in holding {
             let c = product("dlp", name);
-            for key in [
-                "id",
-                "edm_dataset_id",
-                "data_profile_id",
-                "data_profile_ids",
-                "dataProfileId",
-                "euc_template_id",
-            ] {
+            for key in ["euc_template_id", "unique_id", "user_ids", "user_group_ids"] {
                 let mut inner = json::Map::new();
                 inner.insert(key.to_string(), Value::from("1"));
                 let v = json!({"name": "p", "a": [{"b": (Value::Object(inner))}]});
@@ -6070,17 +6589,48 @@ mod tests {
             "rule_item": {"id": "1"},
             "sub_expressions": [{"rule_item": {"id": "2", "edm_dataset_id": "e"}}]}},
             {"multi_profile": {"data_profile_ids": [7]}}]});
-        let found: Vec<(&[&str], String)> = profiles.linked_ids(&v);
-        let shown: Vec<(String, &str)> = found.iter().map(|(to, id)| (id.clone(), to[0])).collect();
+        let found = profiles.referenced(&v);
+        let shown: Vec<(&str, &str)> = found.iter().map(|(r, name)| (*name, r.to)).collect();
         assert_eq!(
             shown,
             [
-                ("1".to_string(), "data-patterns"),
-                ("2".to_string(), "data-patterns"),
-                ("e".to_string(), "edm-datasets"),
-                ("7".to_string(), "data-profiles"),
+                ("1", "data-patterns"),
+                ("2", "data-patterns"),
+                ("e", "edm-datasets"),
             ]
         );
+        // Ids become names at any depth, a number too, and go back as the
+        // ids of the target tenant.
+        let mut items = vec![v];
+        let names = |to: &str, id: &str| match (to, id) {
+            ("data-patterns", "1") => Some("ssn".to_string()),
+            ("dictionaries", "2") => Some("words".to_string()),
+            ("edm-datasets", "e") => Some("staff".to_string()),
+            ("data-profiles", "7") => Some("base".to_string()),
+            _ => None,
+        };
+        let twice = |to: &str, name: &str| to == "document-types" && name == "ssn";
+        profiles.localize_with(&mut items, &names, &twice).unwrap();
+        let text = items[0].to_string();
+        for name in ["data-patterns/ssn", "\"words\"", "\"staff\"", "[\"base\"]"] {
+            assert!(text.contains(name), "{name}: {text}");
+        }
+        let known = |to: &str, name: &str| match (to, name) {
+            ("data-patterns", "ssn") => Some(("901".to_string(), None)),
+            ("document-types", "ssn") => Some(("902".to_string(), None)),
+            ("dictionaries", "words") => Some(("903".to_string(), None)),
+            ("edm-datasets", "staff") => Some(("904".to_string(), None)),
+            ("data-profiles", "base") => Some(("905".to_string(), None)),
+            _ => None,
+        };
+        let sent = profiles
+            .fill_refs(items.remove(0), &known)
+            .unwrap()
+            .to_string();
+        for id in ["\"901\"", "\"903\"", "\"904\"", "[905]"] {
+            assert!(sent.contains(id), "{id}: {sent}");
+        }
+        assert!(!sent.contains("902"), "{sent}");
         let roles = product("iam", "custom-roles");
         let role = json!({"name": "r", "permissions": ["x.get", "iam.role.update"],
             "permission_sets": [{"id": "iam.access", "access_types": ["read"]}, {"id": "other"}]});
@@ -6414,9 +6964,9 @@ mod tests {
             assert_eq!(
                 table,
                 [
-                    ("adns", "ca-certs", false, false, false),
+                    ("adns", "ca-certs", true, false, true),
                     ("adns", "edls", true, true, true),
-                    ("adns", "custom-fqdns", false, false, false),
+                    ("adns", "custom-fqdns", true, true, true),
                     ("adns", "internal-domains", true, true, true),
                     ("adns", "misconfigured-domains", true, true, true),
                     ("adns", "profiles", true, true, true),
@@ -6542,11 +7092,15 @@ mod tests {
                     ("sdwan", "tacacs-plus-profiles", true, true, true),
                     ("sdwan", "servicelabels", true, true, true),
                     ("sdwan", "multicastpeergroups", true, true, true),
-                    ("sdwan", "sites", false, false, false),
+                    ("sdwan", "securitypolicysets", true, true, true),
+                    ("sdwan", "policysets", true, true, true),
+                    ("sdwan", "sites", true, true, false),
                     ("sdwan", "serviceendpoints", true, true, true),
                     ("sdwan", "servicebindingmaps", true, true, true),
+                    ("sdwan", "sites-service-binding", false, true, false),
                     ("sdwan", "useridagents", true, true, true),
                     ("sdwan", "appdefs", false, false, false),
+                    ("sdwan", "appdefs-custom", true, true, true),
                     ("sdwan", "networkpolicyrules", true, true, true),
                     ("sdwan", "prioritypolicyrules", true, true, true),
                     ("sdwan", "natpolicyrules", true, true, true),
@@ -6555,78 +7109,70 @@ mod tests {
                     ("sdwan", "natpolicyset-order", false, true, false),
                     ("sdwan", "ngfwsecuritypolicyset-order", false, true, false),
                     ("sdwan", "perfmgmtpolicyset-order", false, true, false),
-                    ("sdwan", "securitypolicysets", false, false, false),
-                    ("sdwan", "securitypolicyrules", false, false, false),
-                    ("sdwan", "securitypolicyset-order", false, false, false),
-                    ("sdwan", "policysets", false, false, false),
-                    ("sdwan", "policyrules", false, false, false),
-                    ("sdwan", "eventcorrelationpolicysets", false, false, false),
-                    ("sdwan", "eventcorrelationpolicyrules", false, false, false),
-                    ("sdwan", "enterpriseprefixset", false, false, false),
-                    ("sdwan", "appdefs-custom", false, false, false),
-                    ("sdwan", "site-waninterfaces", false, false, false),
-                    ("sdwan", "site-lannetworks", false, false, false),
-                    ("sdwan", "site-dhcpservers", false, false, false),
-                    ("sdwan", "site-hubclusters", false, false, false),
-                    ("sdwan", "site-spokeclusters", false, false, false),
-                    ("sdwan", "site-securityzones", false, false, false),
-                    ("sdwan", "site-natlocalprefixes", false, false, false),
+                    ("sdwan", "securitypolicyrules", true, true, true),
+                    ("sdwan", "securitypolicyset-order", false, true, false),
+                    ("sdwan", "policyrules", true, true, true),
+                    ("sdwan", "eventcorrelationpolicysets", true, true, true),
+                    ("sdwan", "eventcorrelationpolicyrules", true, true, true),
                     (
                         "sdwan",
-                        "site-networkpolicylocalprefixes",
+                        "eventcorrelationpolicyset-order",
                         false,
-                        false,
+                        true,
                         false
                     ),
+                    ("sdwan", "enterpriseprefixset", false, true, false),
+                    ("sdwan", "site-waninterfaces", true, true, true),
+                    ("sdwan", "site-lannetworks", true, true, true),
+                    ("sdwan", "site-dhcpservers", true, true, true),
+                    ("sdwan", "site-hubclusters", true, true, true),
+                    ("sdwan", "site-spokeclusters", true, true, true),
+                    ("sdwan", "site-securityzones", true, true, true),
+                    ("sdwan", "site-natlocalprefixes", true, true, true),
+                    ("sdwan", "site-networkpolicylocalprefixes", true, true, true),
                     (
                         "sdwan",
                         "site-prioritypolicylocalprefixes",
-                        false,
-                        false,
-                        false
+                        true,
+                        true,
+                        true
                     ),
                     (
                         "sdwan",
                         "site-ngfwsecuritypolicylocalprefixes",
-                        false,
-                        false,
-                        false
+                        true,
+                        true,
+                        true
                     ),
-                    ("sdwan", "site-ipfixlocalprefixes", false, false, false),
-                    ("sdwan", "site-prefixfilters", false, false, false),
-                    (
-                        "sdwan",
-                        "site-multicastsourcesiteconfigs",
-                        false,
-                        false,
-                        false
-                    ),
-                    ("sdwan", "site-demsiteconfigs", false, false, false),
-                    ("sdwan", "site-deviceidconfigs", false, false, false),
-                    ("sdwan", "site-extensions", false, false, false),
+                    ("sdwan", "site-ipfixlocalprefixes", true, true, true),
+                    ("sdwan", "site-prefixfilters", true, true, true),
+                    ("sdwan", "site-multicastsourcesiteconfigs", true, true, true),
+                    ("sdwan", "site-demsiteconfigs", true, true, false),
+                    ("sdwan", "site-deviceidconfigs", true, true, false),
+                    ("sdwan", "site-extensions", true, true, true),
                     (
                         "sdwan",
                         "site-pathprefixdistributionfilters",
-                        false,
-                        false,
-                        false
+                        true,
+                        true,
+                        true
                     ),
                     (
                         "sdwan",
                         "site-pathprefixdistributionfilterassociation",
-                        false,
-                        false,
-                        false
+                        true,
+                        true,
+                        true
                     ),
                     (
                         "sdwan",
                         "site-prefixdistributionspokelists",
-                        false,
-                        false,
-                        false
+                        true,
+                        true,
+                        true
                     ),
-                    ("sdwan", "site-prismaaccess-configs", false, false, false),
-                    ("sdwan", "site-ciphers", false, false, false),
+                    ("sdwan", "site-prismaaccess-configs", true, true, true),
+                    ("sdwan", "site-ciphers", true, true, false),
                 ]
             );
             for a in &TENANT_APIS[ITEM_27..] {
@@ -6679,13 +7225,14 @@ mod tests {
                 lan.contains("option_82") && lan.contains("reforwarding_policy"),
                 "{lan}"
             );
+            // Item 71: the ids a relay adds are config like the rest.
             assert!(
-                !lan.contains("remote_id") && !lan.contains("circuit_id"),
+                lan.contains("remote_id") && lan.contains("circuit_id"),
                 "{lan}"
             );
             let event = text("sdwan", "eventcorrelationpolicyrules");
             assert!(
-                event.contains("resource_type") && !event.contains("resource_ids"),
+                event.contains("resource_type") && event.contains("resource_ids"),
                 "{event}"
             );
             let rule = text("browser", "access-and-data-policy");
@@ -6819,6 +7366,7 @@ mod tests {
             let mut holder = json!({"group": "a1, b2"});
             swap_each(
                 RefForm::IdsWithCommas,
+                true,
                 holder.as_object_mut().unwrap(),
                 "group",
                 &mut |id| Ok(format!("<{id}>")),
@@ -6972,6 +7520,8 @@ mod tests {
                 for c in api.collections {
                     for path in [c.list_path, c.create_path, c.update_path, c.delete_path] {
                         let lower = path.to_ascii_lowercase();
+                        // The upload of a certificate is the create.
+                        let lower = lower.replace("ca-certs:upload", "ca-certs");
                         for action in ["publish", "discard", "push", ":", "release", "enable"] {
                             assert!(!lower.contains(action), "{path}");
                         }
@@ -7031,11 +7581,8 @@ mod tests {
             assert_eq!(site["nat_policysetstack_id"], "example-natpolicysetstacks");
             assert_eq!(site["vrf_context_profile_id"], "example-vrfcontextprofiles");
             let sites = product("sdwan", "sites");
-            assert!(
-                sites.holds_ids(site),
-                "a site holds ids no listing resolves"
-            );
-            assert!(!sites.creates && !sites.changes && !sites.deletes);
+            assert!(!sites.holds_ids(site), "item 71: every id is a name");
+            assert!(sites.creates && sites.changes && !sites.deletes);
             let endpoints = exported("sdwan", "serviceendpoints");
             assert_eq!(endpoints[0]["site_id"], "example-sites");
             for c in crate::sdwan::SDWAN.collections {
@@ -7281,7 +7828,7 @@ mod tests {
         /// copied from the code and not checked against the spec again.
         #[test]
         fn review_the_sdwan_table_states_version_lock_secrets_and_ids_of_each_family() {
-            let expected: [(&str, &str, &str, &str, usize, usize, usize); 94] = [
+            let expected: [(&str, &str, &str, &str, usize, usize, usize); 96] = [
                 ("networkcontexts", "v2.0", "networkcontexts", "", 0, 0, 0),
                 ("securityzones", "v2.2", "securityzones", "", 0, 0, 0),
                 (
@@ -7613,7 +8160,25 @@ mod tests {
                     1,
                     0,
                 ),
-                ("sites", "v4.13", "sites", "", 0, 4, 7),
+                (
+                    "securitypolicysets",
+                    "v2.0",
+                    "securitypolicysets",
+                    "",
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "policysets",
+                    "v3.0",
+                    "policysets",
+                    "default_policy",
+                    0,
+                    0,
+                    0,
+                ),
+                ("sites", "v4.13", "sites", "", 0, 0, 10),
                 (
                     "serviceendpoints",
                     "v3.1",
@@ -7632,8 +8197,10 @@ mod tests {
                     0,
                     2,
                 ),
+                ("sites-service-binding", "v4.13", "sites", "", 0, 0, 1),
                 ("useridagents", "v2.0", "useridagents", "", 4, 0, 1),
                 ("appdefs", "v2.6", "appdefs", "", 0, 0, 0),
+                ("appdefs-custom", "v2.6", "appdefs", "", 0, 0, 6),
                 (
                     "networkpolicyrules",
                     "v2.5",
@@ -7698,19 +8265,6 @@ mod tests {
                     0,
                     1,
                 ),
-                // Item 28: the legacy and event policy families, the
-                // enterprise prefixes, the custom application definitions,
-                // and the config below a site. All are read and never
-                // written.
-                (
-                    "securitypolicysets",
-                    "v2.0",
-                    "securitypolicysets",
-                    "",
-                    0,
-                    0,
-                    0,
-                ),
                 (
                     "securitypolicyrules",
                     "v2.0",
@@ -7728,15 +8282,6 @@ mod tests {
                     0,
                     0,
                     1,
-                ),
-                (
-                    "policysets",
-                    "v3.0",
-                    "policysets",
-                    "default_policy",
-                    0,
-                    0,
-                    0,
                 ),
                 (
                     "policyrules",
@@ -7763,7 +8308,16 @@ mod tests {
                     "",
                     0,
                     0,
+                    1,
+                ),
+                (
+                    "eventcorrelationpolicyset-order",
+                    "v2.0",
+                    "eventcorrelationpolicysets",
+                    "",
                     0,
+                    0,
+                    1,
                 ),
                 (
                     "enterpriseprefixset",
@@ -7774,7 +8328,6 @@ mod tests {
                     0,
                     0,
                 ),
-                ("appdefs-custom", "v2.6", "appdefs", "", 0, 1, 1),
                 (
                     "site-waninterfaces",
                     "v2.10",
@@ -7826,8 +8379,8 @@ mod tests {
                     "sites/{parent}/sitesecurityzones",
                     "",
                     0,
-                    1,
-                    1,
+                    0,
+                    2,
                 ),
                 (
                     "site-natlocalprefixes",
@@ -7915,9 +8468,9 @@ mod tests {
                     "v2.0",
                     "sites/{parent}/extensions",
                     "",
+                    1,
                     0,
-                    0,
-                    0,
+                    1,
                 ),
                 (
                     "site-pathprefixdistributionfilters",
@@ -8473,6 +9026,12 @@ mod tests {
                     assert_eq!(in_body, (api.name, c.name) == PARENT_IN_BODY, "{}", c.name);
                     let sent = c.sends.unwrap_or_default().contains(&within.key);
                     assert_eq!(sent, in_body, "{}", c.name);
+                    if !c.deletes {
+                        // What the server makes with its site is updated.
+                        assert!(c.server_made && c.delete_path.is_empty(), "{}", c.name);
+                        assert_eq!(c.update_path.matches(PARENT).count(), 1, "{}", c.name);
+                        continue;
+                    }
                     if in_body {
                         assert_eq!(c.create_path.matches('{').count(), 0, "{}", c.name);
                         let later = c.update_sends.unwrap_or_default();
@@ -8487,9 +9046,15 @@ mod tests {
                     }
                 }
             }
-            let mut expected: Vec<(&str, &str)> = RULES.to_vec();
-            expected.insert(0, ("custom-prompts", "custom-prompt-sets"));
-            assert_eq!(found, expected);
+            let written = |name: &str| found.iter().any(|(n, _)| *n == name);
+            assert!(written("custom-prompts"));
+            assert!(RULES.iter().all(|(name, _)| written(name)));
+            let sites = found.iter().filter(|(_, parent)| *parent == "sites");
+            assert_eq!(
+                sites.count(),
+                21,
+                "item 71: the config of a site is written"
+            );
             let below = |api: &str| -> Vec<(&str, &str)> {
                 let of_api = read_only.iter().filter(|(a, _, _)| *a == api);
                 of_api.map(|(_, c, p)| (*c, *p)).collect()
@@ -8501,40 +9066,30 @@ mod tests {
                     ("custom-rule-assignments", "custom-rules"),
                 ]
             );
-            let sdwan = below("sdwan");
-            assert_eq!(
-                sdwan[..3],
-                [
-                    ("securitypolicyrules", "securitypolicysets"),
-                    ("policyrules", "policysets"),
-                    ("eventcorrelationpolicyrules", "eventcorrelationpolicysets"),
-                ]
-            );
-            // Everything else that is read below a parent is below a site.
-            assert_eq!(sdwan.len(), 3 + 21);
-            for (name, parent) in &sdwan[3..] {
-                assert!(name.starts_with("site-") && *parent == "sites", "{name}");
-            }
-            assert_eq!(read_only.len(), 2 + sdwan.len());
+            assert!(below("sdwan").is_empty());
+            assert_eq!(read_only.len(), 2);
         }
 
         /// A collection that no tenant showed, in an API that tenants did
         /// answer, is marked so, is never written, and is one of the
         /// Prisma SD-WAN families of item 28.
         #[test]
-        fn a_collection_no_tenant_showed_is_marked_and_never_written() {
+        fn a_collection_first_written_in_item_71_is_marked() {
             let unseen: Vec<(&str, &str)> = TENANT_APIS
                 .iter()
                 .flat_map(|a| a.collections.iter().map(move |c| (a, c)))
                 .filter(|(_, c)| c.unseen)
                 .map(|(a, c)| {
                     assert!(!a.unseen, "{}: the API is unseen as a whole", a.name);
-                    assert!(!c.creates && !c.changes && !c.deletes, "{}", c.name);
-                    assert!(!c.whole_schema && c.sends.is_none(), "{}", c.name);
+                    assert!(
+                        c.changes && c.whole_schema && c.sends.is_some(),
+                        "{}",
+                        c.name
+                    );
                     (a.name, c.name)
                 })
                 .collect();
-            assert_eq!(unseen.len(), 29, "{unseen:?}");
+            assert_eq!(unseen.len(), 30, "{unseen:?}");
             assert!(unseen.iter().all(|(api, _)| *api == "sdwan"));
             let seen = sdwan("appdefs-custom");
             assert!(!seen.unseen && seen.only.is_some());
@@ -8705,10 +9260,53 @@ mod tests {
             assert!(err.contains("more than one of the collections"), "{err}");
         }
 
+        /// A data profile whose name is a number is a name in a snapshot,
+        /// told apart from an id no listing had.
+        #[test]
+        fn rev71_bug_a_data_profile_named_by_digits_stays_a_name() {
+            let c = super::super::api("dlp")
+                .and_then(|a| a.collection("data-filtering-profiles"))
+                .unwrap();
+            let name_of = |to: &str, id: &str| {
+                ((to, id) == ("data-profiles", "7")).then(|| "2024".to_string())
+            };
+            let mut items = vec![json!({"name": "2024", "data_profile_id": 7})];
+            c.localize_with(&mut items, &name_of, &|_, _| false)
+                .unwrap();
+            assert!(
+                !c.holds_ids(&items[0]),
+                "the name is taken for an id of the source tenant: {}",
+                items[0]
+            );
+        }
+
+        /// A name that starts like the form that says the collection names
+        /// the object it was exported for.
+        #[test]
+        fn rev71_bug_a_name_that_looks_like_a_told_collection_means_itself() {
+            let c = super::super::api("dlp")
+                .and_then(|a| a.collection("data-profiles"))
+                .unwrap();
+            let name_of = |to: &str, id: &str| {
+                ((to, id) == ("data-patterns", "1")).then(|| "dictionaries/acme".to_string())
+            };
+            let mut items =
+                vec![json!({"name": "p", "detection_rules": [{"rule_item": {"id": "1"}}]})];
+            c.localize_with(&mut items, &name_of, &|_, _| false)
+                .unwrap();
+            let known = |to: &str, name: &str| match (to, name) {
+                ("data-patterns", "dictionaries/acme") => Some(("901".to_string(), None)),
+                ("dictionaries", "acme") => Some(("902".to_string(), None)),
+                _ => None,
+            };
+            let sent = c.fill_refs(items.remove(0), &known).unwrap();
+            assert_eq!(sent["detection_rules"][0]["rule_item"]["id"], "901");
+        }
+
         /// In a listing, an id whose name two of the collections of a
         /// reference hold stays an id, and so does an id no listing has.
         #[test]
-        fn an_id_whose_name_is_in_two_collections_stays_an_id() {
+        fn an_id_whose_name_is_in_two_collections_says_which() {
             let c = sdwan("natpolicyrules");
             let name_of = |from: &str, id: &str| match (from, id) {
                 ("natglobalprefixes", "g1") => Some("lan".to_string()),
@@ -8727,8 +9325,9 @@ mod tests {
                 json!({"name": "b", "source_prefixes_id": "l2", "destination_prefixes_id": "x9"}),
             ];
             c.localize_with(&mut items, &name_of, &has_name).unwrap();
-            assert_eq!(items[0]["source_prefixes_id"], "g1");
-            assert_eq!(items[0]["destination_prefixes_id"], "l1");
+            // Item 71: the collection in front says which one is meant.
+            assert_eq!(items[0]["source_prefixes_id"], "natglobalprefixes/lan");
+            assert_eq!(items[0]["destination_prefixes_id"], "natlocalprefixes/lan");
             assert_eq!(items[1]["source_prefixes_id"], "dmz");
             assert_eq!(items[1]["destination_prefixes_id"], "x9");
             let reference = &c.refs[1];
@@ -8792,20 +9391,24 @@ mod tests {
             let views: Vec<(&str, &str)> = crate::sdwan::SDWAN
                 .collections
                 .iter()
-                // The order of a legacy security policy set is a view too,
-                // and is only read (item 28).
                 .filter(|c| c.changes)
                 .filter_map(|c| Some((c.name, c.view_of?)))
                 .collect();
             assert_eq!(
                 views,
                 [
+                    ("sites-service-binding", "sites"),
                     ("natpolicyset-order", "natpolicysets"),
                     ("ngfwsecuritypolicyset-order", "ngfwsecuritypolicysets"),
                     ("perfmgmtpolicyset-order", "perfmgmtpolicysets"),
+                    ("securitypolicyset-order", "securitypolicysets"),
+                    (
+                        "eventcorrelationpolicyset-order",
+                        "eventcorrelationpolicysets"
+                    ),
                 ]
             );
-            for (name, of) in views {
+            for (name, of) in views.into_iter().skip(1) {
                 let (view, viewed) = (sdwan(name), sdwan(of));
                 assert_eq!(view.list_path, viewed.list_path, "{name}");
                 assert_eq!(view.update_path, viewed.update_path, "{name}");
@@ -9114,11 +9717,15 @@ pub mod fixtures {
         fx!("sdwan", "tacacs-plus-profiles"),
         fx!("sdwan", "servicelabels"),
         fx!("sdwan", "multicastpeergroups"),
+        fx!("sdwan", "securitypolicysets"),
+        fx!("sdwan", "policysets"),
         fx!("sdwan", "sites"),
         fx!("sdwan", "serviceendpoints"),
         fx!("sdwan", "servicebindingmaps"),
+        fx!("sdwan", "sites-service-binding"),
         fx!("sdwan", "useridagents"),
         fx!("sdwan", "appdefs"),
+        fx!("sdwan", "appdefs-custom"),
         fx!("sdwan", "networkpolicyrules"),
         fx!("sdwan", "prioritypolicyrules"),
         fx!("sdwan", "natpolicyrules"),
@@ -9127,15 +9734,13 @@ pub mod fixtures {
         fx!("sdwan", "natpolicyset-order"),
         fx!("sdwan", "ngfwsecuritypolicyset-order"),
         fx!("sdwan", "perfmgmtpolicyset-order"),
-        fx!("sdwan", "securitypolicysets"),
         fx!("sdwan", "securitypolicyrules"),
         fx!("sdwan", "securitypolicyset-order"),
-        fx!("sdwan", "policysets"),
         fx!("sdwan", "policyrules"),
         fx!("sdwan", "eventcorrelationpolicysets"),
         fx!("sdwan", "eventcorrelationpolicyrules"),
+        fx!("sdwan", "eventcorrelationpolicyset-order"),
         fx!("sdwan", "enterpriseprefixset"),
-        fx!("sdwan", "appdefs-custom"),
         fx!("sdwan", "site-waninterfaces"),
         fx!("sdwan", "site-lannetworks"),
         fx!("sdwan", "site-dhcpservers"),
@@ -9214,6 +9819,21 @@ pub mod fixtures {
             .iter()
             .find(|(a, c, _)| *a == api && *c == collection)
             .map(|(_, _, body)| *body)
+    }
+
+    /// The text a download of a tenant-level object gives, when `url` asks
+    /// for one (`TenantCollection::download`).
+    pub fn download_at(method: &crate::http::Method, url: &str) -> Option<&'static str> {
+        let asks = super::TENANT_APIS.iter().any(|a| {
+            a.collections.iter().any(|c| {
+                c.download.is_some_and(|(segment, _)| {
+                    url.starts_with(&format!("{}{}/", a.base_url, c.list_path))
+                        && url.ends_with(&format!("/{segment}"))
+                })
+            })
+        });
+        (asks && *method == crate::http::Method::Get)
+            .then_some("-----BEGIN CERTIFICATE-----\nZXhhbXBsZQ==\n-----END CERTIFICATE-----\n")
     }
 
     /// The detail fixture for a read by id at `path` (without the host) of
@@ -10196,6 +10816,61 @@ mod rev53_sec {
                     assert!(c.secrets.contains(path), "{}/{}: {path}", api.name, c.name);
                 }
             }
+        }
+    }
+}
+
+/// Security review of item 71 (tenant-level writes).
+#[cfg(test)]
+mod rev71_sec {
+    use super::*;
+    use crate::json::json;
+
+    fn of(a: &str, c: &str) -> &'static TenantCollection {
+        api(a).unwrap().collection(c).unwrap()
+    }
+
+    /// A pattern whose own name starts with the name of another collection
+    /// of the reference comes back as the object of that collection.
+    #[test]
+    fn rev71_sec_a_name_with_a_collection_in_front_means_the_object_it_is() {
+        let c = of("dlp", "data-profiles");
+        let name_of = |to: &str, id: &str| match (to, id) {
+            ("data-patterns", "11") => Some("dictionaries/HR".to_string()),
+            ("dictionaries", "22") => Some("HR".to_string()),
+            _ => None,
+        };
+        let has_name = |to: &str, name: &str| {
+            matches!(
+                (to, name),
+                ("data-patterns", "dictionaries/HR") | ("dictionaries", "HR")
+            )
+        };
+        let mut items =
+            vec![json!({"name": "p", "detection_rules": [{"rule_item": {"id": "11"}}]})];
+        c.localize_with(&mut items, &name_of, &has_name).unwrap();
+        let known = |to: &str, name: &str| match (to, name) {
+            ("data-patterns", "dictionaries/HR") => Some(("11".to_string(), None)),
+            ("dictionaries", "HR") => Some(("22".to_string(), None)),
+            _ => None,
+        };
+        let sent = c.fill_refs(items.remove(0), &known).unwrap().to_string();
+        assert!(sent.contains("\"11\""), "another object is named: {sent}");
+    }
+
+    /// The IP and UDP rules of an application definition have no schema
+    /// and can hold ids of prefix filters, which are ids of the source
+    /// tenant.
+    #[test]
+    fn rev71_sec_ids_in_the_rules_of_an_application_keep_it_in_its_tenant() {
+        let c = of("sdwan", "appdefs-custom");
+        for key in ["ip_rules", "udp_rules"] {
+            let mut v = json!({"display_name": "app", "app_type": "custom"});
+            v.as_object_mut().unwrap().insert(
+                key.to_string(),
+                json!([{"dest_filters": ["15184213911980227"]}]),
+            );
+            assert!(c.holds_ids(&v), "{key}");
         }
     }
 }

@@ -102,16 +102,23 @@ snapshot from a version before them gets one `? tenant <product>` line.
 - Predefined objects are exported and compared and never written: the
   predefined DLP patterns, data profiles, and dictionaries, DLP objects that
   a parent tenant manages, and the predefined posture checks.
-- DLP dictionaries and document types are created by uploading files, and EDM
-  datasets have no create request, so `import` never writes them. Data
-  profiles are never deleted, data filtering profiles and the OCR settings
-  are only updated, and Device Security network segments are never updated,
-  because a snapshot leaves out their firewalls (listed by serial number).
-  Device Security custom attributes are never written. Each such case gets a
-  `?` line in the plan that says why.
-- A DLP data profile, endpoint policy, or data filtering profile names other
-  DLP objects by their ids. Such an object is written only into the tenant
-  the snapshot was exported from.
+- A DLP dictionary is sent as a file: `import` uploads the keywords the
+  snapshot holds. Document types need the training file and EDM datasets
+  have no create request, so neither is written. Data profiles and data
+  filtering profiles are created and updated and never deleted (the API
+  answers a delete of a data profile and keeps the profile). SCM makes the
+  data filtering profile of a new data profile itself, and `import` then
+  updates that one. The OCR settings are only updated, and Device Security
+  network segments are never updated, because a snapshot leaves out their
+  firewalls (listed by serial number). Device Security custom attributes
+  are never written. Each such case gets a `?` line in the plan that says
+  why.
+- A DLP data profile, endpoint policy, or data filtering profile names
+  other DLP objects. A snapshot holds their names and an import puts the
+  ids of the target tenant back. A name that a data pattern, a dictionary,
+  and a document type share is stored with its kind in front
+  (`dictionaries/HR`). An object that still holds an id (of a directory
+  user or group, for example) is written only into the tenant it came from.
 - A Device Security segment or subnet names its site by the site's name, and
   a site names its group by name. A group that a site still names is not
   deleted. An update of a group that the snapshot holds at the top sends an
@@ -122,11 +129,13 @@ snapshot from a version before them gets one `? tenant <product>` line.
   for another reason. A DLP pattern that a data profile names by id is
   therefore never deleted.
 - The tokens and passwords of log forwarding profiles are in the snapshot
-  as the API lists them (see [Secrets](commands.md#secrets)), and a profile
-  that holds one is never written.
+  as the API lists them (see [Secrets](commands.md#secrets)). `import`
+  sends one back when the API lists it as text. A masked or encrypted one
+  comes from `missing-secrets.yaml`. The URI of an HTTPS log forwarding
+  profile is a secret field like a token, so the plan shows its host and
+  not the URI.
 - The serial number of a DLP peripheral is exported and written like the
-  rest of the rule. The URI of an HTTPS log forwarding profile is a secret
-  field like a token, so an HTTPS profile is never written.
+  rest of the rule.
 - Custom roles are created and updated and never deleted. A role that
   belongs to another tenant service group (an ancestor) is shown with
   `inherited_from` and never written. A role that grants `iam` permissions
@@ -175,7 +184,7 @@ tenant.
 | `tenant/airs-red-teaming` | AIRS red teaming | `adapters` (with variable names and types), `targets`, `custom-prompt-sets`, `custom-prompts` |
 | `tenant/browser` | Prisma Access Browser | `user-groups`, `tags`, `applications`, `application-groups`, `device-groups`, `cloud-storage`, `sign-in-policy`, `security-policy`, `access-and-data-policy`, `customization-policy` |
 | `tenant/tls-protect` | TLS Protect Cloud | `tags`, `issuer-policies`, `tag-values`, `issuing-templates`, `request-approval-rules`, `revocation-approval-rules`, `auto-renewal`, `expiration-notifications`, `updates-config` |
-| `tenant/sdwan` | Prisma SD-WAN | 55 tenant-scoped families, among them the policy sets and policy set stacks, prefixes, zones, contexts, IPFIX, DNS service, path groups, WAN networks, VRF contexts, probes, service labels, endpoints, and binding maps, and `sites`; the rules of the network, priority, NAT, security, and performance policy sets (`networkpolicyrules`, `prioritypolicyrules`, `natpolicyrules`, `ngfwsecuritypolicyrules`, `perfmgmtpolicyrules`); and the rule order of the NAT, security, and performance sets (`natpolicyset-order`, `ngfwsecuritypolicyset-order`, `perfmgmtpolicyset-order`). Read and never written: the legacy and event policies (`securitypolicysets`, `securitypolicyrules`, `securitypolicyset-order`, `policysets`, `policyrules`, `eventcorrelationpolicysets`, `eventcorrelationpolicyrules`), `enterpriseprefixset`, `appdefs-custom` (the application definitions a tenant made), and 21 files of config below a site, each named `site-...` (WAN interfaces, LAN networks, DHCP servers, hub and spoke clusters, zones, the prefixes of the five local prefix kinds, prefix filters, multicast, ADEM, device ID, extensions, path prefix distribution, Prisma Access config, and ciphers) |
+| `tenant/sdwan` | Prisma SD-WAN | 55 tenant-scoped families, among them the policy sets and policy set stacks, prefixes, zones, contexts, IPFIX, DNS service, path groups, WAN networks, VRF contexts, probes, service labels, endpoints, and binding maps, and `sites`; the rules of the network, priority, NAT, security, and performance policy sets (`networkpolicyrules`, `prioritypolicyrules`, `natpolicyrules`, `ngfwsecuritypolicyrules`, `perfmgmtpolicyrules`); and the rule order of the NAT, security, and performance sets (`natpolicyset-order`, `ngfwsecuritypolicyset-order`, `perfmgmtpolicyset-order`). Also the legacy and event policies (`securitypolicysets`, `securitypolicyrules`, `securitypolicyset-order`, `policysets`, `policyrules`, `eventcorrelationpolicysets`, `eventcorrelationpolicyrules`, `eventcorrelationpolicyset-order`), `sites-service-binding` (the service binding map each site uses), `enterpriseprefixset`, `appdefs-custom` (the application definitions a tenant made), and 21 files of config below a site, each named `site-...` (WAN interfaces, LAN networks, DHCP servers, hub and spoke clusters, zones, the prefixes of the five local prefix kinds, prefix filters, multicast, ADEM, device ID, extensions, path prefix distribution, Prisma Access config, and ciphers) |
 
 What differs from the products above:
 
@@ -211,13 +220,17 @@ What differs from the products above:
   `<secret not exported>` into the snapshot, and `import` never writes that
   object. The serial numbers a browser device group lists are hidden the
   same way.
-- Exported and compared, and never written: resolver CA certificates, custom
-  FQDN lists, subnets, and security policy rules; ZTNA connectors, which are
-  deployed virtual machines; red teaming targets, which hold credentials,
-  and adapters; AIRS rule instances and custom rule assignments; browser
-  applications, cloud storage integrations, and the
-  rules and sections of the four browser policies; the nine TLS Protect Cloud
-  collections; and SD-WAN sites. The plan prints a `?` line with the reason.
+- A resolver CA certificate and a custom FQDN list are sent as files, made
+  from the snapshot. A certificate cannot be changed, only created and
+  deleted. An FQDN list that an export could read only in part is not sent,
+  because an upload replaces the whole list.
+- Exported and compared, and never written: resolver subnets and security
+  policy rules; ZTNA connectors, which are deployed virtual machines; red
+  teaming targets, which hold credentials, and adapters; AIRS rule
+  instances and custom rule assignments; browser applications, cloud
+  storage integrations, and the rules and sections of the four browser
+  policies; and the nine TLS Protect Cloud collections. The plan prints a
+  `?` line with the reason.
 - Of TLS Protect Cloud a snapshot holds config without the ids of accounts,
   workspaces, applications, teams, and people. An approval rule therefore
   has its name, type, priority, and thresholds, and not its approvers,
@@ -341,27 +354,37 @@ What differs from the products above:
   a NAT set were created, updated, and deleted on a lab tenant. Performance
   and priority rules and the order of a performance set follow the spec and
   were never sent to a tenant.
-- The config below an SD-WAN site is read and compared and never written,
-  like the sites themselves: `import` prints a `?` line for a difference.
-  Each object holds the name of its site. What names a device is left out:
-  the elements of a hub cluster, the interfaces of an element in a zone, the
-  static mappings of a DHCP server (they hold MAC addresses), and the
-  free-form settings of an extension, which can hold a key. An export sends
-  21 list requests for every site, so a tenant with many sites takes
-  longer.
+- SD-WAN sites and the config below them are created and updated. The
+  config below a site is deleted when the snapshot lacks it, and a site
+  itself never is: SCM refuses the delete of a site that has a WAN
+  interface, and devices may be deployed there. Each object holds the name
+  of its site. SCM makes some of them with the site (the default hub
+  cluster, the ADEM and device ID settings, the ciphers), and `import`
+  updates those. A site names its service binding map in a file of its own
+  (`sites-service-binding`), because the map can exist only after the site.
+- What names a device is left out of a snapshot: the elements of a hub
+  cluster, the interfaces of an element in a zone, and the source interface
+  of a DHCP relay. An update keeps what the tenant has there. The static
+  mappings of a DHCP server are exported; they hold MAC addresses and host
+  names. The settings of a site extension are a secret field, because they
+  have no fixed shape and can hold a key. An extension of a device is
+  written only into the tenant it came from.
+- An export sends 21 list requests for every site, so a tenant with many
+  sites takes longer.
 - Nothing below an SD-WAN element (a device) is read, and neither are the
   elements, the machines, and the element shells. Config of one device does
   not carry over to another tenant's hardware, and scmuggler puts no serial
   number or hardware id into a snapshot.
-- No tenant showed an object of the SD-WAN config below a site, of the
-  legacy policies, of the event correlation policy, or of the enterprise
-  prefix set. Their shape is the spec's. When the tenant answers one of them
-  in a way scmuggler cannot read, that file is left out with a warning and
-  the export goes on. A site that answers HTTP 400 or 404 for one kind of
-  config is taken to hold none of it.
+- When a tenant answers one of the files below a site, or one of the legacy
+  and event policies, in a way scmuggler cannot read, that file is left out
+  with a warning and the export goes on. A site that answers HTTP 400 or 404
+  for one kind of config is taken to hold none of it.
 - A custom SD-WAN application definition is one whose `app_type` is
-  `custom`. Its IP and UDP rules are left out, because the spec does not
-  give their shape, so it is compared and never written.
+  `custom`. Its IP and UDP rules name prefix filters by name.
+- A snapshot from a version before 0.3 holds only a part of the SD-WAN
+  sites, what is below them, the event policies, the resolver uploads, and
+  the DLP objects that name others. `diff` and `import` leave those files
+  out with a `?` line. Export again to include them.
 - AIRS red teaming prompts are written with their prompt set: a prompt is
   identified by its text, so a changed text is a delete and a create. The
   value of every adapter variable is a secret field, because only its `type`

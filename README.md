@@ -170,8 +170,8 @@ complete.
   directory with one empty line per secret (RADIUS, LDAP, IKE pre-shared
   keys, and so on). Fill in the values and run the import again; an object
   whose secret is still empty is left out. The secrets of tenant-level
-  objects (SD-WAN, DLP, and log forwarding profiles, for example) come from
-  the same file. See
+  objects (SD-WAN and log forwarding profiles, for example) come from the
+  same file when the API lists them masked. See
   [Missing secrets](docs/commands.md#missing-secrets).
 - **Other secrets the API hides.** A profile that authenticates with a
   certificate, or uses a second secret, is not created, and the plan says
@@ -188,15 +188,15 @@ complete.
 ## Limitations
 
 - scmuggler never pushes config, and it never deletes a folder, a snippet,
-  or a label.
+  a label, or an SD-WAN site.
 - Devices, device onboarding, and licenses are not moved.
 - Config that SCM ships with (predefined and read-only snippets and
   objects) is never written.
 - Secrets the API does not return cannot be copied. A local user and an
   SD-WAN IPsec profile with a pre-shared key are created with a new
   password or key. An SD-WAN IPsec profile that uses a certificate, a
-  post-quantum key, or XAuth is not created. Any other tenant-level object
-  that holds a secret is written only with values you put into
+  post-quantum key, or XAuth is not created. Any other tenant-level secret
+  that the API lists masked is written only with a value you put into
   `missing-secrets.yaml`.
 - The API gives out the private key of a leaf certificate but never the
   key of a CA certificate, so that key has to come from a file.

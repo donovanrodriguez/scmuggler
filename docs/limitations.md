@@ -125,13 +125,16 @@ mislead.
   never writes a browser application group that holds only catalog
   applications, also one you made; and TLS Protect Cloud is export and diff
   only, without approvers, conditions, recipients, and every other id.
-- Of Prisma SD-WAN, the config below a site, the legacy and event policies,
-  the enterprise prefix set, and custom application definitions are read and
-  compared and never written, and their shape was never seen on a tenant.
-  Nothing of a single device (an element) is read. An export asks 21 kinds
-  of config for every site, one request each, so a tenant with S sites
-  costs up to 21 x S requests more, and each policy set, security group,
-  custom rule, and prompt set costs one request for what belongs to it.
+- Of Prisma SD-WAN, a site is created and updated and never deleted, and
+  nothing of a single device (an element) is read. A site prefix filter
+  could not be created on the lab tenant (every body that was tried was
+  refused). An export asks 21 kinds of config for every site, one request
+  each, so a tenant with S sites costs up to 21 x S requests more, and each
+  policy set, security group, custom rule, and prompt set costs one request
+  for what belongs to it.
+- When an SD-WAN hub cluster takes a spoke from a cluster that the same plan
+  deletes, the delete comes after the update, and whether SCM accepts that
+  was not seen.
 - The rule order of an SD-WAN NAT policy set is written before the deletes
   of a plan, because the API refuses the delete of a NAT rule that the
   order names. A NAT set that goes with its rules gets one update first
@@ -236,9 +239,10 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   fields, the private keys of certificates, and the password hash of a
   local user. Of tenant-level objects it keeps what the API lists at their
   secret fields. `import` sends back all of these but the hash and the
-  tenant-level values: a tenant-level object with a secret is never created
-  or updated, and a local user is created with a new random password and
-  never updated.
+  tenant-level values that the API lists masked or encrypted: those come
+  from `missing-secrets.yaml`, and an object that lacks one is not created
+  or updated. A local user is created with a new random password and never
+  updated.
   Secrets the API does not return (the pre-shared key of a Prisma SD-WAN
   IPsec profile) are not exported. A new IPsec profile with a pre-shared
   key is created with a new random key, which is in the passwords file; a

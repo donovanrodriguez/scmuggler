@@ -2739,6 +2739,8 @@ pub struct ScmClient {
     /// The size of the predefined catalog of each collection that has one
     /// (`Collection::catalog`), asked once per run.
     catalogs: std::collections::HashMap<&'static str, usize>,
+    /// Set while a write goes out as a form with a file.
+    uploading: Option<scope::Upload>,
     page_size: usize,
     max_pages: usize,
     /// Page size for tenant-level APIs in place of `TenantApi::page_size`.
@@ -2850,6 +2852,7 @@ impl ScmClient {
             jobs: DEFAULT_JOBS,
             prefetched: std::collections::HashMap::new(),
             catalogs: std::collections::HashMap::new(),
+            uploading: None,
             page_size: PAGE_SIZE,
             max_pages: MAX_PAGES,
             tenant_page_size: None,
@@ -4698,6 +4701,23 @@ impl ScmClient {
         c: &TenantCollection,
         items: &mut [Value],
     ) -> Result<Vec<String>, ClientError> {
+        if let Some((segment, key)) = c.download {
+            for item in items.iter_mut() {
+                let id = item.get(c.id_key).and_then(Value::as_str);
+                let Some(id) = id.and_then(|id| id_segment(c, id).ok()) else {
+                    continue;
+                };
+                let path = format!("{}/{id}/{segment}", c.list_path);
+                let resp = self.send_to(api.base_url, Method::Get, &path, &[], None)?;
+                let text = String::from_utf8_lossy(&resp.body).into_owned();
+                if let Some(fields) = item.as_object_mut() {
+                    fields.insert(key.to_string(), Value::from(text));
+                }
+            }
+        }
+        if c.detail.is_empty() {
+            return Ok(Vec::new());
+        }
         let first_query: Vec<(&str, String)> = match c.detail_pages {
             Some(pages) => vec![
                 (pages.limit.0, pages.limit.1.to_string()),
@@ -4903,6 +4923,11 @@ impl ScmClient {
         tenant_body(c, body, true)?;
         let path = placed(api, c, c.create_path, parent)?;
         let mut body = body.clone();
+        if let Some(fields) = body.as_object_mut() {
+            for key in c.create_nulls {
+                fields.entry(key.to_string()).or_insert(Value::Null);
+            }
+        }
         if c.whole_schema {
             self.fill_schema(api, c, parent, &mut body)?;
         }
@@ -4926,8 +4951,10 @@ impl ScmClient {
         let sent = wrapped(c, body);
         let headers = self.headers_of(api, c)?;
         let base = api.base_url;
-        let resp = self.send_with(base, Method::Post, &path, &[], Some(&sent), &headers)?;
-        tenant_reply(c, c.create_reply, Method::Post, &path, &resp)
+        self.uploading = c.upload;
+        let resp = self.send_with(base, Method::Post, &path, &[], Some(&sent), &headers);
+        self.uploading = None;
+        tenant_reply(c, c.create_reply, Method::Post, &path, &resp?)
     }
 
     /// Turns the secrets of a tenant-level body that are in the plain form
@@ -5094,7 +5121,10 @@ impl ScmClient {
         }
         let mut headers: Vec<(&str, String)> = self.headers_of(api, c)?;
         if let Some(key) = c.body_etag {
-            let read = format!("{update_path}/{}", id_segment(c, id)?);
+            let read = match c.update_at {
+                At::Path => update_path.clone(),
+                _ => format!("{update_path}/{}", id_segment(c, id)?),
+            };
             let resp = self.send_with(api.base_url, Method::Get, &read, &[], None, &headers)?;
             let stored = parse_object(Method::Get, &read, &resp)?;
             let Some(tag) = stored.get(key).filter(|tag| !matches!(tag, Value::Null)) else {
@@ -5115,11 +5145,23 @@ impl ScmClient {
             for name in c.update_sends.or(c.sends).into_iter().flatten() {
                 merged.remove(*name);
             }
+            c.carry_stripped(&stored, &mut body);
             if let Some(fields) = body.as_object() {
                 merged.extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
             }
             merged.insert(key.to_string(), tag.clone());
-            merged.insert(c.id_key.to_string(), Value::from(id));
+            // An object named by its path has the id it was read with.
+            if c.update_at != At::Path {
+                merged.insert(c.id_key.to_string(), Value::from(id));
+            }
+            for (key, added) in c.update_adds {
+                let value = match (added, parent) {
+                    (scope::Added::Parent, Some(id)) => id.to_string(),
+                    (scope::Added::Parent, None) => continue,
+                    (scope::Added::Tenant, _) => self.auth.tsg_id().to_string(),
+                };
+                merged.insert(key.to_string(), Value::from(value));
+            }
             body = Value::Object(merged);
         }
         self.decode_given(c, &mut body);
@@ -5139,8 +5181,10 @@ impl ScmClient {
             scope::Verb::Put => Method::Put,
             scope::Verb::Patch => Method::Patch,
         };
-        let resp = self.send_with(api.base_url, method, &path, &query, Some(&sent), &headers)?;
-        tenant_reply(c, c.update_reply, method, &path, &resp)
+        self.uploading = c.upload;
+        let resp = self.send_with(api.base_url, method, &path, &query, Some(&sent), &headers);
+        self.uploading = None;
+        tenant_reply(c, c.update_reply, method, &path, &resp?)
     }
 
     /// Deletes an object of a tenant-level collection, named as
@@ -5231,6 +5275,7 @@ impl ScmClient {
                 path: path.to_string(),
             });
         }
+        let upload = self.uploading.filter(|_| body.is_some());
         let mut retried = false;
         let mut session_calls = 0;
         loop {
@@ -5290,9 +5335,13 @@ impl ScmClient {
                 }
                 wire
             });
-            let req = match &wire {
-                Some(body) => req.json(body),
-                None => req,
+            let req = match (&wire, upload) {
+                (Some(body), Some(upload)) => {
+                    let (kind, form) = form_of(upload, body).map_err(ClientError::BadArgument)?;
+                    req.body(kind, form)
+                }
+                (Some(body), None) => req.json(body),
+                (None, _) => req,
             };
             let req = match self.reading {
                 true => req.retry_safe(),
@@ -5653,6 +5702,57 @@ fn placed(
     }
 }
 
+/// `body` as `multipart/form-data` (see `scope::Upload`): the content type
+/// with its boundary, and the bytes. The boundary is the digest of the
+/// parts, so no part holds it.
+fn form_of(upload: scope::Upload, body: &Value) -> Result<(String, Vec<u8>), String> {
+    let file = upload.text(body)?;
+    let mut rest = body.clone();
+    let mut parts: Vec<(String, String, String)> = Vec::new();
+    if let Some(fields) = rest.as_object_mut() {
+        fields.remove(upload.from.split('.').next().unwrap_or_default());
+        if let Some(key) = upload.named_by {
+            fields
+                .entry(key.to_string())
+                .or_insert_with(|| Value::from(upload.file_name));
+        }
+        match upload.json {
+            Some(part) => {
+                let json = "Content-Type: application/json\r\n".to_string();
+                parts.push((format!("name=\"{part}\""), json, rest.to_string()));
+            }
+            None => {
+                for (key, value) in fields.iter() {
+                    if let Some(text) = value.as_str() {
+                        parts.push((format!("name=\"{key}\""), String::new(), text.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    parts.push((
+        format!(
+            "name=\"{}\"; filename=\"{}\"",
+            upload.file, upload.file_name
+        ),
+        format!("Content-Type: {}\r\n", upload.kind),
+        file,
+    ));
+    let texts: Vec<&[u8]> = parts.iter().map(|(_, _, text)| text.as_bytes()).collect();
+    let boundary = crate::sha256::hex(&crate::sha256::sha256(&texts));
+    let mut form = String::new();
+    for (name, kind, text) in &parts {
+        form.push_str(&format!(
+            "--{boundary}\r\nContent-Disposition: form-data; {name}\r\n{kind}\r\n{text}\r\n"
+        ));
+    }
+    form.push_str(&format!("--{boundary}--\r\n"));
+    Ok((
+        format!("multipart/form-data; boundary={boundary}"),
+        form.into_bytes(),
+    ))
+}
+
 /// `body`, or an array of it for a collection whose writes send arrays.
 fn wrapped(c: &TenantCollection, body: Value) -> Value {
     match c.wrap {
@@ -5698,6 +5798,7 @@ fn addressed(
     };
     match at {
         At::IdInPath => Ok((format!("{path}/{}", id_segment(c, id)?), Vec::new(), None)),
+        At::Path => Ok((path.to_string(), Vec::new(), None)),
         At::NameInPath if !scope::is_path_name(name) => Err(ClientError::BadArgument(
             "a name of `.` or `..` cannot be a path segment".to_string(),
         )),
@@ -14082,8 +14183,8 @@ mod tests {
             let any = json!({"name": "x"});
             let secret = json!({"destination": {"displayName": "s", "profileToken": "t"}});
             let errors = [
-                c.tenant_create(&DLP, of(&DLP, "data-filtering-profiles"), &any),
-                c.tenant_create(&DLP, of(&DLP, "dictionaries"), &any),
+                c.tenant_create(&DLP, of(&DLP, "document-types"), &any),
+                c.tenant_create(&DLP, of(&DLP, "edm-datasets"), &any),
                 c.tenant_create(&DLP, of(&DLP, "ocr"), &any),
                 c.tenant_update(&IOT, of(&IOT, "network-segments"), "s1", "x", &any),
                 c.tenant_update(&IOT, of(&IOT, "custom-attributes"), "a1", "x", &any),
@@ -14107,7 +14208,7 @@ mod tests {
             }
             assert_eq!(
                 errors[0].to_string(),
-                "request not sent: scmuggler never creates a data filtering profile of tenant dlp"
+                "request not sent: scmuggler never creates a document type of tenant dlp"
             );
             assert!(t.all_requests().is_empty());
         }
@@ -15289,7 +15390,7 @@ mod tests {
                         let err = c.tenant_delete(api, coll, "id-1", "x").unwrap_err();
                         assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
                     }
-                    if coll.changes && coll.uses_id() {
+                    if coll.changes && coll.uses_id() && coll.update_at != scope::At::Path {
                         let err = c.tenant_update(api, coll, "../x", "x", &body).unwrap_err();
                         assert!(matches!(err, ClientError::BadArgument(_)), "{err:?}");
                     }
@@ -15647,6 +15748,321 @@ mod tests {
             t.respond_api("browser", 200, &page(&["1"], one));
             let err = fresh(&t).list_tenant(api, c).unwrap_err();
             assert!(matches!(err, ClientError::Pagination { .. }), "{err:?}");
+        }
+    }
+
+    /// Test review of item 71: uploads, downloads, and the keys a write
+    /// adds.
+    mod rev71_mut {
+        use super::*;
+        use crate::scope::{ADNS, DLP};
+
+        const SDWAN: &TenantApi = &crate::sdwan::SDWAN;
+        const EMPTY: &str = r#"{"count": 0, "items": []}"#;
+
+        fn fresh(t: &FakeTransport) -> ScmClient {
+            t.respond(200, &token_body("tok-1", 900));
+            client(t, 200)
+        }
+
+        fn of(api: &'static TenantApi, name: &str) -> &'static TenantCollection {
+            api.collection(name).unwrap()
+        }
+
+        /// The body of a form, with `scmuggler-form` in place of the
+        /// boundary, which is a digest of the parts.
+        fn text(r: &Request) -> String {
+            let kind = r.header_value("Content-Type").unwrap();
+            let boundary = kind.strip_prefix("multipart/form-data; boundary=").unwrap();
+            assert_eq!(boundary.len(), 64, "{boundary}");
+            let body = std::str::from_utf8(&r.body).unwrap();
+            body.replace(boundary, "scmuggler-form")
+        }
+
+        fn sent_json(r: &Request) -> Value {
+            assert_eq!(r.header_value("Content-Type"), Some("application/json"));
+            crate::json::parse_bytes(&r.body).unwrap()
+        }
+
+        /// The whole form of a dictionary: the keywords as one line each in
+        /// the file, the other keys as JSON with the name of the file, and
+        /// the closing boundary. The write after it is JSON again.
+        #[test]
+        fn rev71_mut_a_dictionary_goes_out_as_a_form_and_the_next_write_as_json() {
+            let dictionaries = of(&DLP, "dictionaries");
+            let body = json!({"name": "words", "description": "d", "keywords": ["one", "two"]});
+            let form = "--scmuggler-form\r\n\
+                        Content-Disposition: form-data; name=\"json\"\r\n\
+                        Content-Type: application/json\r\n\r\n\
+                        {\"description\":\"d\",\"name\":\"words\",\
+                        \"original_file_name\":\"keywords.txt\"}\r\n\
+                        --scmuggler-form\r\n\
+                        Content-Disposition: form-data; name=\"file\"; \
+                        filename=\"keywords.txt\"\r\n\
+                        Content-Type: text/plain\r\n\r\n\
+                        one\ntwo\n\r\n\
+                        --scmuggler-form--\r\n";
+            for update in [false, true] {
+                let t = FakeTransport::default();
+                let mut c = fresh(&t);
+                t.respond_api("dlp", 200, r#"{"id": "1", "name": "words"}"#)
+                    .respond_api("dlp", 200, r#"{"id": "2", "name": "p"}"#);
+                match update {
+                    true => c.tenant_update(&DLP, dictionaries, "1", "words", &body),
+                    false => c.tenant_create(&DLP, dictionaries, &body),
+                }
+                .unwrap();
+                c.tenant_create(&DLP, of(&DLP, "data-patterns"), &json!({"name": "p"}))
+                    .unwrap();
+                let requests = t.api_requests("dlp");
+                assert_eq!(text(&requests[0]), form, "update: {update}");
+                assert_eq!(sent_json(&requests[1]), json!({"name": "p"}));
+            }
+        }
+
+        /// A write of folder config after an upload is JSON, whether the
+        /// upload was a create or an update.
+        #[test]
+        fn rev71_mut_a_folder_write_after_an_upload_is_json() {
+            let dictionaries = of(&DLP, "dictionaries");
+            let words = json!({"name": "words", "keywords": ["one"]});
+            for update in [false, true] {
+                let t = FakeTransport::default();
+                let mut c = fresh(&t);
+                t.respond_api("dlp", 200, r#"{"id": "1", "name": "words"}"#)
+                    .respond(201, r#"{"id": "2", "name": "t", "folder": "Shared"}"#);
+                match update {
+                    true => c.tenant_update(&DLP, dictionaries, "1", "words", &words),
+                    false => c.tenant_create(&DLP, dictionaries, &words),
+                }
+                .unwrap();
+                let tags = crate::client::collection_named("tags").unwrap().1;
+                c.create(tags, "Shared", &json!({"name": "t"})).unwrap();
+                let requests = t.requests();
+                assert_eq!(
+                    sent_json(requests.last().unwrap()),
+                    json!({"name": "t", "folder": "Shared"}),
+                    "update: {update}"
+                );
+            }
+        }
+
+        /// A form that is refused does not turn the next write into one.
+        #[test]
+        fn rev71_mut_a_refused_upload_does_not_make_the_next_write_a_form() {
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            t.respond_api("dlp", 400, "no")
+                .respond_api("dlp", 201, r#"{"id": "2", "name": "p"}"#);
+            let words = json!({"name": "words", "keywords": ["one"]});
+            c.tenant_create(&DLP, of(&DLP, "dictionaries"), &words)
+                .unwrap_err();
+            c.tenant_create(&DLP, of(&DLP, "data-patterns"), &json!({"name": "p"}))
+                .unwrap();
+            assert_eq!(sent_json(&t.api_requests("dlp")[1]), json!({"name": "p"}));
+        }
+
+        /// A certificate is one file of its own kind that ends in one line
+        /// end, next to a part for each other key.
+        #[test]
+        fn rev71_mut_a_certificate_is_uploaded_as_a_pem_file() {
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            t.respond_api("adns", 201, r#"{"item": {"id": "ca-1", "name": "root"}}"#);
+            let stored = c
+                .tenant_create(
+                    &ADNS,
+                    of(&ADNS, "ca-certs"),
+                    &json!({"name": "root", "certificate": "PEM\n"}),
+                )
+                .unwrap();
+            assert_eq!(stored, Some(json!({"id": "ca-1", "name": "root"})));
+            assert_eq!(
+                text(&t.api_requests("adns")[0]),
+                "--scmuggler-form\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n\
+                 root\r\n--scmuggler-form\r\nContent-Disposition: form-data; name=\"cert\"; \
+                 filename=\"ca.pem\"\r\nContent-Type: application/x-pem-file\r\n\r\n\
+                 PEM\n\r\n--scmuggler-form--\r\n"
+            );
+        }
+
+        /// The FQDNs are read from the objects of the list, the description
+        /// is a part, the new id is under `data`, and the answer to an
+        /// update is not read.
+        #[test]
+        fn rev71_mut_an_fqdn_list_is_uploaded_from_its_entries() {
+            let lists = of(&ADNS, "custom-fqdns");
+            let body = json!({"name": "l", "description": "d",
+                "fqdns": {"data": [{"fqdn": "a.example"}, {"fqdn": "b.example"}], "total": 2}});
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            t.respond_api("adns", 201, r#"{"data": {"id": "f-1"}}"#)
+                .respond_api("adns", 200, "");
+            let stored = c.tenant_create(&ADNS, lists, &body).unwrap();
+            assert_eq!(stored, Some(json!({"id": "f-1"})));
+            let id = "00000000-0000-4000-8000-000000000005";
+            assert_eq!(c.tenant_update(&ADNS, lists, id, "l", &body).unwrap(), None);
+            for request in t.api_requests("adns") {
+                assert_eq!(
+                    text(&request),
+                    "--scmuggler-form\r\nContent-Disposition: form-data; \
+                     name=\"description\"\r\n\r\nd\r\n--scmuggler-form\r\n\
+                     Content-Disposition: form-data; name=\"name\"\r\n\r\nl\r\n\
+                     --scmuggler-form\r\nContent-Disposition: form-data; name=\"fqdns\"; \
+                     filename=\"fqdns.txt\"\r\nContent-Type: text/plain\r\n\r\n\
+                     a.example\nb.example\n\r\n--scmuggler-form--\r\n"
+                );
+            }
+        }
+
+        /// The boundary depends on every part, and no part holds it.
+        #[test]
+        fn rev71_mut_no_part_of_a_form_holds_its_boundary() {
+            let upload = of(&DLP, "dictionaries").upload.unwrap();
+            let kind_of = |name: &str, word: &str| {
+                let body = json!({"name": (name), "keywords": [(word)]});
+                let (kind, form) = form_of(upload, &body).unwrap();
+                let boundary = kind.rsplit('=').next().unwrap().to_string();
+                let form = String::from_utf8(form).unwrap();
+                assert_eq!(form.matches(&boundary).count(), 3, "{form}");
+                boundary
+            };
+            let first = kind_of("a", "b");
+            assert_ne!(first, kind_of("a", "c"));
+            assert_ne!(first, kind_of("c", "b"));
+            assert_eq!(first, kind_of("a", "b"));
+        }
+
+        /// The settings object of a site goes back with the ids of the
+        /// tenant service group and of the site, which no snapshot holds.
+        #[test]
+        fn rev71_mut_an_update_adds_the_ids_of_the_tenant_and_the_site() {
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            t.respond_api(
+                "sdwan",
+                200,
+                r#"{"id": "77", "_etag": 4, "_x": 1, "adem_enabled": true}"#,
+            )
+            .respond_api("sdwan", 200, "{}");
+            let config = of(SDWAN, "site-demsiteconfigs");
+            c.tenant_update_in(
+                SDWAN,
+                config,
+                Some("55"),
+                "77",
+                "Site",
+                &json!({"adem_enabled": false}),
+            )
+            .unwrap();
+            let tsg = c.auth.tsg_id().to_string();
+            assert!(!tsg.is_empty() && tsg != "55" && tsg != "77");
+            assert_eq!(
+                sent_json(&t.api_requests("sdwan")[1]),
+                json!({"id": "77", "_etag": 4, "adem_enabled": false, "site_id": "55",
+                    "tenant_id": (tsg)})
+            );
+        }
+
+        /// The ciphers of a site have no id in their path: they are read
+        /// and written at the path of the site, with the id they were read
+        /// with, whatever id the caller has.
+        #[test]
+        fn rev71_mut_an_object_named_by_its_path_keeps_the_id_it_was_read_with() {
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            t.respond_api(
+                "sdwan",
+                200,
+                r#"{"id": "read", "_etag": 4, "tls13_enabled": true}"#,
+            )
+            .respond_api("sdwan", 200, "{}");
+            c.tenant_update_in(
+                SDWAN,
+                of(SDWAN, "site-ciphers"),
+                Some("55"),
+                "other",
+                "Site",
+                &json!({"tls13_enabled": false}),
+            )
+            .unwrap();
+            let requests = t.api_requests("sdwan");
+            let path = format!("{}/sdwan/v2.1/api/sites/55/siteciphers", SDWAN.base_url);
+            assert_eq!(requests[0].url, path);
+            assert_eq!(requests[1].url, path);
+            assert_eq!(
+                sent_json(&requests[1]),
+                json!({"id": "read", "_etag": 4, "tls13_enabled": false})
+            );
+        }
+
+        /// The attributes a create needs and no snapshot holds go out as
+        /// `null`, and one the body has stays.
+        #[test]
+        fn rev71_mut_a_create_sends_the_attributes_it_needs_as_null() {
+            let cases: [(&str, Option<&str>, &[&str]); 5] = [
+                ("site-hubclusters", Some("55"), &["elements"]),
+                ("site-securityzones", Some("55"), &["element_interfaces"]),
+                (
+                    "securitypolicysets",
+                    None,
+                    &["clone_from", "policyrule_order"],
+                ),
+                ("policysets", None, &["clone_from"]),
+                (
+                    "eventcorrelationpolicysets",
+                    None,
+                    &["clone_from", "policyrule_order"],
+                ),
+            ];
+            for (name, parent, keys) in cases {
+                for held in [None, keys.last().copied()] {
+                    let t = FakeTransport::default();
+                    let mut c = fresh(&t);
+                    // Nothing listed shows the attributes.
+                    for _ in 0..1 + usize::from(parent.is_some()) {
+                        t.respond_api("sdwan", 200, EMPTY);
+                    }
+                    t.respond_api("sdwan", 201, r#"{"id": "1"}"#);
+                    let mut body = json!({"name": "n"});
+                    if let (Some(key), Some(fields)) = (held, body.as_object_mut()) {
+                        fields.insert(key.to_string(), json!(["kept"]));
+                    }
+                    c.tenant_create_in(SDWAN, of(SDWAN, name), parent, &body)
+                        .unwrap();
+                    let requests = t.api_requests("sdwan");
+                    let sent = sent_json(requests.last().unwrap());
+                    for key in keys {
+                        let wanted = match held == Some(*key) {
+                            true => json!(["kept"]),
+                            false => Value::Null,
+                        };
+                        assert_eq!(sent.get(key), Some(&wanted), "{name}/{key}: {sent}");
+                    }
+                }
+            }
+        }
+
+        /// A certificate without an id cannot be downloaded; the others
+        /// still are, each from its own path.
+        #[test]
+        fn rev71_mut_an_item_without_an_id_does_not_end_the_downloads() {
+            let t = FakeTransport::default();
+            let mut c = fresh(&t);
+            let mut items = vec![json!({"name": "a"}), json!({"id": "ca-2", "name": "b"})];
+            c.tenant_details(&ADNS, of(&ADNS, "ca-certs"), &mut items)
+                .unwrap();
+            assert_eq!(items[0], json!({"name": "a"}));
+            let text = items[1]["certificate"].as_str().unwrap();
+            assert!(text.starts_with("-----BEGIN CERTIFICATE-----\n"), "{text}");
+            let read: Vec<String> = t.detail_requests().iter().map(|r| r.url.clone()).collect();
+            assert_eq!(
+                read,
+                [format!(
+                    "{}/adns-resolver/v1/ca-certs/ca-2/download",
+                    ADNS.base_url
+                )]
+            );
         }
     }
 
@@ -17518,5 +17934,53 @@ mod final_bugs {
             .unwrap_err();
         let text = format!("{e} {e:?}");
         assert!(!text.contains(secret), "{text}");
+    }
+}
+
+/// Security review of item 71 (uploads).
+#[cfg(test)]
+mod rev71_sec {
+    use super::*;
+    use crate::json::json;
+
+    fn upload(api: &str, c: &str) -> scope::Upload {
+        let c = scope::api(api).unwrap().collection(c).unwrap();
+        c.upload.unwrap()
+    }
+
+    /// RFC 2046 allows a boundary of 70 characters, and one that grows by
+    /// two characters per scan costs the square of a hostile text.
+    #[test]
+    fn rev71_sec_a_text_that_holds_the_boundary_gives_a_short_one_quickly() {
+        let words = format!("scmuggler-form{}", "-x".repeat(20_000));
+        let body = json!({"name": "d", "keywords": [(words)]});
+        let started = std::time::Instant::now();
+        let (kind, _) = form_of(upload("dlp", "dictionaries"), &body).unwrap();
+        let boundary = kind.split_once("boundary=").unwrap().1;
+        assert!(
+            boundary.len() <= 70,
+            "{} characters after {:?}",
+            boundary.len(),
+            started.elapsed()
+        );
+    }
+
+    /// An entry in the form the detail fixture has is a line of the file.
+    #[test]
+    fn rev71_sec_no_entry_of_a_list_is_dropped_from_its_file_in_silence() {
+        let body = json!({"name": "l", "fqdns": {"data": ["a.example.com"], "total": 1}});
+        let (_, form) = form_of(upload("adns", "custom-fqdns"), &body).unwrap();
+        let form = String::from_utf8(form).unwrap();
+        assert!(form.contains("a.example.com"), "{form}");
+    }
+
+    /// One entry of a list is one line, so an entry with a line break in
+    /// it must not become two entries of the tenant.
+    #[test]
+    fn rev71_sec_one_entry_never_becomes_two_lines() {
+        let one = json!({"name": "d", "keywords": ["alpha\nbeta"]});
+        let two = json!({"name": "d", "keywords": ["alpha", "beta"]});
+        let form = |v: &Value| form_of(upload("dlp", "dictionaries"), v).map(|(_, form)| form);
+        assert_ne!(form(&one), form(&two));
     }
 }

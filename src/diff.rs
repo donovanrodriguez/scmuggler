@@ -510,6 +510,10 @@ pub struct Snapshot {
     /// placeholder at their secret paths: unless its manifest has
     /// `tenant_secrets` and the side it is compared with has too.
     hide_tenant: bool,
+    /// For an import: this side hands out the tenant-level secrets the API
+    /// listed as text in the plain form (`snapshot::listed_form`), because
+    /// both sides hold them.
+    send_tenant: bool,
     /// For an import: how this side hands out the secrets no request can
     /// carry as the snapshot holds them (`MissingSecrets`).
     missing: Option<std::sync::Arc<MissingSecrets>>,
@@ -632,6 +636,7 @@ impl Snapshot {
             left_out,
             hide_secrets: !manifest_keeps,
             hide_tenant: !tenant_held,
+            send_tenant: false,
             missing: None,
             root: None,
             filter_children,
@@ -660,6 +665,13 @@ impl Snapshot {
     /// `false`: it never sends a tenant-level secret.
     pub fn tenant_secrets_as(mut self, other_holds: bool) -> Snapshot {
         self.hide_tenant = !(self.manifest.tenant_secrets && other_holds);
+        self
+    }
+
+    /// This side for an import, whose tenant-level secrets are sent when
+    /// this side and the other (`other_holds`) both hold them.
+    pub fn tenant_secrets_sent(mut self, other_holds: bool) -> Snapshot {
+        self.send_tenant = self.manifest.tenant_secrets && other_holds;
         self
     }
 
@@ -899,6 +911,7 @@ impl Snapshot {
         Snapshot {
             hide_secrets: !pulled.manifest.secrets_kept,
             hide_tenant: !pulled.manifest.tenant_secrets,
+            send_tenant: false,
             missing: None,
             root: None,
             device_scoped: pulled.device_scoped,
@@ -1368,6 +1381,7 @@ impl Snapshot {
             left_out: self.left_out,
             hide_secrets: self.hide_secrets,
             hide_tenant: self.hide_tenant,
+            send_tenant: self.send_tenant,
             missing: self.missing.clone(),
             root,
             filter_children: self.filter_children,
@@ -1534,6 +1548,10 @@ impl Snapshot {
             )
         })?;
         Ok(TenantHave::Items(match self.hide_tenant {
+            _ if self.send_tenant => items
+                .into_iter()
+                .map(|i| c.with_listed_secrets(i))
+                .collect(),
             true => items.into_iter().map(|i| c.without_secrets(i)).collect(),
             false => items,
         }))
@@ -2145,6 +2163,9 @@ pub enum Why {
     /// The side holds tenant-level config, but its export did not know
     /// this API.
     TenantApiNotExported(Which),
+    /// The side was written by a version whose exports held only a part of
+    /// each object of this collection (`TenantCollection::whole_since`).
+    TenantOlderForm(Which),
     /// The side holds files of a tenant-level API that this version does
     /// not know, so they are not read.
     TenantApiUnknown(Which),
@@ -4049,6 +4070,18 @@ fn compare_tenant(
                 }
                 _ => continue,
             };
+            // Two older snapshots hold the same part and are compared.
+            let old = |side: &Snapshot| {
+                !snapshot::written_since(&side.manifest.tool_version, c.whole_since)
+            };
+            if c.whole_since > (0, 0) && old(a) != old(b) {
+                items.push(Item::TenantNotCompared {
+                    api: api.name.to_string(),
+                    collection: Some(c.name),
+                    why: Why::TenantOlderForm(if old(a) { Which::A } else { Which::B }),
+                });
+                continue;
+            }
             let place = Place {
                 folder: api.name.to_string(),
                 collection: c.name,
@@ -4636,6 +4669,11 @@ pub fn why_not_compared<'a>(why: &Why, shown: &dyn Fn(&Which) -> &'a str) -> Str
         ),
         Why::TenantApiNotExported(s) => format!(
             "not exported to {} (its manifest does not list this API), not compared",
+            shown(s)
+        ),
+        Why::TenantOlderForm(s) => format!(
+            "{} was written by an older version, whose exports held only a part of these \
+             objects, so they are not compared (export again to compare or import them)",
             shown(s)
         ),
         Why::TenantApiUnknown(s) => format!(
@@ -10535,7 +10573,7 @@ mod tests {
                 .filter(|c| c.within.is_some() || c.view_of.is_some())
                 .map(|c| c.name)
                 .collect();
-            assert_eq!(newer.len(), 33);
+            assert_eq!(newer.len(), 35);
             for name in &newer {
                 let line = format!("      - {name}\n");
                 assert!(text.contains(&line), "{line}");
@@ -10563,7 +10601,7 @@ mod tests {
                 assert_eq!(shown.iter().filter(changes).count(), 0, "{out}");
                 assert_eq!(
                     *shown.last().unwrap(),
-                    "no differences in what was compared; 33 marked `?` not compared"
+                    "no differences in what was compared; 35 marked `?` not compared"
                 );
             }
         }

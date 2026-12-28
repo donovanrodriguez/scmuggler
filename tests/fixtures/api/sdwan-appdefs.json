@@ -3,7 +3,7 @@
   "items": [
     {
       "abbreviation": "exa",
-      "app_type": "custom",
+      "app_type": "system",
       "category": "example-category",
       "description": "example-description",
       "display_name": "example-appdefs",

@@ -1718,6 +1718,67 @@ fn hide_below<'a>(
     }
 }
 
+/// `v`, an object of a product API, with every secret the API listed as
+/// text in the plain form, which an import can send back and every print
+/// masks. A value the API only showed as a mask, a hash, or another form
+/// is the placeholder, and so is an encrypted or hashed copy of a secret
+/// (a key that ends in `_encrypted` or `_hash`), which means nothing in
+/// another tenant. A `null`, a number, and a flag stay.
+pub fn listed_form(v: &mut Value, secrets: &[&str]) {
+    fn all(v: &mut Value, copy: bool) {
+        match v {
+            Value::Object(map) => map.values_mut().for_each(|child| all(child, copy)),
+            Value::Array(members) => members.iter_mut().for_each(|m| all(m, copy)),
+            Value::String(_) => {
+                if !copy {
+                    encode_listed(v);
+                }
+                if plain_text(v).is_none() {
+                    *v = Value::from(SECRET_PLACEHOLDER);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk<'a>(v: &'a mut Value, path: &mut Vec<&'a str>, secrets: &[&str], owner: Option<&str>) {
+        if !path.is_empty() && secrets.iter().any(|s| secret_here(s, path, owner, v)) {
+            let copy = path
+                .last()
+                .is_some_and(|k| k.ends_with("_encrypted") || k.ends_with("_hash"));
+            all(v, copy);
+            return;
+        }
+        match v {
+            Value::Object(map) => {
+                let name = name_of(map);
+                for (k, child) in map.iter_mut() {
+                    path.push(k);
+                    walk(child, path, secrets, name.as_deref());
+                    path.pop();
+                }
+            }
+            Value::Array(members) => members
+                .iter_mut()
+                .for_each(|m| walk(m, path, secrets, owner)),
+            _ => {}
+        }
+    }
+    walk(v, &mut Vec::new(), secrets, None);
+}
+
+/// True when a write may carry `v`, the value at a secret path: a text in
+/// the plain form, a number, a flag, or a list or object of these. A
+/// `null` counts when `null_ok`.
+pub fn sendable_as_listed(v: &Value, null_ok: bool) -> bool {
+    match v {
+        Value::String(_) => plain_text(v).is_some(),
+        Value::Null => null_ok,
+        Value::Array(members) => members.iter().all(|m| sendable_as_listed(m, true)),
+        Value::Object(map) => map.values().all(|m| sendable_as_listed(m, true)),
+        _ => true,
+    }
+}
+
 /// Calls `f` with every string at a `secrets` path of `v` and where it
 /// sits (the keys from the item down, joined with `.`, a list member as
 /// `[its name]` or `[its index]`), and puts what `f` returns in its
@@ -1737,23 +1798,37 @@ pub fn each_secret_mut(
         f: &mut dyn FnMut(&str, &Value) -> Option<Value>,
     ) {
         if !path.is_empty() && secrets.iter().any(|s| secret_here(s, path, owner, v)) {
-            let mut put = |at: &mut Value, shown: &[String]| {
-                if at.as_str().is_some() {
-                    if let Some(new) = f(&shown.concat(), at) {
-                        *at = new;
+            // A list member is told by its index, a key of an object by
+            // its name, at any depth: everything below is the secret.
+            fn put(
+                at: &mut Value,
+                shown: &mut Vec<String>,
+                f: &mut dyn FnMut(&str, &Value) -> Option<Value>,
+            ) {
+                match at {
+                    Value::String(_) => {
+                        if let Some(new) = f(&shown.concat(), at) {
+                            *at = new;
+                        }
                     }
-                }
-            };
-            match v {
-                Value::Array(members) => {
-                    for (i, m) in members.iter_mut().enumerate() {
-                        shown.push(format!("[{i}]"));
-                        put(m, shown);
-                        shown.pop();
+                    Value::Array(members) => {
+                        for (i, m) in members.iter_mut().enumerate() {
+                            shown.push(format!("[{i}]"));
+                            put(m, shown, f);
+                            shown.pop();
+                        }
                     }
+                    Value::Object(map) => {
+                        for (k, child) in map.iter_mut() {
+                            shown.push(format!(".{k}"));
+                            put(child, shown, f);
+                            shown.pop();
+                        }
+                    }
+                    _ => {}
                 }
-                _ => put(v, shown),
             }
+            put(v, shown, f);
             return;
         }
         match v {
@@ -1834,12 +1909,60 @@ pub fn own_settings(item: &mut Value, folder: &str, attached_here: &[String]) {
 pub const OWN_SETTINGS_SINCE: (u32, u32) = (0, 2);
 
 /// Whether a snapshot of `tool_version` was written by a version from
-/// `OWN_SETTINGS_SINCE` on. A version that cannot be read counts as old.
+/// `OWN_SETTINGS_SINCE` on.
 pub fn stores_own_settings(tool_version: &str) -> bool {
+    written_since(tool_version, OWN_SETTINGS_SINCE)
+}
+
+/// Whether `tool_version` is `since` or later. A version that cannot be
+/// read counts as old.
+pub fn written_since(tool_version: &str, since: (u32, u32)) -> bool {
     let mut parts = tool_version.split('.').map(|p| p.parse::<u32>().ok());
     match (parts.next().flatten(), parts.next().flatten()) {
-        (Some(major), Some(minor)) => (major, minor) >= OWN_SETTINGS_SINCE,
+        (Some(major), Some(minor)) => (major, minor) >= since,
         _ => false,
+    }
+}
+
+/// Puts one text the API listed for a secret into the plain form (see
+/// `encode_listed_secrets`).
+fn encode_listed(v: &mut Value) {
+    // An empty text is a value like any other. A text that looks
+    // like one of scmuggler's own forms is a text too, and is wrapped,
+    // so that it comes back as it was listed.
+    // A mask is a run of one character that is no letter or digit:
+    // asterisks (seen live), or the bullets a UI shows.
+    // A value of one or two characters (`*`, `-`) is a value.
+    let mask = |text: &str| {
+        let mut chars = text.chars();
+        text.chars().count() >= 3
+            && chars
+                .next()
+                .is_some_and(|first| !first.is_alphanumeric() && chars.all(|c| c == first))
+    };
+    // Anything that looks like a crypt string is a hash, also of a
+    // scheme `is_password_hash` does not know: it is never wrapped, so
+    // that no write sends a hash as a password.
+    let crypt = |text: &str| {
+        let mut parts = text.split('$');
+        parts.next() == Some("")
+            && parts.next().is_some_and(|scheme| {
+                !scheme.is_empty()
+                    && scheme
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            && parts.next().is_some()
+    };
+    let listed = v
+        .as_str()
+        .is_some_and(|text| text != SECRET_PLACEHOLDER && !mask(text));
+    let as_stored = is_stored_secret(v)
+        || is_password_hash(v)
+        || holds_key_block(v)
+        || v.as_str().is_some_and(crypt);
+    if listed && !as_stored {
+        *v = Value::from(plain(v.as_str().unwrap_or_default()));
     }
 }
 
@@ -1852,50 +1975,11 @@ pub fn stores_own_settings(tool_version: &str) -> bool {
 /// for a local user) are left as they are, and so is anything that is no
 /// string.
 pub fn encode_listed_secrets(v: &mut Value, secrets: &[&str]) {
-    fn encode(v: &mut Value) {
-        // An empty text is a value like any other. A text that looks
-        // like one of scmuggler's own forms is a text too, and is wrapped,
-        // so that it comes back as it was listed.
-        // A mask is a run of one character that is no letter or digit:
-        // asterisks (seen live), or the bullets a UI shows.
-        // A value of one or two characters (`*`, `-`) is a value.
-        let mask = |text: &str| {
-            let mut chars = text.chars();
-            text.chars().count() >= 3
-                && chars
-                    .next()
-                    .is_some_and(|first| !first.is_alphanumeric() && chars.all(|c| c == first))
-        };
-        // Anything that looks like a crypt string is a hash, also of a
-        // scheme `is_password_hash` does not know: it is never wrapped, so
-        // that no write sends a hash as a password.
-        let crypt = |text: &str| {
-            let mut parts = text.split('$');
-            parts.next() == Some("")
-                && parts.next().is_some_and(|scheme| {
-                    !scheme.is_empty()
-                        && scheme
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                })
-                && parts.next().is_some()
-        };
-        let listed = v
-            .as_str()
-            .is_some_and(|text| text != SECRET_PLACEHOLDER && !mask(text));
-        let as_stored = is_stored_secret(v)
-            || is_password_hash(v)
-            || holds_key_block(v)
-            || v.as_str().is_some_and(crypt);
-        if listed && !as_stored {
-            *v = Value::from(plain(v.as_str().unwrap_or_default()));
-        }
-    }
     fn walk<'a>(v: &'a mut Value, path: &mut Vec<&'a str>, secrets: &[&str], owner: Option<&str>) {
         if !path.is_empty() && secrets.iter().any(|s| secret_here(s, path, owner, v)) {
             match v {
-                Value::Array(members) => members.iter_mut().for_each(encode),
-                _ => encode(v),
+                Value::Array(members) => members.iter_mut().for_each(encode_listed),
+                _ => encode_listed(v),
             }
             return;
         }
@@ -2585,6 +2669,12 @@ impl IdMap {
             (Some(id), None) => IdLookup::Known(id),
             (Some(_), Some(_)) => IdLookup::Ambiguous,
         }
+    }
+
+    /// Drops what was recorded for one tenant-level collection.
+    pub fn forget_tenant(&mut self, api: &str, collection: &str) {
+        self.tenant
+            .retain(|(a, c, _), _| a != api || c != collection);
     }
 
     /// Records one listed revision of a tenant-level object.
@@ -6896,5 +6986,115 @@ mod rev66_mut {
         let before = item.clone();
         each_secret_mut(&mut item, &secrets, &[], &mut |_, _| None);
         assert_eq!(item, before);
+    }
+
+    /// Test review of item 71: a listed text is wrapped at any depth, a
+    /// mask and an encrypted or hashed copy become the placeholder, and
+    /// what is no text stays.
+    #[test]
+    fn rev71_mut_the_listed_form_wraps_texts_and_drops_masks_and_copies() {
+        let mut v = json!({
+            "name": "x",
+            "secret": "text",
+            "masked": "********",
+            "secret_encrypted": "copy",
+            "secret_hash": {"value": "copy"},
+            "conf": {"psk": "deep", "list": ["one", {"two": "three"}], "n": 5, "none": null},
+            "other": "kept",
+        });
+        let secrets = [
+            "secret",
+            "masked",
+            "secret_encrypted",
+            "secret_hash",
+            "conf",
+        ];
+        listed_form(&mut v, &secrets);
+        assert_eq!(
+            v,
+            json!({
+                "name": "x",
+                "secret": (plain("text")),
+                "masked": SECRET_PLACEHOLDER,
+                "secret_encrypted": SECRET_PLACEHOLDER,
+                "secret_hash": {"value": SECRET_PLACEHOLDER},
+                "conf": {
+                    "psk": (plain("deep")),
+                    "list": [(plain("one")), {"two": (plain("three"))}],
+                    "n": 5,
+                    "none": null,
+                },
+                "other": "kept",
+            })
+        );
+    }
+
+    /// Test review of item 71: a text goes out only in the plain form, a
+    /// `null` alone only when the caller takes it, and a list or object
+    /// when every member of it can go.
+    #[test]
+    fn rev71_mut_only_plain_texts_numbers_and_flags_are_sendable_as_listed() {
+        let given = plain("a");
+        let given = given.as_str();
+        let cases = [
+            (json!(given), true, true),
+            (json!("a"), false, false),
+            (json!(SECRET_PLACEHOLDER), false, false),
+            (json!(null), false, true),
+            (json!(5), true, true),
+            (json!(false), true, true),
+            (json!([given, null, 1]), true, true),
+            (json!([given, "a"]), false, false),
+            (json!({"x": given, "y": null}), true, true),
+            (json!({"x": given, "y": "a"}), false, false),
+        ];
+        for (v, strict, with_null) in cases {
+            assert_eq!(sendable_as_listed(&v, false), strict, "{v}");
+            assert_eq!(sendable_as_listed(&v, true), with_null, "{v}");
+        }
+    }
+
+    /// Test review of item 71: a secret that is an object names each of
+    /// its texts by the keys below it.
+    #[test]
+    fn rev71_mut_the_texts_of_a_secret_object_are_told_by_their_keys() {
+        let mut item = json!({"conf": {"a": {"b": ["one", "two"]}, "c": "three", "n": 1}});
+        let mut seen = Vec::new();
+        each_secret_mut(&mut item, &["conf"], &[], &mut |place, value| {
+            seen.push((place.to_string(), value.clone()));
+            Some(Value::from("new"))
+        });
+        assert_eq!(
+            seen,
+            [
+                ("conf.a.b[0]".to_string(), json!("one")),
+                ("conf.a.b[1]".to_string(), json!("two")),
+                ("conf.c".to_string(), json!("three")),
+            ]
+        );
+        assert_eq!(
+            item,
+            json!({"conf": {"a": {"b": ["new", "new"]}, "c": "new", "n": 1}})
+        );
+    }
+
+    /// Test review of item 71: one collection is forgotten, and the others
+    /// of its API and its namesake in another API stay.
+    #[test]
+    fn rev71_mut_only_the_named_collection_is_forgotten() {
+        let mut ids = IdMap::default();
+        for (api, collection) in [("a", "one"), ("a", "two"), ("b", "one")] {
+            let listed = scope::Listed {
+                name: "x".to_string(),
+                id: "1".to_string(),
+                revision: None,
+                names: Vec::new(),
+            };
+            ids.record_tenant(api, collection, listed);
+        }
+        ids.forget_tenant("a", "one");
+        assert!(ids.revisions("a", "one", "x").is_empty());
+        assert_eq!(ids.revisions("a", "two", "x").len(), 1);
+        assert_eq!(ids.revisions("b", "one", "x").len(), 1);
     }
 }

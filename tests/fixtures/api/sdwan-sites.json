@@ -13,7 +13,7 @@
       "perfmgmt_policysetstack_id": "00000000-0000-4000-8000-000000001a4d",
       "vrf_context_profile_id": "00000000-0000-4000-8000-0000000016c4",
       "multicast_peer_group_id": "00000000-0000-4000-8000-000000001c83",
-      "security_policysetstack_id": "00000000-0000-4000-8000-000000001cc5",
+      "security_policysetstack_id": "00000000-0000-4000-8000-000000001a03",
       "extended_tags": [
         {
           "value": "example-value",
@@ -24,10 +24,10 @@
       "nat_policysetstack_id": "00000000-0000-4000-8000-000000001942",
       "priority_policysetstack_id": "00000000-0000-4000-8000-0000000019c3",
       "network_policysetstack_id": "00000000-0000-4000-8000-000000001991",
-      "service_binding": "example-service-binding",
-      "security_policyset_id": "00000000-0000-4000-8000-000000001cc9",
+      "service_binding": "00000000-0000-4000-8000-000000001d43",
+      "security_policyset_id": "00000000-0000-4000-8000-000000003001",
       "element_cluster_role": "NONE",
-      "policy_set_id": "00000000-0000-4000-8000-000000001cca",
+      "policy_set_id": "00000000-0000-4000-8000-000000003004",
       "location": {
         "description": "example-description",
         "latitude": 1,

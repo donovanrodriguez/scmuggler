@@ -105,6 +105,12 @@ impl Request {
         self.header("Content-Type", "application/json")
     }
 
+    /// Sets a body of another kind than JSON.
+    pub fn body(mut self, kind: String, body: Vec<u8>) -> Self {
+        self.body = body;
+        self.header("Content-Type", kind)
+    }
+
     pub fn header_value(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -1115,6 +1121,14 @@ pub mod fake {
                         headers: Vec::new(),
                         body: b"{}".to_vec(),
                     })
+                });
+            }
+            if let Some(text) = crate::scope::fixtures::download_at(&req.method, &req.url) {
+                self.detail_requests.borrow_mut().push(req.clone());
+                return Ok(Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: text.as_bytes().to_vec(),
                 });
             }
             if let Some(api) = detail_read(req) {

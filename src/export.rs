@@ -2072,7 +2072,7 @@ fn pull_lookup(
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     let raw = match client.list_tenant(api, c) {
-        Ok(raw) => raw,
+        Ok(raw) => raw.into_iter().filter(|v| c.holds(v)).collect::<Vec<_>>(),
         Err(
             e @ (ClientError::TenantApiUnavailable { .. }
             | ClientError::InvalidJson { .. }
@@ -2324,7 +2324,7 @@ fn pull_tenant(
             let listed = listed.and_then(|mut raw| {
                 let archived = |item: &Value| c.archived.is_some_and(|gone| gone(item));
                 raw.retain(|item| c.holds(item) && !archived(item));
-                if !c.detail.is_empty() {
+                if !c.detail.is_empty() || c.download.is_some() {
                     let short = client.tenant_details(api, c, &mut raw)?;
                     partial.extend(short);
                 }
@@ -2361,6 +2361,17 @@ fn pull_tenant(
                         .map_err(|msg| {
                             format!("the listing of tenant {}/{}: {msg}", api.name, c.name)
                         });
+                    // An object told by another it names (a prefix of a
+                    // site) goes by that name now, and no more by its id.
+                    if c.refs
+                        .iter()
+                        .any(|r| r.path.is_empty() && r.id_key == c.name_key)
+                    {
+                        ids.forget_tenant(api.name, c.name);
+                        for listed in raw.iter().filter_map(|item| c.listed(item)) {
+                            ids.record_tenant(api.name, c.name, listed);
+                        }
+                    }
                     // A name that two collections of a reference hold says
                     // nothing, so the listed id stays in the snapshot.
                     let unresolved = raw
@@ -11677,10 +11688,52 @@ mod tests {
             );
             assert!(text.contains("  parent_id: example-appdefs\n"), "{text}");
             assert_eq!(text.matches("display_name:").count(), 1, "{text}");
-            for gone in ["example-system-app", "ip_rules", "udp_rules", "00000000-"] {
+            assert!(
+                text.contains("ip_rules:") && text.contains("udp_rules:"),
+                "{text}"
+            );
+            for gone in ["example-system-app", "00000000-"] {
                 assert!(!text.contains(gone), "{gone} in\n{text}");
             }
             assert!(!out.join("tenant/sdwan/appdefs.yaml").exists());
+        }
+
+        /// Test review of item 71: the listing only names a CA certificate,
+        /// and a snapshot holds its text.
+        #[test]
+        fn rev71_mut_a_ca_certificate_is_exported_with_its_text() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            let out = scratch("rev71-mut-ca");
+            export(&mut client, "0", &out, &[]).unwrap();
+            assert_eq!(
+                read(&out.join("tenant/adns/ca-certs.yaml")),
+                "- certificate: \"-----BEGIN CERTIFICATE-----\\nZXhhbXBsZQ==\\n-----END \
+                 CERTIFICATE-----\\n\"\n  name: example-ca\n"
+            );
+        }
+
+        /// Test review of item 71: the prefixes of a site are told by the
+        /// name of the prefix they are for, in the ids an import takes as
+        /// in the snapshot, and no more by its id.
+        #[test]
+        fn rev71_mut_the_prefixes_of_a_site_are_recorded_under_the_name_they_get() {
+            let (mut client, t) = tenant(Some("americas"));
+            fixtures::queue_all(&t);
+            let purpose = Purpose::Export { previous: None };
+            let pulled = pull(&mut client, "0", &[], &DEFAULT, purpose).unwrap();
+            let recorded: Vec<(&str, &str)> = pulled
+                .ids
+                .tenant_objects("sdwan", "site-natlocalprefixes")
+                .map(|(name, listed)| (name, listed[0].id.as_str()))
+                .collect();
+            assert_eq!(
+                recorded,
+                [(
+                    "example-natlocalprefixes (example-sites)",
+                    "00000000-0000-4000-8000-000000003011"
+                )]
+            );
         }
 
         /// What is below a site: a file for each family, each object with
@@ -11701,18 +11754,16 @@ mod tests {
             for name in &below {
                 let text = read(&out.join(format!("tenant/sdwan/{name}.yaml")));
                 assert!(text.contains("site: example-sites\n"), "{name}: {text}");
+                // The object an extension belongs to can be a device, which
+                // holds a write into another tenant back.
+                let text = text.replace("entity_id: \"00000000-0000-4000-8000-", "");
                 for gone in [
                     "00000000-0000-4000-8000-",
                     "elements",
                     "element_id",
                     "element_interfaces",
-                    "static_mappings",
-                    "mac",
-                    "client_duid",
                     "source_interface",
                     "service_link_ids",
-                    "entity_id",
-                    "conf:",
                     "example-secret-value",
                     "wn_path",
                     "  site_id:",
@@ -12155,7 +12206,7 @@ mod tests {
         /// are ids of whatever `resource_type` says, and the spec's enum
         /// holds `element`, `machine`, `cellular_module`, and `user_id`.
         #[test]
-        fn rev28_an_event_rule_does_not_keep_the_ids_of_devices_or_users() {
+        fn an_event_rule_keeps_the_resources_it_is_limited_to() {
             let c = scope::api("sdwan")
                 .and_then(|a| a.collection("eventcorrelationpolicyrules"))
                 .unwrap();
@@ -12164,11 +12215,13 @@ mod tests {
                     "id": "1", "_etag": 1, "name": "r", "policyset": "p",
                     "resource_type": kind, "resource_ids": ["15184213911980227"],
                 })]);
-                let text = crate::yaml::emit(&Value::Array(items));
-                assert!(
-                    !text.contains("15184213911980227"),
-                    "the id of a resource of type {kind} is in the snapshot:\n{text}"
-                );
+                let text = crate::yaml::emit(&Value::Array(items.clone()));
+                // Item 71: leaving the id out would make the rule apply to
+                // every resource, so it stays, and the reference holds the
+                // write back in a tenant that has no such resource.
+                assert!(text.contains("15184213911980227"), "{kind}: {text}");
+                let (reference, name) = c.referenced(&items[0])[0];
+                assert_eq!((reference.to, name), ("sites", "15184213911980227"));
             }
         }
 
@@ -12524,7 +12577,10 @@ mod tests {
             let pulled = pull_all(&mut client);
             let web = &file(&pulled, "ngfwsecuritypolicyrules")[1];
             assert_eq!(web["app_def_ids"], json!(["a1", "dns"]));
-            assert_eq!(web["source_prefix_ids"], json!(["dmz", "p1"]));
+            assert_eq!(
+                web["source_prefix_ids"],
+                json!(["dmz", "ngfwsecuritypolicyglobalprefixes/offices"])
+            );
             let warned = pulled
                 .tenant_warnings
                 .iter()

@@ -16,14 +16,14 @@ API specs and tested without a tenant.
 | Rulebases (security, decryption, authentication, application override, QoS, NAT, PBF, DoS protection, SD-WAN, packet broker) | Yes, with order | Yes; moves where the API has a move request | Read and write, except SD-WAN and packet broker rules |
 | Snippets, variables, labels, folder tree | Yes | Yes; folders, snippets, and labels are never deleted | Read and write |
 | AI Security (Prisma AIRS) topics and profiles | Yes | Yes | Read and write |
-| Enterprise DLP | Yes | In part (uploads are never sent) | Read; a data pattern and a peripheral written |
+| Enterprise DLP | Yes | Yes, except document types and EDM datasets | Read; data patterns, dictionaries, data profiles, data filtering profiles, a peripheral, and endpoint policies written, also from one lab tenant into another |
 | Device Security (IoT) | Yes | Yes, except custom attributes | Read; a group and a site written |
-| Log forwarding profiles | Yes | Yes, except profiles that hold a secret | Read only |
+| Log forwarding profiles | Yes | Yes | Read only |
 | Posture checks | Yes | Custom checks | Read and write |
 | IAM custom roles | Yes | Create and update, never delete | Read and write |
 | Prisma SD-WAN: 55 tenant-scoped families and the rules of policy sets with their order | Yes | Yes | Read; zones, contexts, labels, prefixes, a path group, a threshold profile, policy sets, and network, security, and NAT rules with their order written; performance and priority rules not |
-| Prisma SD-WAN: config below a site (21 kinds), legacy and event policies, the enterprise prefix set, custom application definitions | Yes | No | No: spec only; the legacy policy listings answered empty or HTTP 404 |
-| Advanced DNS Security resolver | Yes | Yes | Read; an EDL, two domains, a profile, and a connection source written |
+| Prisma SD-WAN: sites, config below a site (21 kinds), legacy and event policies, the enterprise prefix set, custom application definitions | Yes | Yes; a site is never deleted | Read and write, also from one lab tenant into another; a site prefix filter could not be created |
+| Advanced DNS Security resolver | Yes | Yes, except subnets and security policy rules | Read; an EDL, two domains, a profile, a connection source, a CA certificate, and an FQDN list written |
 | Compliance frameworks | Yes | Custom frameworks | Read; a custom framework created, updated, and deleted |
 | ZTNA Connector, Prisma Access Browser, TLS Protect Cloud, AIRS model security, AIRS red teaming | Yes | In part | No: spec only (the first three were also checked against the vendor's guides) |
 | Secure Agentless Access | Yes | In part | In part, read-only: profiles and policies listed, applications and groups HTTP 404; writes spec only |

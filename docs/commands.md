@@ -518,10 +518,10 @@ like the snapshot. The password of a local user, the key of an SD-WAN IPsec
 profile, and the private key of a certificate have their own ways (a new
 password or key, or a prompt for the key file) and are not in this file.
 
-A tenant-level object with a secret (an SD-WAN, DLP, or log forwarding
-profile, for example) uses the file too, whichever tenant the snapshot
-came from, because an import never sends what the API listed at such a
-field. Its key starts with `tenant <api>/`:
+A tenant-level object with a secret (an SD-WAN or log forwarding profile,
+for example) uses the file too, for a secret the API lists masked or
+encrypted. A secret it lists as text is sent back from the snapshot. A key
+for such an object starts with `tenant <api>/`:
 
 ```
 tenant sdwan/apnprofiles/branch-apn/password: ""

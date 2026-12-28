@@ -170,6 +170,11 @@ impl Authenticator {
         crate::sha256::hmac(self.client_secret.expose().as_bytes(), purpose.as_bytes())
     }
 
+    /// The id of the tenant service group the tokens are for.
+    pub fn tsg_id(&self) -> &str {
+        &self.tsg_id
+    }
+
     /// Drops the cached token. Call this after the API answers 401.
     pub fn invalidate(&mut self) {
         self.cached = None;

@@ -4,8 +4,8 @@
     {
       "networks": [
         {
-          "network_type": "wan_network",
-          "network_id": "example-network-id"
+          "network_type": "lan_network",
+          "network_id": "00000000-0000-4000-8000-00000000300c"
         }
       ],
       "zone_id": "00000000-0000-4000-8000-000000001042",
