@@ -236,3 +236,65 @@ pub(super) fn stub_rules(
     }
     Ok(())
 }
+
+/// Adds the notes about changes the item loop only saw: a copy that differs
+/// while its home listing does not, the differences of a snippet that is
+/// not written, and the changes to objects without a name.
+pub(super) fn copies_and_counts(seen: Seen, snap: &Snapshot, st: &mut PassState) {
+    let Seen {
+        at_home,
+        away,
+        snippet_away,
+        snippet_changes,
+        nameless,
+    } = seen;
+    for (collection, key) in away {
+        if at_home.contains(&(collection, key.clone())) {
+            continue;
+        }
+        let text = format!(
+            "{collection}/{} (folder {}): the listing of a folder below {} differs between the \
+             tenant and {}, but the listing of {} itself does not; not planned",
+            printable(key.name.as_deref().unwrap_or_default()),
+            printable(&key.folder),
+            printable(&key.folder),
+            snap.shown(),
+            printable(&key.folder)
+        );
+        if st.noted.insert(text.clone()) {
+            st.notes.push(text);
+        }
+    }
+    for (collection, key) in snippet_away {
+        if at_home.contains(&(collection, key.clone())) {
+            continue;
+        }
+        let text = format!(
+            "{collection}/{} ({}): the copy a folder lists of this snippet object differs \
+             between the tenant and {}, but the listing of the snippet itself does not; not \
+             planned",
+            printable(key.name.as_deref().unwrap_or_default()),
+            shown_container(&key.folder),
+            snap.shown()
+        );
+        if st.noted.insert(text.clone()) {
+            st.notes.push(text);
+        }
+    }
+    for ((snippet, collection), count) in &snippet_changes {
+        st.notes.push(format!(
+            "snippet {}/{collection}: {count} difference(s) between the tenant and {}; \
+             scmuggler writes only into a snippet that is not predefined or read-only and \
+             whose definition it read from the tenant, so nothing is planned for them",
+            printable(snippet),
+            snap.shown()
+        ));
+    }
+    for ((folder, collection), count) in &nameless {
+        st.notes.push(format!(
+            "{}/{collection}: {count} change(s) to objects without a name, which cannot be \
+             addressed; not planned",
+            shown_container(folder)
+        ));
+    }
+}
