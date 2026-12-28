@@ -1658,3 +1658,138 @@ pub(in crate::import) fn rulebases(c: &Collection) -> Option<(&'static str, &'st
 pub(in crate::import) fn is_stub(c: &Collection, value: &Value) -> bool {
     c.content_key.is_some_and(|key| value.get(key).is_none())
 }
+
+/// The first walk of the report, for the items that are no object to plan:
+/// what was not compared becomes a note, a changed order and a folder only
+/// one side has are recorded, and the changes of a snippet that is not
+/// written are counted.
+pub(super) fn classify<'r>(
+    report: &'r diff::Report,
+    pass: Pass,
+    found: &mut Found<'r>,
+    st: &mut PassState,
+) {
+    let (live, snap, cx) = (pass.inp.live, pass.inp.snap, pass.cx);
+    let Found {
+        one_sided,
+        unordered,
+        reordered,
+        seen,
+        ..
+    } = found;
+    let snippet_changes = &mut seen.snippet_changes;
+    let shown = |side: &Which| match side {
+        Which::A => live.shown(),
+        Which::B => snap.shown(),
+    };
+    for item in &report.items {
+        match item {
+            Item::NotHeld { .. }
+            | Item::NotServed { .. }
+            | Item::NotCompared { .. }
+            | Item::SnippetNotCompared { .. }
+            | Item::TenantNotCompared { .. }
+            | Item::PredefinedNotCompared { .. }
+            | Item::ShippedOnOneSide { .. } => {
+                let texts: Vec<String> = match item {
+                    Item::NotHeld { collection } => {
+                        vec![format!("{collection}: {}", diff::NOT_HELD)]
+                    }
+                    Item::NotServed { collection } => {
+                        vec![format!("{collection}: {}", diff::not_served(collection))]
+                    }
+                    Item::NotCompared {
+                        folder,
+                        collection,
+                        why,
+                    } => {
+                        let subject = match collection {
+                            None => printable(folder),
+                            Some(c) => format!("{}/{c}", printable(folder)),
+                        };
+                        if let (Some(c), diff::Why::OrderNotRecorded(_)) = (collection, why) {
+                            unordered.insert((folder.clone(), c));
+                        }
+                        vec![format!(
+                            "{subject}: {}",
+                            diff::why_not_compared(why, &shown)
+                        )]
+                    }
+                    Item::SnippetNotCompared {
+                        snippet,
+                        collection,
+                        why,
+                    } => vec![format!(
+                        "{}: {}",
+                        diff::snippet_subject(snippet, *collection, why),
+                        diff::why_not_compared(why, &shown)
+                    )],
+                    Item::TenantNotCompared {
+                        api,
+                        collection,
+                        why,
+                    } => vec![format!(
+                        "{}: {}",
+                        diff::tenant_subject(api, *collection),
+                        diff::why_not_compared(why, &shown)
+                    )],
+                    Item::PredefinedNotCompared { .. } => {
+                        diff::predefined_not_compared(item, &shown)
+                            .into_iter()
+                            .collect()
+                    }
+                    _ => diff::shipped_on_one_side(item, &shown)
+                        .into_iter()
+                        .collect(),
+                };
+                let why = match item {
+                    Item::NotCompared { why, .. }
+                    | Item::SnippetNotCompared { why, .. }
+                    | Item::TenantNotCompared { why, .. } => Some(why),
+                    _ => None,
+                };
+                for text in texts {
+                    if why.is_some_and(snapshot_lacks) {
+                        st.quiet.insert(text.clone(), Quiet::NotCompared);
+                    }
+                    st.notes.push(text);
+                }
+            }
+            Item::OrderChanged { place, .. } if place.scope == diff::Scope::Snippet => {
+                if cx.written_snippet(&place.folder) {
+                    reordered.push((snippet_key(&place.folder), place.collection));
+                    continue;
+                }
+                let subject = (place.folder.as_str(), place.collection);
+                *snippet_changes.entry(subject).or_default() += 1;
+            }
+            Item::OrderChanged { place, .. } => {
+                reordered.push((place.folder.clone(), place.collection));
+            }
+            // A folder this plan creates gets the objects the snapshot
+            // holds in it.
+            Item::FolderOnlyIn {
+                folder,
+                side: Which::B,
+            } if cx.is_new_folder(folder) => {}
+            Item::FolderOnlyIn { folder, side } => {
+                one_sided.insert(folder);
+                st.notes.push(match side {
+                    Which::A => format!(
+                        "folder {}: in the tenant and not in {}; its objects are left alone",
+                        printable(folder),
+                        snap.shown()
+                    ),
+                    Which::B => format!(
+                        "folder {}: in {} and not in the tenant, and this plan does not create \
+                         it, so nothing is planned for its objects (create the folder, or \
+                         import it into another one with --map-folder)",
+                        printable(folder),
+                        snap.shown()
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+}

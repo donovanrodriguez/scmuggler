@@ -10,7 +10,7 @@ mod items;
 mod notes;
 mod order;
 mod pass;
-mod report;
+mod rewrite;
 mod sequence;
 mod state;
 
@@ -244,20 +244,20 @@ fn plan_pass(
     // tenant's rule has, each with the difference: a create shows no
     // body in the short plan, and no plan shows what the tenant's rule
     // loses.
-    let mut content_info = report::split_recreated(&mut report, &inp)?;
+    let mut content_info = rewrite::split_recreated(&mut report, &inp)?;
     // An object a folder above provides with other content overrides that
     // object when it is created; only `--override-inherited` asks for that.
     // A rule the tenant holds with the same text that names an object the
     // tenant holds with other content is provided only when the tenant's
     // objects are accepted; otherwise it is a rule to plan like any other.
-    let rules_below = report::apply_inherited(&mut report, inp.inherited);
+    let rules_below = rewrite::apply_inherited(&mut report, inp.inherited);
     let provided_notes = provided_notes(&report, snap.shown(), inherited);
     // A converted snapshot only creates: an object the tenant already holds
     // with other content is not updated, because a whole-object PUT would
     // drop every field the converted config does not have. It gets one note
     // at the folder that defines it (a copy a lower folder lists gets none),
     // and with no update planned, a rule of the tenant is not moved either.
-    let left_as_is = report::drop_converted_updates(&mut report, snap);
+    let left_as_is = rewrite::drop_converted_updates(&mut report, snap);
     st.notes = left_as_is;
     st.notes.extend(rules_below);
     for (note, same) in provided_notes {
@@ -266,7 +266,7 @@ fn plan_pass(
         }
         st.notes.push(note);
     }
-    report::refuse_nul_folders(live, snap)?;
+    rewrite::refuse_nul_folders(live, snap)?;
     // Tenant-level objects are in no folder. They are planned first,
     // because a folder or a snippet that this plan creates can then hold
     // the objects the snapshot has in it.
@@ -288,7 +288,7 @@ fn plan_pass(
     };
     let tree = &cx.tree;
     let mut found = Found::default();
-    report::classify(&report, pass, &mut found, &mut st);
+    classify(&report, pass, &mut found, &mut st);
     let indexes = Indexes::of(&report);
     ItemPlanner::new(pass, &indexes).plan_items(&report, &mut found, &mut st)?;
     let Found {
