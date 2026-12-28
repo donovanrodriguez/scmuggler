@@ -19,8 +19,9 @@ struct Deletes<'r> {
     /// Those of them that stay in the tenant all the same.
     staying: BTreeSet<(&'static str, &'r str)>,
     /// The deletes whose request would name one of several objects of one
-    /// name (`two_of_a_name`), which was looked up once for each.
-    named_twice: BTreeSet<*const TenantChange<'r>>,
+    /// name (`two_of_a_name`), which was looked up once for each, by their
+    /// place in the changes of the API.
+    named_twice: BTreeSet<usize>,
     /// How many objects of the collection at hand are left alone with each
     /// parent that stays, by the parent's name.
     left_with: BTreeMap<&'r str, usize>,
@@ -30,6 +31,8 @@ struct Deletes<'r> {
 struct Deleting<'c, 'r> {
     c: &'static TenantCollection,
     change: &'c TenantChange<'r>,
+    /// The place of the change in the changes of the API.
+    index: usize,
     /// The object as a note or a problem names it.
     label: String,
 }
@@ -79,10 +82,7 @@ type Named<'r> = BTreeSet<(&'static str, &'r str)>;
 /// The objects the snapshot lacks that stay in the tenant, with what
 /// belongs to them and the views of them, and the deletes whose request
 /// would name one of several objects of one name.
-fn staying<'r>(
-    cx: &ApiCx,
-    changes: &[TenantChange<'r>],
-) -> Result<(Named<'r>, BTreeSet<*const TenantChange<'r>>)> {
+fn staying<'r>(cx: &ApiCx, changes: &[TenantChange<'r>]) -> Result<(Named<'r>, BTreeSet<usize>)> {
     let api = cx.api;
     let mut named_twice = BTreeSet::new();
     // The objects the snapshot lacks that stay in the tenant all the same,
@@ -102,10 +102,11 @@ fn staying<'r>(
         })
         .map(|ch| (ch.c.name, ch.name))
         .collect();
-    for ch in changes.iter().filter(|ch| ch.kind == Kind::Delete) {
+    let deletes = changes.iter().enumerate();
+    for (index, ch) in deletes.filter(|(_, ch)| ch.kind == Kind::Delete) {
         if two_of_a_name(cx.listings, api, ch)? {
             staying.insert((ch.c.name, ch.name));
-            named_twice.insert(std::ptr::from_ref(ch));
+            named_twice.insert(index);
         }
     }
     // What belongs to a staying or locked object, and the view of a staying
@@ -140,14 +141,15 @@ fn delete_collection<'r>(
     c: &'static TenantCollection,
 ) -> Result<()> {
     let (api, snap) = (cx.api, cx.snap);
-    let mut mine: Vec<&TenantChange> = changes
+    let mut mine: Vec<(usize, &TenantChange)> = changes
         .iter()
-        .filter(|ch| std::ptr::eq(ch.c, c) && ch.kind == Kind::Delete)
+        .enumerate()
+        .filter(|(_, ch)| std::ptr::eq(ch.c, c) && ch.kind == Kind::Delete)
         .collect();
-    mine.sort_by_key(|ch| ch.name);
+    mine.sort_by_key(|(_, ch)| ch.name);
     let deletes_before = st.plan.deletes.len();
-    for change in mine {
-        plan_delete(cx, st, del, c, change)?;
+    for (index, change) in mine {
+        plan_delete(cx, st, del, c, (index, change))?;
     }
     let left_with = std::mem::take(&mut del.left_with);
     let subject = diff::tenant_subject(api.name, Some(c.name));
@@ -196,10 +198,16 @@ fn plan_delete<'r>(
     st: &mut ApiState<'_, '_, 'r>,
     del: &mut Deletes<'r>,
     c: &'static TenantCollection,
-    change: &TenantChange<'r>,
+    (index, change): (usize, &TenantChange<'r>),
 ) -> Result<()> {
     let label = cx.label(c, change.name);
-    settled(delete_steps(cx, st, del, &Deleting { c, change, label }))
+    let deleting = Deleting {
+        c,
+        change,
+        index,
+        label,
+    };
+    settled(delete_steps(cx, st, del, &deleting))
 }
 
 /// The steps of `plan_delete`.
@@ -336,7 +344,7 @@ fn left_alone<'r>(
         st.notes.push(unaddressable(label, c));
         return Err(Stop::Skip);
     }
-    if del.named_twice.contains(&std::ptr::from_ref(change)) {
+    if del.named_twice.contains(&d.index) {
         st.notes.push(by_name_note(label, c));
         return Err(Stop::Skip);
     }

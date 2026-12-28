@@ -309,10 +309,9 @@ fn emit<'c, 'r>(
              the snapshot holds"
         ));
     }
-    let renamed = match &op {
-        Op::Create { body, .. } | Op::Update { body, .. } => c.renamed_in(body),
-        _ => Vec::new(),
-    };
+    // A write of the tenant-level plan is a create or an update, which has
+    // a body.
+    let renamed = op.body().map(|body| c.renamed_in(body)).unwrap_or_default();
     let renamed: Vec<String> = renamed
         .iter()
         .map(|(path, name)| format!("`{path}` as `{name}`"))

@@ -142,6 +142,19 @@ pub enum Op {
 /// A reference path and the names whose entries a write leaves out there.
 pub type LeftOut = (&'static str, Vec<String>);
 
+impl Op {
+    /// The body the request of a write carries; `None` for a move and a
+    /// delete, which have none.
+    fn body(&self) -> Option<&Value> {
+        match self {
+            Op::Create { body, .. } | Op::Update { body, .. } | Op::Complete { body, .. } => {
+                Some(body)
+            }
+            Op::Move { .. } | Op::Delete { .. } => None,
+        }
+    }
+}
+
 /// The operations in the order to send them, and what was left out.
 #[derive(Debug)]
 pub struct Plan {
