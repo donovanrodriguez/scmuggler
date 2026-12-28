@@ -1,4 +1,4 @@
-use super::{warn, PullCx, PullOut, RefusedParents, Working};
+use super::{first_names, warn, PullCx, PullOut, RefusedParents, Working};
 use crate::client::{ClientError, ScmClient};
 use crate::error::{bail, Context, Error, Result};
 use crate::json::Value;
@@ -418,13 +418,22 @@ fn read_tenant_collection(
     }
 }
 
+/// The parents of a collection that answered its listing with a refusal.
+struct SilentParents {
+    /// How the items of the collection name their parent.
+    within: scope::Within,
+    /// How many parents were asked.
+    asked: usize,
+    names: Vec<String>,
+}
+
 /// The raw answer to the listing of one collection, with what the request
 /// could not cover.
 struct RawListing {
     listed: std::result::Result<Vec<Value>, ClientError>,
     /// The parents that answered the listing with a refusal while others
-    /// answered it: the parent relation, how many were asked, and their names.
-    gave_nothing: Option<(scope::Within, usize, Vec<String>)>,
+    /// answered it.
+    gave_nothing: Option<SilentParents>,
     /// The note about names the API could not be asked about.
     unasked_note: Option<String>,
 }
@@ -454,10 +463,7 @@ fn list_raw(
                         if !unasked.is_empty() {
                             let shown: Vec<String> =
                                 unasked.iter().map(|n| crate::text::printable(n)).collect();
-                            let listed = match shown.len() {
-                                0..=5 => shown.join(", "),
-                                n => format!("{}, and {} more", shown[..3].join(", "), n - 3),
-                            };
+                            let listed = first_names(&shown, "");
                             unasked_note = Some(format!(
                                 "the API gives no values for {} of the {} name(s) of {of} ({listed}): a \
                                  name that is empty, or that holds a comma and is refused in the path, \
@@ -483,7 +489,11 @@ fn list_raw(
                 .collect();
             client.list_within(api, c, &parents).map(|(raw, silent)| {
                 if !silent.is_empty() {
-                    gave_nothing = Some((within, parents.len(), silent));
+                    gave_nothing = Some(SilentParents {
+                        within,
+                        asked: parents.len(),
+                        names: silent,
+                    });
                 }
                 raw
             })
@@ -513,65 +523,13 @@ fn list_tenant_collection(
         gave_nothing,
         unasked_note,
     } = list_raw(client, out, work, st, c);
+    if let Some(silent) = gave_nothing {
+        record_silent_parents(out, api, c, silent);
+    }
+    let listed = listed
+        .and_then(|raw| keep_for_later(st, c, raw))
+        .and_then(|raw| read_details(client, api, c, raw, &mut partial));
     let warnings = &mut out.tenant_warnings;
-    // The parents that answered the listing with a refusal while
-    // others answered it. Their names are in the warning, and the
-    // caller checks them against the snapshot it replaces.
-    if let Some((within, asked, silent)) = gave_nothing {
-        let shown: Vec<String> = silent.iter().map(|n| crate::text::printable(n)).collect();
-        let names = match shown.len() {
-            0..=5 => shown.join(", "),
-            n => format!("{}, and {} more", shown[..3].join(", "), n - 3),
-        };
-        warn(
-            warnings,
-            format!(
-                "warning: tenant {}/{}: {} of the {asked} objects of {} answered this \
-                 listing with a refusal ({names}); the snapshot holds nothing of them \
-                 for this collection, which may mean that they have none or that the \
-                 listing failed for them",
-                api.name,
-                c.name,
-                silent.len(),
-                crate::diff::tenant_subject(api.name, Some(within.parent)),
-            ),
-        );
-        out.refused_parents.push(RefusedParents {
-            dir: snapshot::tenant_dir(api.name),
-            collection: c.name,
-            key: within.key,
-            parents: silent,
-        });
-    }
-    if let Ok(raw) = &listed {
-        if api.collections.iter().any(|d| d.reuse == Some(c.name)) {
-            st.again.insert(c.name, raw.clone());
-        }
-    }
-    let listed = listed.and_then(|raw| match c.gather {
-        Some(gather) => gather(raw).map_err(|msg| ClientError::InvalidJson {
-            method: crate::http::Method::Get,
-            path: c.list_path.to_string(),
-            msg,
-        }),
-        None => Ok(raw),
-    });
-    if let Ok(raw) = &listed {
-        let of = |d: &scope::TenantCollection| d.asks_for.is_some_and(|(_, of)| of == c.name);
-        if api.collections.iter().any(of) {
-            let names = raw.iter().filter_map(|item| c.key_of(item));
-            st.told.insert(c.name, names.collect());
-        }
-    }
-    let listed = listed.and_then(|mut raw| {
-        let archived = |item: &Value| c.archived.is_some_and(|gone| gone(item));
-        raw.retain(|item| c.holds(item) && !archived(item));
-        if !c.detail.is_empty() || c.download.is_some() {
-            let short = client.tenant_details(api, c, &mut raw)?;
-            partial.extend(short);
-        }
-        Ok(raw)
-    });
     if let Some(note) = unasked_note {
         warn(
             warnings,
@@ -580,7 +538,7 @@ fn list_tenant_collection(
     }
     // A list inside an object that could not be read to its end is
     // in the snapshot with its total, and the export says so.
-    for line in partial.drain(..) {
+    for line in partial {
         warn(
             warnings,
             format!(
@@ -591,6 +549,90 @@ fn list_tenant_collection(
         );
     }
     listed
+}
+
+/// Warns about the parents that answered the listing with a refusal while
+/// others answered it, and records them: their names are in the warning,
+/// and the export checks them against the snapshot it replaces.
+fn record_silent_parents(
+    out: &mut PullOut,
+    api: &scope::TenantApi,
+    c: &'static scope::TenantCollection,
+    silent: SilentParents,
+) {
+    let SilentParents {
+        within,
+        asked,
+        names: silent,
+    } = silent;
+    let shown: Vec<String> = silent.iter().map(|n| crate::text::printable(n)).collect();
+    let names = first_names(&shown, "");
+    warn(
+        &mut out.tenant_warnings,
+        format!(
+            "warning: tenant {}/{}: {} of the {asked} objects of {} answered this \
+             listing with a refusal ({names}); the snapshot holds nothing of them \
+             for this collection, which may mean that they have none or that the \
+             listing failed for them",
+            api.name,
+            c.name,
+            silent.len(),
+            crate::diff::tenant_subject(api.name, Some(within.parent)),
+        ),
+    );
+    out.refused_parents.push(RefusedParents {
+        dir: snapshot::tenant_dir(api.name),
+        collection: c.name,
+        key: within.key,
+        parents: silent,
+    });
+}
+
+/// Keeps what a later collection of the API uses of a raw listing: the
+/// listing itself for one that reads it again, and, once the listing is
+/// gathered into items, their names for one that asks by them.
+fn keep_for_later(
+    st: &mut ApiRead,
+    c: &'static scope::TenantCollection,
+    raw: Vec<Value>,
+) -> std::result::Result<Vec<Value>, ClientError> {
+    let api = st.api;
+    if api.collections.iter().any(|d| d.reuse == Some(c.name)) {
+        st.again.insert(c.name, raw.clone());
+    }
+    let raw = match c.gather {
+        Some(gather) => gather(raw).map_err(|msg| ClientError::InvalidJson {
+            method: crate::http::Method::Get,
+            path: c.list_path.to_string(),
+            msg,
+        })?,
+        None => raw,
+    };
+    let of = |d: &scope::TenantCollection| d.asks_for.is_some_and(|(_, of)| of == c.name);
+    if api.collections.iter().any(of) {
+        let names = raw.iter().filter_map(|item| c.key_of(item));
+        st.told.insert(c.name, names.collect());
+    }
+    Ok(raw)
+}
+
+/// Leaves out the items that are no objects of the collection and reads
+/// the details of the others. `partial` gets a line for each list inside an
+/// object that could not be read to its end.
+fn read_details(
+    client: &mut ScmClient,
+    api: &scope::TenantApi,
+    c: &scope::TenantCollection,
+    mut raw: Vec<Value>,
+    partial: &mut Vec<String>,
+) -> std::result::Result<Vec<Value>, ClientError> {
+    let archived = |item: &Value| c.archived.is_some_and(|gone| gone(item));
+    raw.retain(|item| c.holds(item) && !archived(item));
+    if !c.detail.is_empty() || c.download.is_some() {
+        let short = client.tenant_details(api, c, &mut raw)?;
+        partial.extend(short);
+    }
+    Ok(raw)
 }
 
 /// Records the ids of a listing and shapes it into the current objects of
@@ -729,78 +771,19 @@ fn tenant_listing_failed(
     e: ClientError,
 ) -> Result<()> {
     let api = st.api;
-    let warnings = &mut out.tenant_warnings;
-    let was_held = || held(cx.previous, api, c);
     match e {
         e @ (ClientError::TenantApiUnavailable { .. }
-        | ClientError::TenantApiUnconfigured { .. }) => {
-            eprintln!("not available");
-            // When the first collection answers for the product,
-            // the others are not asked (`TenantApi::asked_once`). A
-            // refused token answers for the whole product too.
-            let refused = matches!(e, ClientError::TenantApiUnavailable { status: 401, .. });
-            if refused && st.answered {
-                eprintln!("failed");
-                return Err(e).with_context(|| what(api));
-            }
-            st.absent = refused || (api.asked_once && at == 0);
-            if let (true, ClientError::TenantApiUnconfigured { .. }) = (was_held(), &e) {
-                return Err(e).with_context(|| {
-                    format!(
-                        "the snapshot in --out holds the tenant-level {}/{} config, \
-                         which was exported with a `region` for this tenant in the \
-                         config file; put `region` back, or export to another directory",
-                        api.name, c.name
-                    )
-                });
-            }
-            if was_held() {
-                return Err(e).with_context(|| {
-                    format!(
-                        "the snapshot in --out holds the tenant-level {}/{} config, and \
-                         the API does not list it now; a passing authorization failure \
-                         gives the same answer, so the export stops and the previous \
-                         snapshot is unchanged (export to another directory if the \
-                         tenant no longer has the product)",
-                        api.name, c.name
-                    )
-                });
-            }
-            if st.entry.unavailable.is_empty() || (api.unseen && at > 0) {
-                let down = match (api.unseen, &e) {
-                    (true, ClientError::TenantApiUnavailable { .. }) => {
-                        " No tenant was seen to answer this API, so the service may \
-                         also be down."
-                    }
-                    _ => "",
-                };
-                let hint = match (at, api.refusal_hint) {
-                    (0, hint) if !hint.is_empty() => format!(" {hint}"),
-                    _ => String::new(),
-                };
-                let down = match refused {
-                    true => {
-                        " The API refused a fresh token that the config API takes, so \
-                         the service account has no role for it or the tenant does not \
-                         have the product."
-                    }
-                    false => down,
-                };
-                warn(warnings, format!("warning: {e}{down}{hint}"));
-            }
-            st.entry.unavailable.push(c.name.to_string());
-            Ok(())
-        }
+        | ClientError::TenantApiUnconfigured { .. }) => tenant_api_refused(cx, out, st, at, c, e),
         // An API no tenant was seen to answer: an answer that is no
         // listing, or a status after the first page, is no reason to
         // fail an export of everything else. A transport error, a
         // 429, and a 401 after the first request of the API still
         // are (a refused token on the first request is
         // `TenantApiUnavailable` from the client).
-        e if (api.unseen || c.unseen) && is_soft(&e) && !was_held() => {
+        e if (api.unseen || c.unseen) && is_soft(&e) && !held(cx.previous, api, c) => {
             eprintln!("not usable");
             st.absent = api.unseen && at == 0;
-            warn(warnings, unusable(api, c, &e.to_string()));
+            warn(&mut out.tenant_warnings, unusable(api, c, &e.to_string()));
             st.entry.unavailable.push(c.name.to_string());
             Ok(())
         }
@@ -809,4 +792,86 @@ fn tenant_listing_failed(
             Err(e).with_context(|| what(api))
         }
     }
+}
+
+/// Handles a listing the API refused as a whole, or was not configured
+/// for: the collection is recorded as unavailable, with a warning for the
+/// first one of the API. It ends the export when the previous snapshot
+/// holds the collection, and the pull when the token is refused after the
+/// API answered.
+fn tenant_api_refused(
+    cx: &PullCx,
+    out: &mut PullOut,
+    st: &mut ApiRead,
+    at: usize,
+    c: &'static scope::TenantCollection,
+    e: ClientError,
+) -> Result<()> {
+    let api = st.api;
+    let was_held = held(cx.previous, api, c);
+    eprintln!("not available");
+    // When the first collection answers for the product,
+    // the others are not asked (`TenantApi::asked_once`). A
+    // refused token answers for the whole product too.
+    let refused = matches!(e, ClientError::TenantApiUnavailable { status: 401, .. });
+    if refused && st.answered {
+        eprintln!("failed");
+        return Err(e).with_context(|| what(api));
+    }
+    st.absent = refused || (api.asked_once && at == 0);
+    if let (true, ClientError::TenantApiUnconfigured { .. }) = (was_held, &e) {
+        return Err(e).with_context(|| {
+            format!(
+                "the snapshot in --out holds the tenant-level {}/{} config, \
+                 which was exported with a `region` for this tenant in the \
+                 config file; put `region` back, or export to another directory",
+                api.name, c.name
+            )
+        });
+    }
+    if was_held {
+        return Err(e).with_context(|| {
+            format!(
+                "the snapshot in --out holds the tenant-level {}/{} config, and \
+                 the API does not list it now; a passing authorization failure \
+                 gives the same answer, so the export stops and the previous \
+                 snapshot is unchanged (export to another directory if the \
+                 tenant no longer has the product)",
+                api.name, c.name
+            )
+        });
+    }
+    if st.entry.unavailable.is_empty() || (api.unseen && at > 0) {
+        warn(
+            &mut out.tenant_warnings,
+            refusal_warning(api, at, &e, refused),
+        );
+    }
+    st.entry.unavailable.push(c.name.to_string());
+    Ok(())
+}
+
+/// The warning for the refusal `e` of the collection at index `at` of an
+/// API. `refused` says that the API refused the token.
+fn refusal_warning(api: &scope::TenantApi, at: usize, e: &ClientError, refused: bool) -> String {
+    let down = match (api.unseen, e) {
+        (true, ClientError::TenantApiUnavailable { .. }) => {
+            " No tenant was seen to answer this API, so the service may \
+             also be down."
+        }
+        _ => "",
+    };
+    let hint = match (at, api.refusal_hint) {
+        (0, hint) if !hint.is_empty() => format!(" {hint}"),
+        _ => String::new(),
+    };
+    let down = match refused {
+        true => {
+            " The API refused a fresh token that the config API takes, so \
+             the service account has no role for it or the tenant does not \
+             have the product."
+        }
+        false => down,
+    };
+    format!("warning: {e}{down}{hint}")
 }

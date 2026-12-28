@@ -708,12 +708,17 @@ fn use_config_names(items: &mut [Value], config_names: &BTreeMap<&str, &str>) {
     }
 }
 
-/// A list of names for a warning: all of them up to five, otherwise the
-/// first three and a count.
+/// A list of collection names for a warning (`first_names`).
 fn short_list(names: &[String]) -> String {
+    first_names(names, " collections")
+}
+
+/// A list of names for a message: all of them up to five, otherwise the
+/// first three and a count, which `of_what` follows.
+fn first_names(names: &[String], of_what: &str) -> String {
     match names.len() {
         0..=5 => names.join(", "),
-        n => format!("{}, and {} more collections", names[..3].join(", "), n - 3),
+        n => format!("{}, and {} more{of_what}", names[..3].join(", "), n - 3),
     }
 }
 
