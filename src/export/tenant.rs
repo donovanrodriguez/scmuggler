@@ -220,7 +220,6 @@ enum Gate {
 /// list is not asked. It fails when the previous snapshot holds an API
 /// that would be left out.
 fn gate_of(
-    client: &ScmClient,
     cx: &PullCx,
     licensed: Option<&BTreeSet<String>>,
     api: &scope::TenantApi,
@@ -228,7 +227,7 @@ fn gate_of(
     let named = cx.named_apis.as_slice();
     // An API the snapshot of the other side does not hold is not read
     // and gets no entry, as one `--tenant-api` leaves out.
-    let compared = client.compared_apis();
+    let compared = cx.compared_apis.as_deref();
     if api.name != scope::SETUP.name
         && compared.is_some_and(|held| !held.iter().any(|n| n == api.name))
     {
@@ -286,7 +285,7 @@ fn read_api(
         collections: Vec::new(),
         unavailable: Vec::new(),
     };
-    match gate_of(client, cx, licensed, api)? {
+    match gate_of(cx, licensed, api)? {
         Gate::Skip => return Ok(None),
         Gate::Unlicensed => {
             let names: Vec<String> = api
@@ -374,7 +373,7 @@ fn read_tenant_collection(
     c: &'static scope::TenantCollection,
 ) -> Result<()> {
     let api = st.api;
-    let verb = cx.verb;
+    let verb = cx.verb();
     if c.lookup {
         if !st.absent {
             eprint!("{verb} tenant {}/{} ... ", api.name, c.name);
@@ -416,7 +415,7 @@ fn read_tenant_collection(
     }
     eprint!("{verb} tenant {}/{} ... ", api.name, c.name);
     match list_tenant_collection(client, out, st, c) {
-        Ok(raw) => keep_tenant_listing(client, cx, out, st, at, c, raw),
+        Ok(raw) => keep_tenant_listing(cx, out, st, at, c, raw),
         Err(e) => tenant_listing_failed(cx, out, st, at, c, e),
     }
 }
@@ -672,7 +671,6 @@ fn shape_tenant_listing(
 /// of an API or collection no tenant was seen to answer that cannot be
 /// shaped is left out with a warning; any other such listing ends the pull.
 fn keep_tenant_listing(
-    client: &ScmClient,
     cx: &PullCx,
     out: &mut PullOut,
     st: &mut ApiRead,
@@ -699,7 +697,7 @@ fn keep_tenant_listing(
             bail!("{}: {msg}", what(api));
         }
     };
-    let mut items = c.canonicalize_keeping(current, client.stored_secrets());
+    let mut items = c.canonicalize_keeping(current, cx.keep_secrets);
     st.locked.insert(c.name, c.locked_names(&items));
     if st.record_left_out {
         let none = BTreeSet::new();

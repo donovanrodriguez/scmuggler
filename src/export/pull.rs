@@ -3,51 +3,40 @@
 
 use super::*;
 
-/// The read-only inputs of one pull: what was asked for, and what follows
-/// from that and from the purpose before the tenant is read.
+/// What a pull is for, as `Purpose` says it, without the manifest an
+/// export carries.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Export,
+    Diff,
+    Import,
+}
+
+/// The read-only inputs of one pull: what was asked for, what it is for,
+/// and the settings of the client that shape it.
 pub(super) struct PullCx<'a> {
     /// The tenant service group the pull reads.
     pub(super) tsg_id: &'a str,
     /// The folders `--folder` names; empty for every folder.
     pub(super) only: &'a [String],
     pub(super) wanted: &'a Wanted,
-    /// The collections to read for each folder.
-    pub(super) collections: &'a [&'static Collection],
+    kind: Kind,
+    /// The manifest of the snapshot an export replaces.
+    pub(super) previous: Option<&'a Manifest>,
     /// The collections to read for each snippet.
     pub(super) snippet_collections: Vec<&'static Collection>,
     /// Whether the client keeps the secrets the API lists.
     pub(super) keep_secrets: bool,
     /// The APIs `--tenant-api` names.
     pub(super) named_apis: Vec<String>,
-    /// Whether the selection covers the tenant level (`Wanted::tenant_level`).
-    pub(super) whole: bool,
-    /// Whether any collection of the selection exists in a snippet.
-    pub(super) with_snippets: bool,
-    /// The manifest of the snapshot an export replaces.
-    pub(super) previous: Option<&'a Manifest>,
-    /// True for a diff or an import, which leave out a name the tenant lacks.
-    pub(super) lenient: bool,
-    /// The word of a progress line: `exporting` or `reading`.
-    pub(super) verb: &'static str,
-    /// What a warning calls the result: a snapshot or a tenant side.
-    pub(super) purpose_noun: &'static str,
-    /// True for an import, which also reads the folders below the named ones.
-    pub(super) descend: bool,
-    /// True for an export.
-    pub(super) exporting: bool,
-    /// Whether what SCM ships with is left out.
-    pub(super) leave_out: bool,
-    /// Whether the folders below a named one come along.
-    pub(super) children: bool,
-    /// Whether `--snippet` names a snippet.
-    pub(super) by_snippet: bool,
-    /// Whether snippets are named and no folder is.
-    pub(super) snippets_alone: bool,
+    /// The APIs the snapshot of the other side holds, when the client was
+    /// limited to them.
+    pub(super) compared_apis: Option<Vec<String>>,
 }
 
 impl<'a> PullCx<'a> {
-    /// Works out the options of a pull from what was asked for, the purpose,
-    /// and the settings of the client. It sends nothing.
+    /// Takes what was asked for, the purpose, and the settings of the
+    /// client. It sends nothing.
     pub(super) fn new(
         client: &ScmClient,
         tsg_id: &'a str,
@@ -55,42 +44,102 @@ impl<'a> PullCx<'a> {
         wanted: &'a Wanted,
         purpose: &Purpose<'a>,
     ) -> Self {
-        let collections = wanted.collections.as_slice();
         // A snippet is read for the selected collections that exist in one.
         let snippet_collections = match &wanted.snippets {
             Some(named) => named.clone(),
-            None => client::snippet_collections(collections),
+            None => client::snippet_collections(&wanted.collections),
         };
-        let with_snippets = !snippet_collections.is_empty();
-        let (previous, lenient, verb, purpose_noun) = match purpose {
-            Purpose::Export { previous } => (*previous, false, "exporting", "this snapshot"),
-            Purpose::Diff | Purpose::Import => (None, true, "reading", "this tenant side"),
+        let (kind, previous) = match purpose {
+            Purpose::Export { previous } => (Kind::Export, *previous),
+            Purpose::Diff => (Kind::Diff, None),
+            Purpose::Import => (Kind::Import, None),
         };
-        // With `--snippet` and no folder named, no folder is read. An import
-        // still reads the folders that list the objects of the named snippets,
-        // because an object there can refer to one of them.
-        let by_snippet = !wanted.only_snippets.is_empty();
         PullCx {
             tsg_id,
             only,
             wanted,
-            collections,
+            kind,
+            previous,
             snippet_collections,
             keep_secrets: client.stored_secrets(),
             named_apis: client.tenant_apis().to_vec(),
-            whole: wanted.tenant_level,
-            with_snippets,
-            previous,
-            lenient,
-            verb,
-            purpose_noun,
-            descend: matches!(purpose, Purpose::Import),
-            exporting: matches!(purpose, Purpose::Export { .. }),
-            leave_out: !wanted.predefined,
-            children: !wanted.exact_folders,
-            by_snippet,
-            snippets_alone: by_snippet && only.is_empty(),
+            compared_apis: client.compared_apis().map(<[String]>::to_vec),
         }
+    }
+
+    /// The collections to read for each folder.
+    pub(super) fn collections(&self) -> &'a [&'static Collection] {
+        &self.wanted.collections
+    }
+
+    /// Whether the selection covers the tenant level (`Wanted::tenant_level`).
+    fn whole(&self) -> bool {
+        self.wanted.tenant_level
+    }
+
+    /// Whether any collection of the selection exists in a snippet.
+    fn with_snippets(&self) -> bool {
+        !self.snippet_collections.is_empty()
+    }
+
+    /// True for an export.
+    fn exporting(&self) -> bool {
+        self.kind == Kind::Export
+    }
+
+    /// True for a diff or an import, which leave out a name the tenant lacks.
+    fn lenient(&self) -> bool {
+        !self.exporting()
+    }
+
+    /// True for an import, which also reads the folders below the named ones.
+    fn descend(&self) -> bool {
+        self.kind == Kind::Import
+    }
+
+    /// The word of a progress line: `exporting` or `reading`.
+    pub(super) fn verb(&self) -> &'static str {
+        match self.kind {
+            Kind::Export => "exporting",
+            Kind::Diff | Kind::Import => "reading",
+        }
+    }
+
+    /// What a warning calls the result: a snapshot or a tenant side.
+    fn purpose_noun(&self) -> &'static str {
+        match self.kind {
+            Kind::Export => "this snapshot",
+            Kind::Diff | Kind::Import => "this tenant side",
+        }
+    }
+
+    /// Whether what SCM ships with is left out.
+    fn leave_out(&self) -> bool {
+        !self.wanted.predefined
+    }
+
+    /// Whether the folders below a named one come along.
+    fn children(&self) -> bool {
+        !self.wanted.exact_folders
+    }
+
+    /// Whether `--snippet` names a snippet.
+    fn by_snippet(&self) -> bool {
+        !self.wanted.only_snippets.is_empty()
+    }
+
+    /// Whether snippets are named and no folder is. No folder is read then.
+    /// An import still reads the folders that list the objects of the named
+    /// snippets, because an object there can refer to one of them.
+    fn snippets_alone(&self) -> bool {
+        self.by_snippet() && self.only.is_empty()
+    }
+
+    /// The previous manifest when it was limited with `--snippet` and this
+    /// export is not, which is when a snippet it named may go unread.
+    fn named_before(&self) -> Option<&'a Manifest> {
+        self.previous
+            .filter(|p| !self.lenient() && !self.by_snippet() && !p.snippet_filter.is_empty())
     }
 }
 
@@ -134,14 +183,14 @@ pub(super) struct PullOut {
 impl PullOut {
     /// An empty accumulator. It fails when the passphrase for the private
     /// keys cannot be made.
-    pub(super) fn new(cx: &PullCx, purpose: &Purpose) -> Result<Self> {
+    pub(super) fn new(cx: &PullCx) -> Result<Self> {
         // Private keys are read for an export only: a comparison leaves them
         // out, and each read is a request per object.
         // An import reads them too, to see which of the tenant's objects lack
         // a key the snapshot holds.
-        let keys_read = match (purpose, cx.keep_secrets) {
-            (Purpose::Export { .. }, true) => Some(KeysRead::new(false)?),
-            (Purpose::Import, true) => Some(KeysRead::new(true)?),
+        let keys_read = match (cx.kind, cx.keep_secrets) {
+            (Kind::Export, true) => Some(KeysRead::new(false)?),
+            (Kind::Import, true) => Some(KeysRead::new(true)?),
             _ => None,
         };
         Ok(PullOut {
@@ -189,7 +238,7 @@ fn select_folders(cx: &PullCx, found: &folders::Discovery) -> Result<Selection> 
     let selected = with_folders_above(cx, found, selected);
     // An empty listing says nothing about the folders a diff asks for, so
     // it is refused whatever the purpose.
-    if found.folders.is_empty() || (selected.is_empty() && !cx.lenient && !cx.snippets_alone) {
+    if found.folders.is_empty() || (selected.is_empty() && !cx.lenient() && !cx.snippets_alone()) {
         bail!("the tenant's folder listing has no container or cloud folder to export");
     }
     Ok(Selection { selected, named })
@@ -199,7 +248,7 @@ fn select_folders(cx: &PullCx, found: &folders::Discovery) -> Result<Selection> 
 /// leaves out a name the tenant does not list.
 fn named_folders(cx: &PullCx, found: &folders::Discovery) -> Result<Vec<folders::Folder>> {
     let only = cx.only;
-    if cx.lenient && !only.is_empty() {
+    if cx.lenient() && !only.is_empty() {
         let listed: Vec<String> = only
             .iter()
             .filter(|o| {
@@ -228,7 +277,7 @@ fn with_folders_below(
     selected: Vec<folders::Folder>,
 ) -> Vec<folders::Folder> {
     let wanted = cx.wanted;
-    match (cx.snippets_alone, cx.descend) {
+    match (cx.snippets_alone(), cx.descend()) {
         (true, false) => Vec::new(),
         (true, true) => {
             let attached_to: Vec<folders::Folder> = found
@@ -242,7 +291,7 @@ fn with_folders_below(
         // Named folders next to named snippets: the plan writes into the
         // snippets too, so the folders that list their objects are read as
         // for an import of the snippets alone.
-        (false, true) if cx.by_snippet => {
+        (false, true) if cx.by_snippet() => {
             let wanted: Vec<folders::Folder> = found
                 .folders
                 .iter()
@@ -257,7 +306,7 @@ fn with_folders_below(
         // An import that only creates in its folders reads those alone.
         (false, true) if wanted.exact_folders => selected,
         (false, true) => folders::with_descendants(&found.folders, &selected),
-        (false, false) if cx.children && !cx.only.is_empty() => {
+        (false, false) if cx.children() && !cx.only.is_empty() => {
             folders::with_descendants(&found.folders, &selected)
         }
         (false, false) => selected,
@@ -284,7 +333,7 @@ fn with_folders_above(
     for name in cx
         .only
         .iter()
-        .filter(|_| cx.descend || !wanted.parents.is_empty())
+        .filter(|_| cx.descend() || !wanted.parents.is_empty())
     {
         let mut at = name.as_str();
         let mut steps = 0;
@@ -326,7 +375,7 @@ fn list_named_snippets(
     let mut definitions: Option<Vec<Value>> = None;
     let mut named_snippets: Vec<String> = Vec::new();
     if let (true, Some(c)) = (
-        cx.by_snippet,
+        cx.by_snippet(),
         scope::SETUP.collection(scope::SETUP_SNIPPETS),
     ) {
         let mut raw = client
@@ -337,7 +386,7 @@ fn list_named_snippets(
         for name in &wanted.only_snippets {
             match known.contains(name.as_str()) {
                 true => named_snippets.push(name.clone()),
-                false if cx.lenient => {}
+                false if cx.lenient() => {}
                 false => {
                     let all: Vec<String> = known.iter().map(|n| text::printable(n)).collect();
                     bail!(
@@ -352,7 +401,7 @@ fn list_named_snippets(
         // Naming a snippet SCM ships with asks for predefined content.
         let shipped = snapshot::Shipped::with(snapshot::Shipped::locked_snippets(&raw));
         if let (true, Some(name)) = (
-            cx.leave_out,
+            cx.leave_out(),
             wanted.only_snippets.iter().find(|n| shipped.snippet(n)),
         ) {
             bail!(
@@ -370,7 +419,7 @@ fn list_named_snippets(
 fn filter_of(cx: &PullCx, selected: &[folders::Folder]) -> Vec<String> {
     match cx.only {
         [] => Vec::new(),
-        _ if cx.lenient => Vec::new(),
+        _ if cx.lenient() => Vec::new(),
         _ => selected.iter().map(|f| f.name.clone()).collect(),
     }
 }
@@ -389,7 +438,7 @@ fn ensure_not_narrowed(cx: &PullCx, found: &folders::Discovery, filter: &[String
 /// Fails when the previous snapshot holds a collection this export does
 /// not read.
 fn ensure_collections_kept(cx: &PullCx, previous: &Manifest) -> Result<()> {
-    let narrowed = collections_left_out(previous, cx.collections);
+    let narrowed = collections_left_out(previous, cx.collections());
     if !narrowed.is_empty() {
         bail!(
             "the snapshot in --out also holds the collection(s) {}, which this export \
@@ -416,10 +465,10 @@ fn ensure_folders_kept(
     // lists cannot be named any more, so it goes with the warning
     // `write_snapshot` prints. One that is still listed stops the
     // export below.
-    if cx.children && !filter.is_empty() {
+    if cx.children() && !filter.is_empty() {
         dropped.retain(|d| found.folders.iter().any(|f| f.name == *d));
     }
-    if cx.by_snippet && !dropped.is_empty() {
+    if cx.by_snippet() && !dropped.is_empty() {
         bail!(
             "the snapshot in --out also holds {}, and an export limited with --snippet \
              would remove {}; export to another directory{}",
@@ -447,7 +496,7 @@ fn ensure_folders_kept(
 /// Fails when the previous snapshot holds tenant-level config, or the
 /// definition of a snippet it was limited to, that this export would remove.
 fn ensure_tenant_level_kept(cx: &PullCx, previous: &Manifest, filter: &[String]) -> Result<()> {
-    let (by_snippet, wanted) = (cx.by_snippet, cx.wanted);
+    let (by_snippet, wanted) = (cx.by_snippet(), cx.wanted);
     let held: Vec<&str> = owned_tenant_dirs(previous).collect();
     if by_snippet && previous.snippet_filter.is_empty() && !held.is_empty() {
         bail!(
@@ -480,7 +529,7 @@ fn ensure_tenant_level_kept(cx: &PullCx, previous: &Manifest, filter: &[String])
             );
         }
     }
-    if !by_snippet && !cx.whole && !held.is_empty() {
+    if !by_snippet && !cx.whole() && !held.is_empty() {
         bail!(
             "the snapshot in --out also holds tenant-level config ({}), which an export \
              limited with --collection does not read and would remove; export to another \
@@ -522,7 +571,7 @@ impl<'a> Prepared<'a> {
     /// What an export leaves out of its files. A pull for a diff or an
     /// import keeps it in memory, where the reference checks read it.
     fn unwritten(&self, cx: &PullCx) -> Option<&snapshot::Shipped> {
-        self.shipped.as_ref().filter(|_| !cx.lenient)
+        self.shipped.as_ref().filter(|_| !cx.lenient())
     }
 
     /// Reads the setup listings a pull of the tenant level needs ahead
@@ -541,7 +590,7 @@ impl<'a> Prepared<'a> {
         // The setup API says which snippets the tenant has. Its listings are
         // read here and written with the other tenant-level config below.
         let read_tenant =
-            cx.whole && !cx.by_snippet && (cx.only.is_empty() || cx.wanted.tenant_with_folders);
+            cx.whole() && !cx.by_snippet() && (cx.only.is_empty() || cx.wanted.tenant_with_folders);
         if read_tenant {
             for c in scope::SETUP.collections {
                 let raw = match c.list_path == client::FOLDERS_PATH {
@@ -596,7 +645,7 @@ fn locked_snippets(
     // What SCM ships with, when this pull leaves it out: the snippet
     // definitions say which snippets are locked. A pull that reads them for
     // no other reason lists them here.
-    Ok(match (cx.leave_out, definitions) {
+    Ok(match (cx.leave_out(), definitions) {
         (false, _) => None,
         (true, Some(raw)) => Some(snapshot::Shipped::locked_snippets(raw)),
         (true, None) => match scope::SETUP.collection(scope::SETUP_SNIPPETS) {
@@ -666,7 +715,7 @@ fn read_folder(
     };
     // A collection that is bound to other folders is not asked here.
     let served: Vec<&'static Collection> = cx
-        .collections
+        .collections()
         .iter()
         .copied()
         .filter(|c| c.serves(name))
@@ -698,7 +747,7 @@ fn read_folder(
     // A folder that was refused everything is skipped. A collection
     // the tenant does not serve at all is no refusal of the folder.
     if !at.loud.is_empty() && at.unavailable.len() == served.len() {
-        if prep.named.contains(name) && !cx.lenient {
+        if prep.named.contains(name) && !cx.lenient() {
             bail!(
                 "folder `{shown}` was named with --folder, but the API lists no \
                  collection for it"
@@ -762,7 +811,7 @@ fn read_folder_collection(
 ) -> Result<()> {
     let folder = at.folder;
     let name = &folder.name;
-    eprint!("{} {}/{} ... ", cx.verb, at.shown, c.name);
+    eprint!("{} {}/{} ... ", cx.verb(), at.shown, c.name);
     let listed = list_for_folder(client, &mut at.rule_listings, folder, c);
     let is_marker = |item: &Value| snapshot::is_marker(&prep.attached, item, name);
     let (items, position_note, devices) = match listed {
@@ -787,7 +836,7 @@ fn read_folder_collection(
         warn(&mut out.warnings, note);
     }
     if c.warns_without_content() {
-        if let Some(w) = content_warning(c, "", &items, cx.purpose_noun, &is_marker) {
+        if let Some(w) = content_warning(c, "", &items, cx.purpose_noun(), &is_marker) {
             warn(&mut out.warnings, w);
         }
     }
@@ -815,7 +864,7 @@ fn shape_folder_items(
     (mut items, inferred): (Vec<Value>, usize),
 ) -> Result<(Vec<Value>, Option<String>, usize)> {
     let (name, shown) = (&at.folder.name, &at.shown);
-    let (keep_secrets, descend) = (cx.keep_secrets, cx.descend);
+    let (keep_secrets, descend) = (cx.keep_secrets, cx.descend());
     let unwritten = prep.unwritten(cx);
     let attached = &prep.attached;
     let is_marker = |item: &Value| snapshot::is_marker(attached, item, name);
@@ -917,15 +966,19 @@ fn folder_refusal(
 /// Fails when no folder was asked anything, or when the API refused every
 /// folder that was asked, unless the purpose allows an empty read.
 fn ensure_answered(cx: &PullCx, out: &PullOut) -> Result<()> {
-    if out.asked == 0 && !cx.lenient && !cx.snippets_alone {
-        let bound: Vec<String> = cx.collections.iter().map(|c| bound_note(c)).collect();
+    if out.asked == 0 && !cx.lenient() && !cx.snippets_alone() {
+        let bound: Vec<String> = cx.collections().iter().map(|c| bound_note(c)).collect();
         bail!(
             "none of the folders of this export has any of the selected collections, so \
              nothing was asked for: {}",
             bound.join(", ")
         );
     }
-    if out.asked > 0 && out.answered == 0 && (!cx.lenient || cx.only.is_empty()) && !cx.by_snippet {
+    if out.asked > 0
+        && out.answered == 0
+        && (!cx.lenient() || cx.only.is_empty())
+        && !cx.by_snippet()
+    {
         bail!("the API lists no collection for any of the tenant's folders");
     }
     Ok(())
@@ -936,7 +989,7 @@ fn ensure_answered(cx: &PullCx, out: &PullOut) -> Result<()> {
 fn start_snippets(cx: &PullCx, out: &mut PullOut, attached: BTreeMap<String, Vec<String>>) {
     // An export of snippets alone holds no folder, so it does not record
     // which folder has which snippet attached either.
-    let recorded = match cx.snippets_alone && !cx.lenient {
+    let recorded = match cx.snippets_alone() && !cx.lenient() {
         true => BTreeMap::new(),
         false => attached,
     };
@@ -961,19 +1014,19 @@ fn snippets_to_read(
     named_snippets: &[String],
     shipped: Option<&snapshot::Shipped>,
 ) -> BTreeSet<String> {
-    let with_snippets = cx.with_snippets;
+    let with_snippets = cx.with_snippets();
     // Every snippet attached to an exported folder or to a folder above it
     // is read, also one without a marker, and so is any other marked one.
     // A pull of the whole tenant also reads every snippet that is not
     // predefined or read-only, attached or not.
-    let mut wanted = match cx.snippets_alone {
+    let mut wanted = match cx.snippets_alone() {
         true => BTreeSet::new(),
         false => std::mem::take(&mut out.marked),
     };
     for entry in out
         .entries
         .iter()
-        .filter(|_| with_snippets && !cx.snippets_alone)
+        .filter(|_| with_snippets && !cx.snippets_alone())
     {
         for folder in tree.lineage(&entry.name) {
             wanted.extend(
@@ -992,7 +1045,7 @@ fn snippets_to_read(
     // Only a pull of every folder reads the snippets attached to none: one
     // limited to some folders (the tenant side of a converted snapshot reads
     // the tenant level too) reads the snippets of those folders alone.
-    if with_snippets && cx.only.is_empty() && !cx.by_snippet {
+    if with_snippets && cx.only.is_empty() && !cx.by_snippet() {
         if let Some(c) = scope::SETUP.collection(scope::SETUP_SNIPPETS) {
             let listed = out.listed_ahead.get(&(scope::SETUP.name, c.name));
             let custom = listed
@@ -1008,15 +1061,6 @@ fn snippets_to_read(
         wanted.retain(|name| !shipped.snippet(name));
     }
     wanted
-}
-
-impl<'a> PullCx<'a> {
-    /// The previous manifest when it was limited with `--snippet` and this
-    /// export is not, which is when a snippet it named may go unread.
-    fn named_before(&self) -> Option<&'a Manifest> {
-        self.previous
-            .filter(|p| !self.lenient && !self.by_snippet && !p.snippet_filter.is_empty())
-    }
 }
 
 /// Fails when the snapshot an export replaces holds a snippet that this
@@ -1042,7 +1086,7 @@ fn ensure_no_snippet_turned_locked(cx: &PullCx, shipped: Option<&snapshot::Shipp
     // config without a word, so it stops.
     let held_before = cx
         .previous
-        .filter(|_| !cx.lenient)
+        .filter(|_| !cx.lenient())
         .and_then(|p| p.snippets.as_ref());
     if let (Some(held), Some(shipped)) = (held_before, shipped) {
         let turned: Vec<String> = held
@@ -1136,7 +1180,7 @@ fn ensure_other_snippets_read(
     // detached from the exported folders is still config of the tenant.
     let previous_snippets = cx
         .previous
-        .filter(|_| !cx.lenient && !cx.by_snippet)
+        .filter(|_| !cx.lenient() && !cx.by_snippet())
         .and_then(|p| Some((p, p.snippets.as_ref()?)));
     if let Some((p, held)) = previous_snippets {
         let covered = |n: &str| named_before.is_some() && p.snippet_filter.iter().any(|f| f == n);
@@ -1188,7 +1232,7 @@ fn read_snippet<'n>(
     name: &'n str,
     index: usize,
 ) -> Result<()> {
-    let lenient = cx.lenient;
+    let lenient = cx.lenient();
     let shown = text::printable(name);
     // Only an export writes directories. For a diff or an import the
     // name is a key in memory, where `#` keeps it apart from the rest.
@@ -1253,8 +1297,8 @@ fn read_snippet_collection(
     shown: &str,
     c: &'static Collection,
 ) -> Result<Option<Vec<Value>>> {
-    let (keep_secrets, descend) = (cx.keep_secrets, cx.descend);
-    eprint!("{} snippet {shown}/{} ... ", cx.verb, c.name);
+    let (keep_secrets, descend) = (cx.keep_secrets, cx.descend());
+    eprint!("{} snippet {shown}/{} ... ", cx.verb(), c.name);
     match client.list_in(c, Container::Snippet(name)) {
         Ok(mut items) => {
             // The listing also holds the predefined objects every
@@ -1288,7 +1332,7 @@ fn read_snippet_collection(
                 let of_snippet = format!(" of snippet `{shown}`");
                 let other_schema = |i: &Value| i.get("policy_type") == Some(&"Internet".into());
                 let warning =
-                    content_warning(c, &of_snippet, &items, cx.purpose_noun, &other_schema);
+                    content_warning(c, &of_snippet, &items, cx.purpose_noun(), &other_schema);
                 if let Some(w) = warning {
                     warn(&mut out.warnings, w);
                 }
@@ -1404,7 +1448,7 @@ fn ensure_unserved_not_held(client: &ScmClient, cx: &PullCx, out: &mut PullOut) 
     // A snippet reads as holding none of a collection the tenant does not
     // serve, so what the snapshot in `--out` holds of it there would go
     // without a word.
-    let exporting = cx.exporting;
+    let exporting = cx.exporting();
     for name in client.unserved().into_iter().filter(|_| exporting) {
         // A snapshot says of a snippet what it says of a folder: that the
         // collection was not available, and never that there is none.
@@ -1444,7 +1488,7 @@ impl PullOut {
     ) -> Pulled {
         let out = self;
         let names = |ordered_only: bool| -> Vec<String> {
-            cx.collections
+            cx.collections()
                 .iter()
                 .filter(|c| c.ordered || !ordered_only)
                 .map(|c| c.name.to_string())
@@ -1461,7 +1505,7 @@ impl PullOut {
                 ordered_collections: names(true),
                 collections: names(false),
                 before_discovery: false,
-                snippets: cx.with_snippets.then_some(out.snippets),
+                snippets: cx.with_snippets().then_some(out.snippets),
                 tenant,
                 converted_from: None,
                 snippet_filter: cx.wanted.only_snippets.clone(),
@@ -1500,7 +1544,7 @@ pub fn pull(
     purpose: Purpose,
 ) -> Result<Pulled> {
     let cx = PullCx::new(client, tsg_id, only, wanted, &purpose);
-    let mut out = PullOut::new(&cx, &purpose)?;
+    let mut out = PullOut::new(&cx)?;
     ensure_predefined_kept(cx.previous, wanted)?;
     let listing = client.list_folders().context("list the tenant's folders")?;
     let found = folders::discover(&listing)?;
