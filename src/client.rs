@@ -32,7 +32,7 @@ use crate::reqwest_transport::ReqwestTransport;
 use crate::retry::RetryTransport;
 use crate::scope::{self, At, IdShape, Paging, Part, Reply, TenantApi, TenantCollection};
 use crate::trace::Traced;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub(crate) const BASE_URL: &str = "https://api.strata.paloaltonetworks.com";
@@ -4263,6 +4263,63 @@ impl ScmClient {
             other => other?,
         };
         parse_body(Method::Get, path, &resp)
+    }
+
+    /// A listing that answers only for the names it is asked about
+    /// (`TenantCollection::asks_for`), as the one item `{data: {name:
+    /// [value]}}`. It sends one request for each name and none without a
+    /// name. The API splits the parameter at commas, so a name that holds
+    /// one is asked for in the path.
+    ///
+    /// The second part of the result holds the names the API cannot be
+    /// asked about: an empty one, and one whose path it answers with 404.
+    /// Any other refusal is an error, because the API gave the names, and
+    /// so is an answer without the name, whose values would be missing.
+    pub fn list_named(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        param: &str,
+        names: &BTreeSet<String>,
+    ) -> Result<(Vec<Value>, Vec<String>), ClientError> {
+        let mut all = BTreeMap::new();
+        let mut unasked = Vec::new();
+        for name in names {
+            let values = if name.is_empty() {
+                unasked.push(name.clone());
+                continue;
+            } else if name.contains(',') {
+                let path = format!("{}/{}", c.list_path, crate::http::percent_encode(name));
+                self.list_parent = Some(path);
+                let body = self.tenant_page(api, c, c.query, false);
+                self.list_parent = None;
+                let body = match body {
+                    Err(ClientError::Status { status: 404, .. }) => {
+                        unasked.push(name.clone());
+                        continue;
+                    }
+                    other => other?,
+                };
+                (body["name"].as_str() == Some(name)).then(|| body["values"].clone())
+            } else {
+                let mut query = c.query.to_vec();
+                query.push((param, name));
+                let body = self.tenant_page(api, c, &query, false)?;
+                body["data"].get(name).cloned()
+            };
+            let Some(values @ Value::Array(_)) = values else {
+                return Err(ClientError::InvalidJson {
+                    method: Method::Get,
+                    path: c.list_path.to_string(),
+                    msg: "the response does not hold the values of the name it was asked for"
+                        .to_string(),
+                });
+            };
+            all.insert(name.clone(), values);
+        }
+        let data = Value::Object(all);
+        let item = Value::Object(BTreeMap::from([("data".to_string(), data)]));
+        Ok((vec![item], unasked))
     }
 
     /// `Paging::Object`: one request whose answer is the one item. It gets

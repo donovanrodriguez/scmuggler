@@ -31555,6 +31555,52 @@ mod tests {
             );
         }
 
+        /// A property and its value go into a tenant without properties,
+        /// whose pull sends no request for values.
+        #[test]
+        fn rev73_ok_a_property_and_its_value_are_created_in_a_tenant_without_any() {
+            let base = Scratch::new("rev73-properties");
+            let snap = exported(&base, "airs-red-teaming", &[]);
+            let (importer, t) = client(&FOLDERS[1..], &Vec::new());
+            let mut listed = 0;
+            for c in [
+                "adapters",
+                "targets",
+                "property-names",
+                "custom-prompt-sets",
+            ] {
+                let body = match c {
+                    "property-names" => r#"{"data": []}"#.to_string(),
+                    _ => crate::import::tests::item_26::edited("airs-red-teaming", c, &|items| {
+                        items.clear()
+                    }),
+                };
+                t.respond_api("airs-red-teaming", 200, &body);
+                listed += 1;
+            }
+            for body in [
+                r#"{"data": ["example-property-names"]}"#,
+                "{}",
+                r#"{"uuid": "new-set"}"#,
+                r#"{"uuid": "new-prompt"}"#,
+            ] {
+                t.respond_api("airs-red-teaming", 201, body);
+            }
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            let sent: Vec<_> = writes_after(&t, "airs-red-teaming", listed)
+                .into_iter()
+                .map(|(m, url, _)| (m, url.rsplit('/').next().unwrap().to_string()))
+                .collect();
+            let want = [
+                "property-names",
+                "property-values",
+                "custom-prompt-set",
+                "custom-prompt",
+            ];
+            assert_eq!(sent, want.map(|p| (Method::Post, p.to_string())));
+        }
+
         /// The browser's writes change its draft: tags, application groups
         /// with the ids of the tenant's applications, and device groups.
         /// Rules, applications, and integrations are compared and left.

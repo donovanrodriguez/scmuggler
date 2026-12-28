@@ -479,6 +479,9 @@ pub fn home_of<'a>(api: &'a str, target: &'a str) -> (&'a str, &'a str) {
 /// What stands for the parent's id in the paths of a `Within` collection.
 pub const PARENT: &str = "{parent}";
 
+/// `TenantCollection::gather`.
+pub type Gather = fn(Vec<Value>) -> Result<Vec<Value>, String>;
+
 /// The name a tenant-level settings object gets (`Paging::Object`).
 pub const SINGLE_NAME: &str = "settings";
 
@@ -724,11 +727,16 @@ pub struct TenantCollection {
     /// takes.
     pub to_request: Option<fn(&mut Value)>,
     /// Makes the items of this collection from the listing (the order of a
-    /// policy from the list of its rules).
-    pub gather: Option<fn(Vec<Value>) -> Vec<Value>>,
+    /// policy from the list of its rules). An answer it cannot read is an
+    /// error, never an empty listing.
+    pub gather: Option<Gather>,
     /// The collection before this one whose raw listing this one uses, in
     /// place of a request of its own.
     pub reuse: Option<&'static str>,
+    /// The listing answers only for the names it is asked about: the query
+    /// parameter that takes one, and the collection before this one that
+    /// holds them.
+    pub asks_for: Option<(&'static str, &'static str)>,
     pub kind: Option<Kind>,
     /// The method of a create request.
     pub create_verb: Verb,
@@ -1148,6 +1156,7 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     to_request: None,
     gather: None,
     reuse: None,
+    asks_for: None,
     kind: None,
     create_verb: Verb::Post,
     delete_put: None,
@@ -3400,30 +3409,32 @@ fn fields_of(pairs: &[(&str, &str)]) -> Value {
 }
 
 /// `{data: [name]}` as one object per name.
-fn property_names(items: Vec<Value>) -> Vec<Value> {
+fn property_names(items: Vec<Value>) -> Result<Vec<Value>, String> {
     let data = data_of(items);
-    let names = data.as_array().into_iter().flatten();
-    names
-        .filter_map(Value::as_str)
-        .map(|name| fields_of(&[("name", name)]))
-        .collect()
+    let names = data
+        .as_array()
+        .ok_or("the response holds no list of names")?;
+    let names = names.iter().map(|name| match name.as_str() {
+        Some(name) => Ok(fields_of(&[("name", name)])),
+        None => Err("a name in the response is not a string".to_string()),
+    });
+    names.collect()
 }
 
 /// `{data: {name: [value]}}` as one object per value.
-fn property_values(items: Vec<Value>) -> Vec<Value> {
+fn property_values(items: Vec<Value>) -> Result<Vec<Value>, String> {
     let data = data_of(items);
     let mut all = Vec::new();
-    for (name, values) in data.as_object().into_iter().flatten() {
-        for value in values.as_array().into_iter().flatten() {
-            if let Some(value) = value.as_str() {
-                all.push(fields_of(&[
-                    ("property_name", name),
-                    ("property_value", value),
-                ]));
-            }
+    for (name, values) in data.as_object().ok_or("the response holds no values")? {
+        for value in values.as_array().ok_or("the values are not a list")? {
+            let value = value.as_str().ok_or("a value is not a string")?;
+            all.push(fields_of(&[
+                ("property_name", name),
+                ("property_value", value),
+            ]));
         }
     }
-    all
+    Ok(all)
 }
 
 pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
@@ -3542,6 +3553,7 @@ pub static AIRS_RED_TEAMING: TenantApi = TenantApi {
             list_path: "/ai-red-teaming/mgmt-plane/v1/custom-attack/property-values",
             paging: Some(Paging::Object),
             gather: Some(property_values),
+            asks_for: Some(("property_names", "property-names")),
             id_key: "",
             name_key: "property_value",
             key_also: &["property_name"],
@@ -6841,7 +6853,7 @@ mod tests {
             },
         };
         if let Some(gather) = c.gather {
-            items = gather(items);
+            items = gather(items).unwrap();
         }
         if let Some(within) = c.within {
             let holder = product(api, within.parent);
@@ -10560,7 +10572,8 @@ mod tests {
                 let mut items = crate::browser::policy_order(vec![
                     json!({"id": "s", "type": "Section"}),
                     json!({"id": "r", "type": "Rule", "section": {"id": "s", "name": "x"}}),
-                ]);
+                ])
+                .unwrap();
                 let known = |to: &str, id: &str| (to == policy).then(|| format!("name of {id}"));
                 c.localize(&mut items, &known).unwrap();
                 assert_eq!(

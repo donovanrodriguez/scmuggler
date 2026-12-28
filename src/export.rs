@@ -2228,6 +2228,8 @@ fn pull_tenant(
         let mut answered = false;
         // Raw listings that a later collection uses again.
         let mut again: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        // The names a later listing asks for, as the API gave them.
+        let mut told: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
         for (at, c) in api.collections.iter().enumerate() {
             let what = || format!("export the tenant-level {} config", api.title);
             let held = || {
@@ -2251,6 +2253,7 @@ fn pull_tenant(
                 .map(|within| within.parent)
                 .or(c.view_of)
                 .or(c.reuse)
+                .or(c.asks_for.map(|(_, of)| of))
                 .filter(|parent| entry.unavailable.iter().any(|u| u == parent));
             let gone = match absent {
                 true => Some(api.collections[0].name),
@@ -2275,11 +2278,33 @@ fn pull_tenant(
             eprint!("{verb} tenant {}/{} ... ", api.name, c.name);
             let mut partial: Vec<String> = Vec::new();
             let mut gave_nothing = None;
+            let mut unasked_note = None;
             let listed = match (listed_ahead.remove(&(api.name, c.name)), c.within) {
                 (Some(raw), _) => Ok(raw),
-                (None, None) => match c.reuse.and_then(|of| again.get(of)) {
-                    Some(raw) => Ok(raw.clone()),
-                    None => client.list_tenant(api, c),
+                (None, None) => match (c.reuse.and_then(|of| again.get(of)), c.asks_for) {
+                    (Some(raw), _) => Ok(raw.clone()),
+                    (None, Some((param, of))) => {
+                        let names = told.remove(of).unwrap_or_default();
+                        client.list_named(api, c, param, &names).map(|(raw, unasked)| {
+                            if !unasked.is_empty() {
+                                let shown: Vec<String> =
+                                    unasked.iter().map(|n| crate::text::printable(n)).collect();
+                                let listed = match shown.len() {
+                                    0..=5 => shown.join(", "),
+                                    n => format!("{}, and {} more", shown[..3].join(", "), n - 3),
+                                };
+                                unasked_note = Some(format!(
+                                    "the API gives no values for {} of the {} name(s) of {of} ({listed}): a \
+                                     name that is empty, or that holds a comma and is refused in the path, \
+                                     cannot be asked about; the snapshot holds no value of them",
+                                    shown.len(),
+                                    names.len()
+                                ));
+                            }
+                            raw
+                        })
+                    }
+                    (None, None) => client.list_tenant(api, c),
                 },
                 // One listing for each object the items can belong to.
                 (None, Some(within)) => {
@@ -2332,10 +2357,22 @@ fn pull_tenant(
                     again.insert(c.name, raw.clone());
                 }
             }
-            let listed = listed.map(|raw| match c.gather {
-                Some(gather) => gather(raw),
-                None => raw,
+            let listed = listed.and_then(|raw| match c.gather {
+                Some(gather) => gather(raw).map_err(|msg| ClientError::InvalidJson {
+                    method: crate::http::Method::Get,
+                    path: c.list_path.to_string(),
+                    msg,
+                }),
+                None => Ok(raw),
             });
+            if let Ok(raw) = &listed {
+                let of =
+                    |d: &scope::TenantCollection| d.asks_for.is_some_and(|(_, of)| of == c.name);
+                if api.collections.iter().any(of) {
+                    let names = raw.iter().filter_map(|item| c.key_of(item));
+                    told.insert(c.name, names.collect());
+                }
+            }
             let listed = listed.and_then(|mut raw| {
                 let archived = |item: &Value| c.archived.is_some_and(|gone| gone(item));
                 raw.retain(|item| c.holds(item) && !archived(item));
@@ -2345,6 +2382,12 @@ fn pull_tenant(
                 }
                 Ok(raw)
             });
+            if let Some(note) = unasked_note {
+                warn(
+                    warnings,
+                    format!("warning: tenant {}/{}: {note}", api.name, c.name),
+                );
+            }
             // A list inside an object that could not be read to its end is
             // in the snapshot with its total, and the export says so.
             for line in partial.drain(..) {
@@ -12052,6 +12095,345 @@ mod tests {
                 "the list is exported without its FQDNs and without a word: {items:?}\n{:?}",
                 got.tenant_warnings
             );
+        }
+
+        /// The red teaming tenant up to the property values: `names` is
+        /// the listing of the property names.
+        fn properties(names: &str) -> (ScmClient, FakeTransport) {
+            let (client, t) = tenant(Some("americas"));
+            let empty = r#"{"data": [], "pagination": {"total_items": 0}}"#;
+            t.respond_api("airs-red-teaming", 200, empty)
+                .respond_api("airs-red-teaming", 200, empty)
+                .respond_api("airs-red-teaming", 200, names);
+            (client, t)
+        }
+
+        fn asked_values(t: &FakeTransport) -> Vec<String> {
+            let urls = t.api_requests("airs-red-teaming");
+            let urls = urls
+                .iter()
+                .filter_map(|r| r.url.split_once("/property-values"));
+            urls.map(|(_, rest)| rest.to_string()).collect()
+        }
+
+        /// The API answers HTTP 422 to a request for values without a name
+        /// (lab tenant, 2026-12-27), so a tenant without properties is not
+        /// asked, and the export goes on to the prompt sets.
+        #[test]
+        fn property_values_are_not_asked_for_without_a_property_name() {
+            let (mut client, t) = properties(r#"{"data": []}"#);
+            let empty = r#"{"data": [], "pagination": {"total_items": 0}}"#;
+            t.respond_api("airs-red-teaming", 200, empty);
+            let got = pulled(&mut client, None).unwrap();
+            assert!(asked_values(&t).is_empty());
+            let held = got.files.iter().find(|(_, c, _)| *c == "property-values");
+            assert!(held.is_some_and(|(_, _, items)| items.is_empty()));
+            assert!(got.files.iter().any(|(_, c, _)| *c == "custom-prompt-sets"));
+        }
+
+        #[test]
+        fn property_values_are_asked_for_by_each_name() {
+            let (mut client, t) = properties(r#"{"data": ["a b", "x,y"]}"#);
+            let empty = r#"{"data": [], "pagination": {"total_items": 0}}"#;
+            t.respond_api("airs-red-teaming", 200, r#"{"data": {"a b": ["1", "2"]}}"#)
+                .respond_api(
+                    "airs-red-teaming",
+                    200,
+                    r#"{"name": "x,y", "values": ["3"]}"#,
+                )
+                .respond_api("airs-red-teaming", 200, empty);
+            let got = pulled(&mut client, None).unwrap();
+            assert_eq!(asked_values(&t), ["?property_names=a%20b", "/x%2Cy"]);
+            let (_, _, items) = got
+                .files
+                .iter()
+                .find(|(_, c, _)| *c == "property-values")
+                .unwrap();
+            let held: Vec<_> = items
+                .iter()
+                .map(|v| (v["property_name"].as_str(), v["property_value"].as_str()))
+                .collect();
+            let want = [("a b", "1"), ("a b", "2"), ("x,y", "3")];
+            assert_eq!(held, want.map(|(n, v)| (Some(n), Some(v))));
+        }
+
+        /// Values that are missing from an answer are never read as none.
+        #[test]
+        fn an_answer_without_the_property_it_was_asked_for_stops_the_export() {
+            for (name, answer) in [
+                ("a", r#"{"data": {}}"#),
+                ("a", r#"{"data": {"a": null}}"#),
+                ("x,y", r#"{"name": "x", "values": []}"#),
+            ] {
+                let (mut client, t) = properties(&format!(r#"{{"data": ["{name}"]}}"#));
+                t.respond_api("airs-red-teaming", 200, answer);
+                let err = pulled(&mut client, None).err().unwrap();
+                assert!(
+                    format!("{err:#}").contains("the name it was asked for"),
+                    "{err:#}"
+                );
+            }
+        }
+
+        /// Two properties of one name are numbered (`a (copy 2)`), and the
+        /// number is no part of a name the API knows: only `a` is asked for.
+        #[test]
+        fn rev73_bug_a_copy_number_is_never_part_of_the_name_asked_for() {
+            let (mut client, t) = properties(r#"{"data": ["a", "a"]}"#);
+            let empty = r#"{"data": [], "pagination": {"total_items": 0}}"#;
+            t.respond_api("airs-red-teaming", 200, r#"{"data": {"a": ["1"]}}"#)
+                .respond_api("airs-red-teaming", 200, r#"{"data": {"a (copy 2)": []}}"#)
+                .respond_api("airs-red-teaming", 200, empty);
+            let _ = pulled(&mut client, None);
+            assert_eq!(asked_values(&t), ["?property_names=a"]);
+        }
+
+        /// `?property_names=` answers `{"data": {}}` (lab tenant), and the
+        /// spec sets no lower length for a name, so a property with an empty
+        /// name must not end an export of everything else.
+        #[test]
+        fn rev73_bug_an_empty_property_name_does_not_stop_the_export() {
+            let (mut client, t) = properties(r#"{"data": ["", "a"]}"#);
+            let empty = r#"{"data": [], "pagination": {"total_items": 0}}"#;
+            t.respond_api("airs-red-teaming", 200, r#"{"data": {"a": ["1"]}}"#)
+                .respond_api("airs-red-teaming", 200, empty);
+            let got = pulled(&mut client, None).unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(asked_values(&t), ["?property_names=a"]);
+            let warned = got.tenant_warnings.join("\n");
+            assert!(
+                warned.contains("no values for 1 of the 2 name(s)"),
+                "{warned}"
+            );
+        }
+
+        /// A name with a comma and a slash goes into one path segment as
+        /// `%2C` and `%2F`. A server that decodes the path before it routes
+        /// answers 404, which must not end the export for one such name.
+        #[test]
+        fn rev73_bug_a_404_for_one_name_with_a_comma_does_not_stop_the_export() {
+            let (mut client, t) = properties(r#"{"data": ["a", "x,y/z"]}"#);
+            let empty = r#"{"data": [], "pagination": {"total_items": 0}}"#;
+            t.respond_api("airs-red-teaming", 200, r#"{"data": {"a": ["1"]}}"#)
+                .respond_api("airs-red-teaming", 404, r#"{"detail": "Not Found"}"#)
+                .respond_api("airs-red-teaming", 200, empty);
+            let got = pulled(&mut client, None);
+            assert_eq!(asked_values(&t), ["?property_names=a", "/x%2Cy%2Fz"]);
+            let warned = got
+                .unwrap_or_else(|e| panic!("{e:#}"))
+                .tenant_warnings
+                .join("\n");
+            assert!(
+                warned.contains("no values for 1 of the 2 name(s) of property-names (x,y/z)"),
+                "{warned}"
+            );
+        }
+
+        /// The same 404 for the first name leaves out the values of every
+        /// other name, which the API would have given.
+        #[test]
+        fn rev73_bug_a_404_for_the_first_name_does_not_hide_the_other_names() {
+            let (mut client, t) = properties(r#"{"data": ["a,b/c", "d"]}"#);
+            let empty = r#"{"data": [], "pagination": {"total_items": 0}}"#;
+            t.respond_api("airs-red-teaming", 404, r#"{"detail": "Not Found"}"#)
+                .respond_api("airs-red-teaming", 200, r#"{"data": {"d": ["1"]}}"#)
+                .respond_api("airs-red-teaming", 200, empty);
+            let _ = pulled(&mut client, None);
+            assert_eq!(asked_values(&t), ["/a%2Cb%2Fc", "?property_names=d"]);
+        }
+
+        /// The names listing answered, so a refusal of any name is a
+        /// failure and never a product the tenant lacks.
+        #[test]
+        fn rev73_mut_a_refusal_of_any_name_is_a_failure() {
+            let empty = r#"{"data": [], "pagination": {"total_items": 0}}"#;
+            let (mut client, t) = properties(r#"{"data": ["a", "b"]}"#);
+            t.respond_api("airs-red-teaming", 403, "no").respond_api(
+                "airs-red-teaming",
+                200,
+                empty,
+            );
+            assert!(pulled(&mut client, None).is_err());
+
+            let (mut client, t) = properties(r#"{"data": ["a", "b"]}"#);
+            t.respond_api("airs-red-teaming", 200, r#"{"data": {"a": ["1"]}}"#)
+                .respond_api("airs-red-teaming", 403, "no");
+            assert!(pulled(&mut client, None).is_err());
+        }
+
+        /// The path of a name with a comma is used for that name alone.
+        #[test]
+        fn rev73_mut_a_name_after_one_with_a_comma_is_asked_by_the_query() {
+            let (mut client, t) = properties(r#"{"data": ["a,b", "c"]}"#);
+            let empty = r#"{"data": [], "pagination": {"total_items": 0}}"#;
+            t.respond_api(
+                "airs-red-teaming",
+                200,
+                r#"{"name": "a,b", "values": ["1"]}"#,
+            )
+            .respond_api("airs-red-teaming", 200, r#"{"data": {"c": ["2"]}}"#)
+            .respond_api("airs-red-teaming", 200, empty);
+            pulled(&mut client, None).unwrap();
+            assert_eq!(asked_values(&t), ["/a%2Cb", "?property_names=c"]);
+        }
+
+        /// Without the names nothing says which values there are.
+        #[test]
+        fn property_values_are_not_available_when_the_names_are_not() {
+            let (mut client, t) = tenant(Some("americas"));
+            let empty = r#"{"data": [], "pagination": {"total_items": 0}}"#;
+            t.respond_api("airs-red-teaming", 200, empty)
+                .respond_api("airs-red-teaming", 200, empty)
+                .respond_api("airs-red-teaming", 403, "no")
+                .respond_api("airs-red-teaming", 200, empty);
+            let got = pulled(&mut client, None).unwrap();
+            assert!(asked_values(&t).is_empty());
+            let entry = got.manifest.tenant_entry("airs-red-teaming").unwrap();
+            assert_eq!(
+                entry.unavailable[..2],
+                ["property-names", "property-values"]
+            );
+        }
+
+        const NO_ITEMS: &str = r#"{"data": [], "pagination": {"total_items": 0}}"#;
+
+        fn values_file(got: &Pulled) -> Vec<(String, String)> {
+            let file = got.files.iter().find(|(_, c, _)| *c == "property-values");
+            let items = file.map(|(_, _, items)| items.as_slice()).unwrap_or(&[]);
+            let text = |v: &Value| v.as_str().unwrap_or("?").to_string();
+            items
+                .iter()
+                .map(|v| (text(&v["property_name"]), text(&v["property_value"])))
+                .collect()
+        }
+
+        /// The names asked about come from the keys of the `IdMap`, where
+        /// the second of two equal names is `a (copy 2)`.
+        #[test]
+        fn rev73_sec_a_name_listed_twice_is_not_asked_for_by_its_copy_number() {
+            let (mut client, t) = properties(r#"{"data": ["a", "a"]}"#);
+            let a = r#"{"data": {"a": ["1"]}}"#;
+            t.respond_api("airs-red-teaming", 200, a)
+                .respond_api("airs-red-teaming", 200, a)
+                .respond_api("airs-red-teaming", 200, NO_ITEMS);
+            let _ = pulled(&mut client, None);
+            let asked = asked_values(&t);
+            assert!(
+                asked.iter().all(|url| url == "?property_names=a"),
+                "{asked:?}"
+            );
+        }
+
+        /// A names answer of another shape gives no names, so the values
+        /// would be recorded as read and empty.
+        #[test]
+        fn rev73_sec_a_names_answer_of_another_shape_is_not_a_tenant_without_values() {
+            for names in [
+                r#"{"data": null}"#,
+                r#"{"data": {"a": ["1"]}}"#,
+                r#"{"data": [{"name": "a"}]}"#,
+                r#"{"items": ["a"]}"#,
+            ] {
+                let (mut client, t) = properties(names);
+                t.respond_api("airs-red-teaming", 200, NO_ITEMS);
+                let Ok(got) = pulled(&mut client, None) else {
+                    continue;
+                };
+                let entry = got.manifest.tenant_entry("airs-red-teaming").unwrap();
+                assert!(
+                    entry.unavailable.iter().any(|c| c == "property-values"),
+                    "{names}: the values are recorded as read and empty"
+                );
+            }
+        }
+
+        /// A value that is no text is dropped without a word.
+        #[test]
+        fn rev73_sec_a_value_of_another_form_is_not_dropped_in_silence() {
+            for values in [r#"[{"value": "1"}]"#, r#"["1", 2]"#, "[null]"] {
+                let (mut client, t) = properties(r#"{"data": ["a"]}"#);
+                let answer = format!(r#"{{"data": {{"a": {values}}}}}"#);
+                t.respond_api("airs-red-teaming", 200, &answer).respond_api(
+                    "airs-red-teaming",
+                    200,
+                    NO_ITEMS,
+                );
+                if let Ok(got) = pulled(&mut client, None) {
+                    let held = values_file(&got);
+                    panic!("{values}: exported as {held:?} without an error");
+                }
+            }
+        }
+
+        /// The names listing answered, so a 404 for the first name is about
+        /// that name (removed since, or refused in the path) and says
+        /// nothing about the product or the other names.
+        #[test]
+        fn rev73_sec_a_refusal_of_the_first_name_does_not_drop_the_values_of_the_others() {
+            let (mut client, t) = properties(r#"{"data": [",x", "b"]}"#);
+            t.respond_api("airs-red-teaming", 404, "no such property")
+                .respond_api("airs-red-teaming", 200, NO_ITEMS);
+            let got = pulled(&mut client, None);
+            if got.is_ok() {
+                assert_eq!(asked_values(&t).len(), 2, "`b` was never asked for");
+            }
+        }
+
+        /// Control: no name leaves the pinned path, and the path of one
+        /// name is not used for a later request, also after an error.
+        #[test]
+        fn rev73_sec_ok_a_hostile_name_stays_one_segment_or_one_parameter() {
+            let names = [
+                ".",
+                "..",
+                "../x,",
+                "..,",
+                "a?b,#c",
+                "a&property_names=b",
+                "a#b",
+                "%2e%2e,",
+                "\u{202e}x,\u{1b}[2J",
+                "//evil.example/,",
+                "\\..\\,",
+            ];
+            for name in names {
+                let listed = Value::Array(vec![Value::from(name)]).to_string();
+                let (mut client, t) = properties(&format!(r#"{{"data": {listed}}}"#));
+                t.respond_api("airs-red-teaming", 500, "\u{1b}[31mno");
+                let err = format!("{:#}", pulled(&mut client, None).err().unwrap());
+                assert_eq!(err, crate::text::printable(&err));
+                let sent = t.api_requests("airs-red-teaming").pop().unwrap().url;
+                let base = "https://api.sase.paloaltonetworks.com/ai-red-teaming/mgmt-plane/v1/\
+                            custom-attack/property-values";
+                let rest = sent.strip_prefix(base).unwrap();
+                let coded = crate::http::percent_encode(name);
+                match name.contains(',') {
+                    true => assert_eq!(rest, format!("/{coded}")),
+                    false => assert_eq!(rest, format!("?property_names={coded}")),
+                }
+                let api = &scope::AIRS_RED_TEAMING;
+                let sets = api
+                    .collections
+                    .iter()
+                    .find(|c| c.name == "custom-prompt-sets");
+                t.respond_api("airs-red-teaming", 200, NO_ITEMS);
+                client.list_tenant(api, sets.unwrap()).unwrap();
+                let next = t.api_requests("airs-red-teaming").pop().unwrap().url;
+                assert!(next.contains("/list-custom-prompt-sets?"), "{next}");
+            }
+        }
+
+        /// Control: values of a name that was not asked for are left out.
+        #[test]
+        fn rev73_sec_ok_values_under_another_name_are_not_taken() {
+            let (mut client, t) = properties(r#"{"data": ["a"]}"#);
+            let answer = r#"{"data": {"a": ["1"], "b": ["2"]}}"#;
+            t.respond_api("airs-red-teaming", 200, answer).respond_api(
+                "airs-red-teaming",
+                200,
+                NO_ITEMS,
+            );
+            let got = pulled(&mut client, None).unwrap();
+            assert_eq!(values_file(&got), [("a".to_string(), "1".to_string())]);
         }
 
         /// Only the first page of the FQDNs of a list is read. A list that

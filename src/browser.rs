@@ -189,7 +189,7 @@ pub fn policy_request(v: &mut Value) {
 /// The order of a policy as one object: every rule and section by its id,
 /// with the section a rule is in. The baseline rule is always last and is
 /// left out, as the request allows.
-pub fn policy_order(items: Vec<Value>) -> Vec<Value> {
+pub fn policy_order(items: Vec<Value>) -> Result<Vec<Value>, String> {
     let positions = items
         .iter()
         .filter(|item| item.get("isBaseline") != Some(&Value::Bool(true)))
@@ -210,7 +210,7 @@ pub fn policy_order(items: Vec<Value>) -> Vec<Value> {
     let mut order = json::Map::new();
     order.insert("name".to_string(), Value::from(crate::scope::SINGLE_NAME));
     order.insert("positions".to_string(), Value::Array(positions));
-    vec![Value::Object(order)]
+    Ok(vec![Value::Object(order)])
 }
 
 /// The body that adds a user to a group.
