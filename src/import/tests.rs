@@ -18661,6 +18661,81 @@ mod item_20 {
             );
         }
     }
+
+    /// Review of the split of `plan_pass` into phases (2026-12-28): the
+    /// seams around the snippets and the tenant-level plan that the
+    /// mutation pass found without a test.
+    mod revplan {
+        use super::*;
+
+        /// The notes of the tenant-level plan come after the notes of the
+        /// order check and before what the sequencing says about an
+        /// operation, as they did before the phases were split.
+        #[test]
+        fn revplan_the_tenant_level_notes_sit_between_the_order_notes_and_the_sequencing_notes() {
+            let r = |n: u32, name: &str| {
+                json!({"id": (id(n)), "name": name, "snippet": "mine", "service": "any",
+                       "source": ["any"], "destination": ["any"]})
+            };
+            let moved = rule(5, "moved", "Shared");
+            let mut live = base();
+            live.labels = vec![json!({"id": (id(60)), "name": "old"})];
+            live.snippets = vec![("mine", vec![("nat-rules", vec![r(1, "a"), r(2, "b")])])];
+            live.files = vec![("Shared", "security-rules", vec![moved.clone()])];
+            let mut snap = base();
+            snap.snippets = vec![("mine", vec![("nat-rules", vec![r(2, "b"), r(1, "a")])])];
+            snap.files = vec![("Shared", "security-rules-post", vec![moved])];
+            let plan = planned(&live, &snap);
+            let starts = [
+                "snippet mine/nat-rules: the order of the rules differs",
+                "tenant setup/labels/old: in the tenant and not in snap",
+                "Shared/security-rules-post/moved: the tenant holds this rule in security-rules",
+            ];
+            assert_eq!(plan.notes.len(), starts.len(), "{:#?}", plan.notes);
+            for (note, start) in plan.notes.iter().zip(starts) {
+                assert!(note.starts_with(start), "{start}\n{:#?}", plan.notes);
+            }
+        }
+
+        /// With `--collection tags` the rules of a snippet are no part of
+        /// the import: none is moved and no note speaks of their order,
+        /// although both sides hold them in another order.
+        #[test]
+        fn revplan_the_rules_of_a_snippet_are_not_arranged_when_the_selection_leaves_them_out() {
+            let mut live = base();
+            live.snippets = vec![(
+                "mine",
+                vec![
+                    ("tags", vec![snippet_tag(1, "kept", "Red")]),
+                    (
+                        "security-rules",
+                        vec![snippet_rule(3, "a"), snippet_rule(4, "b")],
+                    ),
+                ],
+            )];
+            let mut snap = base();
+            snap.snippets = vec![(
+                "mine",
+                vec![
+                    ("tags", vec![snippet_tag(1, "kept", "Blue")]),
+                    (
+                        "security-rules",
+                        vec![snippet_rule(4, "b"), snippet_rule(3, "a")],
+                    ),
+                ],
+            )];
+            let (tenant, ids) = live.build("tenant:lab", "tsg-lab");
+            let (wanted, _) = snap.build("snap", "tsg-src");
+            let tags = collection_named("tags").1;
+            let plan = plan_in(&tenant, &wanted, &ids, &live.tree(), Some(&[tags])).unwrap();
+            assert_eq!(lines(&plan), ["update snippet mine/tags/kept"]);
+            assert!(
+                !plan.notes.iter().any(|n| n.contains("security-rules")),
+                "{:#?}",
+                plan.notes
+            );
+        }
+    }
 }
 
 /// Security review of item 52 (stored secrets). Each test fails as
@@ -31422,6 +31497,241 @@ mod rev72_mut {
             let mut plan = planned(&held, &wanted);
             note_keys(&mut plan);
             assert!(plan.ops.is_empty(), "ca {theirs:?}:\n{}", render(&plan));
+        }
+    }
+}
+
+/// Review of the split of `plan_pass` into phases (2026-12-28). The
+/// mutation pass on the new phase functions left these seams without a
+/// test: the order in which the phases write their notes, and an update
+/// that is noted as not planned and must not be sent all the same.
+mod revplan {
+    use super::*;
+
+    fn port(n: u32, name: &str, folder: &str, port: &str) -> Value {
+        json!({"id": (id(n)), "name": name, "folder": folder, "default_value": port,
+               "layer3": {}})
+    }
+
+    /// The update of an interface onto a port that another interface of
+    /// the folder's line holds gets its note and is not planned: no
+    /// operation is left for it.
+    #[test]
+    fn revplan_an_update_onto_a_taken_port_is_noted_and_never_sent() {
+        let e = "ethernet-interfaces";
+        let b = port(1, "$b", "All", "ethernet1/1");
+        let tenant: Files = vec![
+            ("All", e, vec![b.clone()]),
+            (
+                "Branch",
+                e,
+                vec![b.clone(), port(2, "$a", "Branch", "ethernet1/2")],
+            ),
+        ];
+        let wanted: Files = vec![
+            ("All", e, vec![b.clone()]),
+            ("Branch", e, vec![b, port(2, "$a", "Branch", "ethernet1/1")]),
+        ];
+        let folders = ["All", "Branch"];
+        let plan = planned(&live(&folders, tenant), &snap(&folders, wanted));
+        assert!(plan.ops.is_empty(), "{:#?}", brief(&plan));
+        assert_eq!(plan.notes.len(), 1, "{:#?}", plan.notes);
+        assert!(
+            plan.notes[0].starts_with(
+                "Branch/ethernet-interfaces/$a: the snapshot gives it the `default_value` \
+                 `ethernet1/1`, which the tenant's ethernet-interfaces/$b (folder All) holds"
+            ) && plan.notes[0].contains("the update is not planned"),
+            "{:#?}",
+            plan.notes
+        );
+    }
+
+    /// A field that needs no private key is no reason to hold a write
+    /// back: a certificate profile that names a certificate this plan
+    /// creates without a key is created after it, and nothing says that a
+    /// key is missing. Only the fields of `client::KEY_USERS` need one.
+    #[test]
+    fn revplan_a_field_that_needs_no_key_does_not_wait_for_one() {
+        let cert = json!({
+            "id": (id(1)), "name": "site", "folder": "Branch",
+            "public_key": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        });
+        let profile = json!({
+            "id": (id(2)), "name": "prof", "folder": "Branch",
+            "ca_certificates": [{"name": "site"}],
+        });
+        let folders = ["All", "Branch"];
+        let wanted: Files = vec![
+            ("Branch", "certificates", vec![cert]),
+            ("Branch", "certificate-profiles", vec![profile]),
+        ];
+        let plan = planned(&live(&folders, Vec::new()), &snap(&folders, wanted));
+        assert_eq!(
+            brief(&plan),
+            [
+                "create Branch/certificates/site",
+                "create Branch/certificate-profiles/prof",
+            ]
+        );
+        assert!(
+            !plan.notes.iter().any(|n| n.contains("private key")),
+            "{:#?}",
+            plan.notes
+        );
+    }
+
+    fn keyless_certificate(in_tenant: bool) -> Value {
+        let mut cert = json!({
+            "id": (id(1)), "name": "site", "folder": "Branch",
+            "public_key": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        });
+        if in_tenant {
+            let fields = cert.as_object_mut().unwrap();
+            fields.insert("private_key".to_string(), Value::Null);
+        }
+        cert
+    }
+
+    fn inbound_rule() -> Value {
+        json!({
+            "id": (id(2)), "name": "inbound", "folder": "Branch", "action": "decrypt",
+            "type": {"ssl_inbound_inspection": {"certificates": ["site"]}},
+        })
+    }
+
+    /// A rule that changes its rulebase and whose create an earlier pass
+    /// held back for two reasons at once (it names an object the tenant
+    /// will not have, and a certificate without its key): the rulebase
+    /// change is looked at first, so neither the delete nor the create is
+    /// planned, with that one note, and the rule is not counted among the
+    /// rules that are left out of a rulebase.
+    #[test]
+    fn revplan_a_rulebase_change_held_back_twice_keeps_the_rule_with_one_note() {
+        let mut moved = inbound_rule();
+        let folders = ["All", "Branch"];
+        let tenant: Files = vec![
+            ("Branch", "certificates", vec![keyless_certificate(true)]),
+            ("Branch", "decryption-rules", vec![moved.clone()]),
+        ];
+        let fields = moved.as_object_mut().unwrap();
+        fields.insert("source".to_string(), json!(["theirs"]));
+        let theirs = json!({"id": (id(7)), "name": "theirs", "folder": "Branch",
+                            "snippet": "s", "fqdn": "a.example"});
+        let wanted: Files = vec![
+            ("Branch", "addresses", vec![theirs]),
+            ("Branch", "certificates", vec![keyless_certificate(false)]),
+            ("Branch", "decryption-rules-post", vec![moved]),
+        ];
+        let plan = planned(&live(&folders, tenant), &snap(&folders, wanted));
+        assert_eq!(brief(&plan), Vec::<String>::new());
+        let about: Vec<&String> = plan
+            .notes
+            .iter()
+            .filter(|n| n.contains("inbound"))
+            .collect();
+        assert_eq!(about.len(), 1, "{about:#?}");
+        assert!(
+            about[0].starts_with(
+                "Branch/decryption-rules-post/inbound: the tenant holds this rule in \
+                 decryption-rules, and it would be deleted there before it is created here"
+            ) && about[0].ends_with("Neither the delete nor the create is planned"),
+            "{about:#?}"
+        );
+        assert!(plan.info.is_empty(), "{:#?}", plan.info);
+    }
+
+    /// Found while reviewing the split, and the same before it: a rule
+    /// that changes its rulebase and is held back only because it names a
+    /// certificate without its key loses its create and keeps its delete,
+    /// so the plan takes the rule out of the tenant. The check for a name
+    /// the tenant will not have records such a rule under
+    /// `HeldBack::rules`, which keeps both operations out; the key check
+    /// records it under `HeldBack::dependents` alone.
+    #[test]
+    #[ignore = "known bug, found in the review of the plan_pass split: a rulebase change \
+                held back for a keyless certificate still deletes the rule"]
+    fn revplan_bug_a_rulebase_change_held_back_for_a_key_does_not_delete_the_rule() {
+        let folders = ["All", "Branch"];
+        let tenant: Files = vec![
+            ("Branch", "certificates", vec![keyless_certificate(true)]),
+            ("Branch", "decryption-rules", vec![inbound_rule()]),
+        ];
+        let wanted: Files = vec![
+            ("Branch", "certificates", vec![keyless_certificate(false)]),
+            ("Branch", "decryption-rules-post", vec![inbound_rule()]),
+        ];
+        let plan = planned(&live(&folders, tenant), &snap(&folders, wanted));
+        assert_eq!(
+            brief(&plan),
+            Vec::<String>::new(),
+            "the rule is deleted and not created again: {:#?}",
+            plan.notes
+        );
+    }
+
+    /// The notes of a plan come in the order of the phases: what the item
+    /// loop notes for an object, the counts of what it only saw, the tenant
+    /// data that was not read, the rules the tenant listed without content,
+    /// and last what the sequencing says about an operation.
+    #[test]
+    fn revplan_the_notes_of_a_plan_come_in_the_order_of_the_phases() {
+        let moved = rule(1, "moved", "Shared");
+        let hollow = json!({"id": (id(7)), "name": "hollow", "folder": "Shared"});
+        let mut target = manifest("tsg-lab", &["Shared"]);
+        target.skipped_folders = vec!["Dark".to_string()];
+        let (tenant, ids) = side_with(
+            "tenant:lab",
+            target,
+            vec![
+                (
+                    "Shared",
+                    "security-rules",
+                    vec![moved.clone(), hollow.clone()],
+                ),
+                (
+                    "Shared",
+                    "tags",
+                    vec![
+                        tag(3, "old", "Shared"),
+                        json!({"folder": "Shared", "color": "Red"}),
+                    ],
+                ),
+            ],
+        );
+        let wanted = snap(
+            &["Shared"],
+            vec![
+                ("Shared", "security-rules", vec![hollow]),
+                (
+                    "Shared",
+                    "security-rules-post",
+                    vec![
+                        moved,
+                        json!({"id": (id(8)), "name": "empty", "folder": "Shared"}),
+                    ],
+                ),
+            ],
+        );
+        let plan = plan(&tenant, &wanted, &ids, &chain(&tenant)).unwrap();
+        assert_eq!(
+            brief(&plan),
+            [
+                "delete Shared/security-rules/moved",
+                "create Shared/security-rules-post/moved",
+                "move Shared/security-rules-post/moved top",
+                "delete Shared/tags/old",
+            ]
+        );
+        let starts = [
+            "Shared/security-rules-post/empty: the snapshot holds this rule without its content",
+            "Shared/tags: 1 change(s) to objects without a name",
+            "Dark: tenant:lab refused every request for this folder",
+            "Shared/security-rules: tenant:lab listed 1 rule(s) of this folder without content",
+            "Shared/security-rules-post/moved: the tenant holds this rule in security-rules",
+        ];
+        assert_eq!(plan.notes.len(), starts.len(), "{:#?}", plan.notes);
+        for (note, start) in plan.notes.iter().zip(starts) {
+            assert!(note.starts_with(start), "{start}\n{:#?}", plan.notes);
         }
     }
 }
