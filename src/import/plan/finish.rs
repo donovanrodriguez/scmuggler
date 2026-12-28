@@ -7,9 +7,7 @@ use super::HeldBack;
 use crate::client;
 use crate::diff::{self, Snapshot};
 use crate::error::{bail, Result};
-use crate::import::{
-    at_of, listing_of, snippet_of, target_label, ObjectAt, ObjectAtRef, Op, Plan, TenantPlan,
-};
+use crate::import::{at_of, listing_of, target_label, ObjectAt, ObjectAtRef, Op, Plan, TenantPlan};
 use crate::json::Value;
 use crate::text::printable;
 use std::collections::BTreeMap;
@@ -116,7 +114,7 @@ fn lone_recreate_deletes(ops: &[Op], held_back: &HeldBack, st: &mut PassState) {
 fn lone_swap_deletes(ops: &[Op], snap: &Snapshot, st: &mut PassState) -> Result<()> {
     for (i, op) in ops.iter().enumerate() {
         let Op::Delete { at, .. } = op else { continue };
-        if at.tenant.is_some() || snippet_of(&at.folder).is_some() {
+        if at.tenant.is_some() || at.container().is_snippet() {
             continue;
         }
         let Some(twin) =
@@ -141,11 +139,7 @@ fn lone_swap_deletes(ops: &[Op], snap: &Snapshot, st: &mut PassState) -> Result<
         if moved && !paired {
             st.risky
                 .rules
-                .entry(ObjectAt::new(
-                    at.folder.as_str(),
-                    twin.name,
-                    at.name.as_str(),
-                ))
+                .entry(ObjectAtRef::of(at).to_owned(twin.name))
                 .or_insert_with(|| {
                     "the snapshot's rule cannot be created as it is (it holds no content, or \
                      something a write request cannot carry), so the tenant would be without \

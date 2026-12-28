@@ -195,10 +195,9 @@ impl HeldBack {
     fn recreates(&self, rule: ObjectAtRef) -> bool {
         // A place in which one rule cannot be created again does not
         // reach the snapshot's order, so none of its rules is deleted.
-        let place_left = self
-            .no_recreate
-            .iter()
-            .any(|left| left.container == rule.container && left.collection == rule.collection);
+        let place_left = self.no_recreate.iter().any(|left| {
+            left.container.as_ref() == rule.container && left.collection == rule.collection
+        });
         self.recreate.contains(rule.key()) && !place_left
     }
 

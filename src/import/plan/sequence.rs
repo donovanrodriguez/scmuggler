@@ -8,8 +8,8 @@ use super::state::{has_listing, named, HolderSwap, Kind, Pending, Views};
 use crate::client::{Address, Reference};
 use crate::diff::Snapshot;
 use crate::import::{
-    at_of, collection_named, references, shown_container, shown_left_out, snippet_of, target_label,
-    without_entries, LeftOut, ObjectAt, ObjectAtRef, Op, Place,
+    at_of, collection_named, home_of, references, shown_left_out, target_label, without_entries,
+    ContainerRef, LeftOut, ObjectAt, ObjectAtRef, Op, Place,
 };
 use crate::json::Value;
 use crate::snapshot::ObjectKey;
@@ -101,12 +101,19 @@ impl<'p> Graph<'p> {
             for (reference, name) in references(at.collection, &write.value) {
                 let mut needed: Vec<usize> = Vec::new();
                 for t in reference.to {
-                    if has_listing(after_names, &at.folder, t) {
-                        for key in named(after_names, &at.folder, t, name) {
+                    if has_listing(after_names, at.container(), t) {
+                        for key in named(after_names, at.container(), t, name) {
                             needed.extend(creates_at.get(&(*t, *key)).filter(|&&j| j != i));
                         }
                     } else {
-                        needed.extend(unlisted(cx, writes, Kind::Create, (t, name), &at.folder, i));
+                        needed.extend(unlisted(
+                            cx,
+                            writes,
+                            Kind::Create,
+                            (t, name),
+                            at.container(),
+                            i,
+                        ));
                     }
                 }
                 for j in needed {
@@ -131,7 +138,7 @@ impl<'p> Graph<'p> {
         for (i, write) in self.writes.iter().enumerate() {
             let at = at_of(&write.op);
             let c = collection_named(at.collection).1;
-            let in_order = c.keeps_creation_order() || (c.ordered && cx.is_fresh(&at.folder));
+            let in_order = c.keeps_creation_order() || (c.ordered && cx.is_fresh(at.container()));
             if write.kind != Kind::Create || !in_order || at.tenant.is_some() {
                 continue;
             }
@@ -153,8 +160,8 @@ impl<'p> Graph<'p> {
             for (reference, name) in references(at.collection, &delete.value) {
                 let mut waiting: Vec<usize> = Vec::new();
                 for t in reference.to {
-                    if has_listing(before_names, &at.folder, t) {
-                        for key in named(before_names, &at.folder, t, name) {
+                    if has_listing(before_names, at.container(), t) {
+                        for key in named(before_names, at.container(), t, name) {
                             waiting.extend(deletes_at.get(&(*t, *key)).filter(|&&i| i != j));
                         }
                     } else {
@@ -163,7 +170,7 @@ impl<'p> Graph<'p> {
                             deletes,
                             Kind::Delete,
                             (t, name),
-                            &at.folder,
+                            at.container(),
                             j,
                         ));
                     }
@@ -204,7 +211,7 @@ impl<'p> Graph<'p> {
             at.tenant.is_none()
                 && match c.address {
                     Address::Id => true,
-                    Address::Name => snippet_of(&at.folder).is_none(),
+                    Address::Name => !at.container().is_snippet(),
                     Address::Whole | Address::Folder => false,
                 }
         };
@@ -304,8 +311,8 @@ impl<'p> Graph<'p> {
         for (i, delete) in deletes.iter().enumerate() {
             let at = at_of(&delete.op);
             let twin = collection_named(at.collection).1.other_rulebase();
-            if let Some(twin) = twin.filter(|_| snippet_of(&at.folder).is_none()) {
-                delete_of.insert(ObjectAtRef::new(&at.folder, twin.name, &at.name), i);
+            if let Some(twin) = twin.filter(|_| !at.container().is_snippet()) {
+                delete_of.insert(ObjectAtRef::new(at.container(), twin.name, &at.name), i);
             }
             // A rule that is created again for its place is deleted right
             // before that create.
@@ -331,14 +338,16 @@ impl<'p> Graph<'p> {
             let collection = at_of(&write.op).collection;
             let old = deletes.iter().position(|d| {
                 let at = at_of(&d.op);
-                at.collection == collection && at.folder == *home && at.name == *held_as
+                at.collection == collection
+                    && at.container() == home.as_ref()
+                    && at.name == *held_as
             });
             // An object that this plan only updates names the holder until
             // its update, which comes after the create, so the API would
             // refuse a delete that is sent before the create.
             let named_until_updated = writes.iter().any(|w| match &w.op {
                 Op::Update { at, before, .. } => {
-                    cx.can_name(&at.folder, home)
+                    cx.can_name(at.container(), home.as_ref())
                         && references(at.collection, before)
                             .iter()
                             .any(|(r, n)| r.to.contains(&collection) && n == held_as)
@@ -359,7 +368,7 @@ impl<'p> Graph<'p> {
                     st.risky.no_swap.insert(ObjectAt::of(at));
                     if old.is_some() {
                         st.risky.kept_holders.insert(ObjectAt::new(
-                            home.as_str(),
+                            home.clone(),
                             at.collection,
                             held_as.as_str(),
                         ));
@@ -401,7 +410,7 @@ impl<'p> Graph<'p> {
                  created rule lands below the other rules of its folder); each is deleted right \
                  before it is created, and if a create fails, the tenant is without that rule \
                  until the import runs again",
-                shown_container(folder),
+                folder.as_ref().shown(),
                 snap.shown()
             ));
         }
@@ -521,7 +530,7 @@ impl<'p> Graph<'p> {
             let from = at_of(&deletes[old].op).collection;
             if from == at.collection {
                 *recreated
-                    .entry(Place::new(at.folder.as_str(), at.collection))
+                    .entry(Place::new(at.container().to_key(), at.collection))
                     .or_default() += 1;
                 ops.push(deletes[old].op.clone());
                 brought_forward.insert(old);
@@ -597,7 +606,7 @@ fn unlisted(
     group: &[&Pending],
     kind: Kind,
     (collection, name): (&str, &str),
-    folder: &str,
+    folder: ContainerRef,
     referrer: usize,
 ) -> Vec<usize> {
     group
@@ -609,7 +618,7 @@ fn unlisted(
                 && p.kind == kind
                 && at.collection == collection
                 && at.name == name
-                && cx.can_name(folder, &p.key.folder)
+                && cx.can_name(folder, home_of(&p.key))
         })
         .map(|(k, _)| k)
         .collect()

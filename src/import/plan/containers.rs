@@ -7,7 +7,7 @@ use crate::client;
 use crate::diff::Snapshot;
 use crate::error::Result;
 use crate::folders::Tree;
-use crate::import::{snippet_key, snippet_of, Op, Target, TenantPlan};
+use crate::import::{ContainerKey, ContainerRef, Op, Target, TenantPlan};
 use crate::json::Value;
 use crate::scope;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,7 +40,7 @@ pub(super) struct Containers<'a> {
     pub(super) snippet_names: Vec<String>,
     /// The folders of the tenant once the plan ran, and after them the
     /// snippets this plan may write.
-    pub(super) containers: Vec<String>,
+    pub(super) containers: Vec<ContainerKey>,
 }
 
 impl<'a> Containers<'a> {
@@ -91,14 +91,15 @@ impl<'a> Containers<'a> {
             .collect();
         // The folders of the tenant once the plan ran, and after them the
         // snippets this plan may write.
-        let mut containers: Vec<String> = live
+        let mut containers: Vec<ContainerKey> = live
             .manifest()
             .folders
             .iter()
-            .map(|f| f.name.clone())
+            .map(|f| ContainerKey::folder(f.name.as_str()))
             .collect();
-        containers.extend(cx.new_folders.iter().map(|(name, _)| name.clone()));
-        containers.extend(cx.snippet_names.iter().map(|n| snippet_key(n)));
+        let new = cx.new_folders.iter();
+        containers.extend(new.map(|(name, _)| ContainerKey::folder(name.as_str())));
+        containers.extend(cx.snippet_names.iter().map(|n| ContainerKey::snippet(n)));
         cx.containers = containers;
         Ok(cx)
     }
@@ -184,12 +185,12 @@ impl<'a> Containers<'a> {
 
     /// True when `folder` lists the objects of `container`, a folder name or
     /// a snippet key, now or once the plan ran.
-    pub(super) fn lists(&self, folder: &str, container: &str) -> bool {
-        match snippet_of(container) {
+    pub(super) fn lists(&self, folder: &str, container: ContainerRef) -> bool {
+        match container.snippet() {
             Some(snippet) => {
                 self.was_attached(folder, snippet) || self.will_be_attached(folder, snippet)
             }
-            None => self.tree.sees(folder, container),
+            None => self.tree.sees(folder, container.as_str()),
         }
     }
 
@@ -197,17 +198,17 @@ impl<'a> Containers<'a> {
     /// the container `to`. A snippet's object takes effect in every folder
     /// that lists it, so it can name what such a folder lists, and what a
     /// folder below one defines.
-    pub(super) fn can_name(&self, from: &str, to: &str) -> bool {
+    pub(super) fn can_name(&self, from: ContainerRef, to: ContainerRef) -> bool {
         let live_folders = self.live.manifest().folders.iter();
         let mut tenant_folders = live_folders
             .map(|f| f.name.as_str())
             .chain(self.new_folders.iter().map(|(name, _)| name.as_str()));
-        match snippet_of(from) {
-            None => self.lists(from, to),
+        match from.snippet() {
+            None => self.lists(from.as_str(), to),
             Some(_) if from == to => true,
             Some(_) => tenant_folders.any(|f| {
                 self.lists(f, from)
-                    && (self.lists(f, to) || (snippet_of(to).is_none() && self.tree.sees(to, f)))
+                    && (self.lists(f, to) || (!to.is_snippet() && self.tree.sees(to.as_str(), f)))
             }),
         }
     }
@@ -216,21 +217,22 @@ impl<'a> Containers<'a> {
     /// rule lands below the last item of its container (seen live), so the
     /// rules of such a container are created in the snapshot's order and
     /// need no move. A marker of a new folder has no id a move could name.
-    pub(super) fn is_fresh(&self, container: &str) -> bool {
-        match snippet_of(container) {
+    pub(super) fn is_fresh(&self, container: ContainerRef) -> bool {
+        match container.snippet() {
             Some(snippet) => self.new_snippets.contains(snippet),
-            None => self.is_new_folder(container),
+            None => self.is_new_folder(container.as_str()),
         }
     }
 
     /// The place of a container in the order of a plan: the written
     /// snippets, then the tenant's folders, then the folders the plan
     /// creates.
-    pub(super) fn folder_index(&self, name: &str) -> usize {
-        if let Some(snippet) = snippet_of(name) {
+    pub(super) fn folder_index(&self, container: ContainerRef) -> usize {
+        if let Some(snippet) = container.snippet() {
             let at = self.snippet_names.iter().position(|n| n == snippet);
             return at.unwrap_or(usize::MAX);
         }
+        let name = container.as_str();
         let folders = &self.live.manifest().folders;
         let live_folders = folders.len();
         let known = folders.iter().position(|f| f.name == name);
@@ -241,10 +243,11 @@ impl<'a> Containers<'a> {
 
     /// True when the plan covers the container: a snippet it may write, or
     /// a folder that the snapshot holds and the tenant has or gets.
-    pub(super) fn compared(&self, folder: &str) -> bool {
-        match snippet_of(folder) {
+    pub(super) fn compared(&self, container: ContainerRef) -> bool {
+        match container.snippet() {
             Some(snippet) => self.written_snippet(snippet),
             None => {
+                let folder = container.as_str();
                 (self.live.manifest().folder(folder).is_some() || self.is_new_folder(folder))
                     && self.snap.manifest().folder(folder).is_some()
             }

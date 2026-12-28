@@ -8,8 +8,7 @@ use crate::client::{self, Address, Collection};
 use crate::diff::{self, Snapshot};
 use crate::error::Result;
 use crate::import::{
-    container_of, id_key, listing_of, shown_container, snippet_of, Anchor, ObjectAt, Op, Place,
-    PlaceRef, Target,
+    home_of, id_key, listing_of, Anchor, ContainerRef, ObjectAt, Op, Place, PlaceRef, Target,
 };
 use crate::json::{self, Value};
 use crate::snapshot::{IdLookup, ObjectKey};
@@ -74,7 +73,8 @@ impl OrderCheck<'_, '_, '_> {
     pub(super) fn plan_moves(&self, st: &mut PassState) -> Result<OrderPlan> {
         let cx = self.pass.cx;
         let mut order = OrderPlan::default();
-        for container in cx.containers.iter().filter(|c| cx.compared(c)) {
+        let containers = cx.containers.iter().map(|c| c.as_ref());
+        for container in containers.filter(|c| cx.compared(*c)) {
             for c in client::default_collections().filter(|c| c.ordered) {
                 self.arrange_place(container, c, &mut order, st)?;
             }
@@ -86,7 +86,7 @@ impl OrderCheck<'_, '_, '_> {
     /// creates of a rulebase that has no move request.
     fn arrange_place(
         &self,
-        container: &str,
+        container: ContainerRef,
         c: &'static Collection,
         order: &mut OrderPlan,
         st: &mut PassState,
@@ -101,8 +101,8 @@ impl OrderCheck<'_, '_, '_> {
             held_places,
             appended,
         } = order;
-        let in_snippet = snippet_of(container).is_some();
-        let shown = shown_container(container);
+        let in_snippet = container.is_snippet();
+        let shown = container.shown();
         if in_snippet
             && !pass
                 .scope
@@ -112,7 +112,7 @@ impl OrderCheck<'_, '_, '_> {
         {
             return Ok(());
         }
-        let place = Place::new(container, c.name);
+        let place = Place::new(container.to_key(), c.name);
         // A snippet's rule file is always in the listed order.
         let recorded = in_snippet
             || (live.manifest().keeps_order_of(c.name) && snap.manifest().keeps_order_of(c.name));
@@ -145,7 +145,7 @@ impl OrderCheck<'_, '_, '_> {
         }
         let (true, Some(wanted)) = (
             before.contains_key(&place),
-            listing_of(snap, container, c.name)?,
+            listing_of(snap, container.as_str(), c.name)?,
         ) else {
             return Ok(());
         };
@@ -189,16 +189,18 @@ impl OrderCheck<'_, '_, '_> {
     /// they are and which are moved to reach the order of `wanted`.
     fn arrangement(
         &self,
-        container: &str,
+        container: ContainerRef,
         c: &'static Collection,
         wanted: &[Value],
     ) -> Arrangement {
         let (live, snap, ids) = (self.pass.inp.live, self.pass.inp.snap, self.pass.inp.ids);
         let (before, after) = (self.views.before, self.views.after);
-        let in_snippet = snippet_of(container).is_some();
+        let in_snippet = container.is_snippet();
         // A snippet marker on either side is no rule and never moves.
-        let live_marker = |v: &Value| !in_snippet && live.manifest().is_marker(v, container);
-        let snap_marker = |v: &Value| !in_snippet && snap.manifest().is_marker(v, container);
+        let live_marker =
+            |v: &Value| !in_snippet && live.manifest().is_marker(v, container.as_str());
+        let snap_marker =
+            |v: &Value| !in_snippet && snap.manifest().is_marker(v, container.as_str());
         let in_tenant: BTreeSet<ObjectKey> = listed(before, container, c.name)
             .iter()
             .filter(|(_, v)| live_marker(v))
@@ -212,7 +214,7 @@ impl OrderCheck<'_, '_, '_> {
             .collect();
         markers.extend(in_snapshot.iter().cloned());
         let own = |key: &ObjectKey| {
-            key.folder == *container
+            home_of(key) == container
                 && key.snippet.is_none()
                 && key.name.is_some()
                 && !markers.contains(key)
@@ -220,7 +222,7 @@ impl OrderCheck<'_, '_, '_> {
         // A marker of this folder that both sides hold, with an id the
         // tenant listed, is a fixed point that a rule can be put below.
         let fixed = |key: &ObjectKey| {
-            key.folder == *container
+            home_of(key) == container
                 && in_tenant.contains(key)
                 && in_snapshot.contains(key)
                 && ids.marker(c.name, key).is_some_and(client::is_uuid)
@@ -298,7 +300,7 @@ impl OrderCheck<'_, '_, '_> {
     /// to the top or to right below the rule above it.
     fn emit_moves(
         &self,
-        container: &str,
+        container: ContainerRef,
         c: &'static Collection,
         arrangement: &Arrangement,
         moves: &mut Vec<Op>,
@@ -308,7 +310,7 @@ impl OrderCheck<'_, '_, '_> {
         let (before, after, planned) = (self.views.before, self.views.after, self.planned);
         let (desired, stays) = (&arrangement.desired, &arrangement.stays);
         let is_fixed = |k: &ObjectKey| arrangement.markers.contains(k);
-        let shown = shown_container(container);
+        let shown = container.shown();
         let name_of = |k: &ObjectKey| k.name.clone().unwrap_or_default();
         let mut same_id: Vec<String> = Vec::new();
         let mut id_of = |k: &ObjectKey| -> Option<Option<String>> {
@@ -368,7 +370,7 @@ impl OrderCheck<'_, '_, '_> {
             moves.push(Op::Move {
                 at: Target {
                     collection: c.name,
-                    folder: container.to_string(),
+                    folder: container.as_str().to_string(),
                     name: name_of(key),
                     tenant: None,
                 },
@@ -380,7 +382,7 @@ impl OrderCheck<'_, '_, '_> {
         let unnamed = |state: &BTreeMap<Place, Listing>| {
             listed(state, container, c.name)
                 .iter()
-                .any(|(k, _)| k.folder == *container && k.snippet.is_none() && k.name.is_none())
+                .any(|(k, _)| home_of(k) == container && k.snippet.is_none() && k.name.is_none())
         };
         if moves.len() > moves_before && (unnamed(before) || unnamed(after)) {
             st.notes.push(format!(
@@ -398,7 +400,7 @@ impl OrderCheck<'_, '_, '_> {
     /// listing, and the result is compared with the snapshot's listing over
     /// the rules both hold once the plan ran, the created ones included.
     pub(super) fn check_order(&self, order: &OrderPlan, st: &mut PassState) -> Result<()> {
-        for folder in self.pass.cx.containers.iter().map(String::as_str) {
+        for folder in self.pass.cx.containers.iter().map(|c| c.as_ref()) {
             for c in client::default_collections().filter(|c| c.ordered) {
                 self.check_place(folder, c, order, st)?;
             }
@@ -411,7 +413,7 @@ impl OrderCheck<'_, '_, '_> {
     /// by creating rules again where that is possible, and noted otherwise.
     fn check_place(
         &self,
-        folder: &str,
+        folder: ContainerRef,
         c: &'static Collection,
         order: &OrderPlan,
         st: &mut PassState,
@@ -425,12 +427,12 @@ impl OrderCheck<'_, '_, '_> {
             (&order.arranged, &order.appended, &order.held_places);
         let below =
             |folder: &str, defining: &str| folder != defining && tree.sees(folder, defining);
-        let in_snippet = snippet_of(folder).is_some();
+        let in_snippet = folder.is_snippet();
         if in_snippet && !scope.of_snippets.iter().any(|held| held.name == c.name) {
             return Ok(());
         }
         let collection = c.name;
-        let place = Place::new(folder, collection);
+        let place = Place::new(folder.to_key(), collection);
         let changed = reordered.contains(&place);
         let recorded = (in_snippet
             || (live.manifest().keeps_order_of(collection)
@@ -447,7 +449,7 @@ impl OrderCheck<'_, '_, '_> {
         };
         let now = tokens(before);
         let kept = tokens(after);
-        let snapshot_listing = listing_of(snap, folder, collection)?.unwrap_or_default();
+        let snapshot_listing = listing_of(snap, folder.as_str(), collection)?.unwrap_or_default();
         let wanted_keys = self.snapshot_rules(folder, c, &snapshot_listing);
         let wanted: Vec<RuleToken> = wanted_keys
             .iter()
@@ -501,7 +503,7 @@ impl OrderCheck<'_, '_, '_> {
             // that never moves is in the way), so no rule of the place
             // is deleted for it: the next pass leaves them all.
             for held in &held_back.recreate {
-                if held.container == folder
+                if held.container.as_ref() == folder
                     && held.collection == collection
                     && held_back.recreates(held.as_ref())
                 {
@@ -518,7 +520,7 @@ impl OrderCheck<'_, '_, '_> {
     /// by content stand for the tenant's.
     fn snapshot_rules<'v>(
         &self,
-        folder: &str,
+        folder: ContainerRef,
         c: &'static Collection,
         snapshot_listing: &'v [Value],
     ) -> Vec<(ObjectKey, &'v Value)> {
@@ -551,7 +553,7 @@ impl OrderCheck<'_, '_, '_> {
     /// sent again, or when there is no new rule to create again.
     fn rules_to_recreate(
         &self,
-        folder: &str,
+        folder: ContainerRef,
         c: &'static Collection,
         rules: &PlaceRules,
         appended: Option<&Vec<ObjectKey>>,
@@ -573,9 +575,9 @@ impl OrderCheck<'_, '_, '_> {
         let mut possible = true;
         for (key, value) in wanted_keys {
             let token = rule_token(c, key, value);
-            let own = key.folder == folder
+            let own = home_of(key) == folder
                 && key.snippet.is_none()
-                && !snap.manifest().is_marker(value, folder);
+                && !snap.manifest().is_marker(value, folder.as_str());
             if !own || !kept.contains(&token) {
                 continue;
             }
@@ -597,11 +599,12 @@ impl OrderCheck<'_, '_, '_> {
             );
             let sendable = tenant_values.contains_key(key)
                 && !is_stub(c, value)
-                && body(c, value).is_some_and(|b| {
-                    client::write_refusal_in(c, container_of(folder), &b).is_none()
-                });
+                && body(c, value)
+                    .is_some_and(|b| client::write_refusal_in(c, folder.container(), &b).is_none());
             match (&key.name, id_known && sendable) {
-                (Some(name), true) => again.push(ObjectAt::new(folder, collection, name.as_str())),
+                (Some(name), true) => {
+                    again.push(ObjectAt::new(folder.to_key(), collection, name.as_str()));
+                }
                 _ => possible = false,
             }
         }
@@ -615,7 +618,7 @@ impl OrderCheck<'_, '_, '_> {
 
 /// The note for a place whose order differs from the snapshot in a way the
 /// plan does not change.
-fn order_note(c: &'static Collection, folder: &str, snap: &Snapshot) -> String {
+fn order_note(c: &'static Collection, folder: ContainerRef, snap: &Snapshot) -> String {
     let collection = c.name;
     match (c.movable, c.rulebase().is_some()) {
         (true, _) => format!(
@@ -624,7 +627,7 @@ fn order_note(c: &'static Collection, folder: &str, snap: &Snapshot) -> String {
                  it, and a rule without a name, a snippet rule, a snippet marker, or a \
                  rule of a folder the plan does not cover is never moved); that order \
                  is left as it is",
-            shown_container(folder)
+            folder.shown()
         ),
         // An ordered collection that is no rulebase (the
         // mobile-agent profiles, traffic steering rules).
@@ -632,7 +635,7 @@ fn order_note(c: &'static Collection, folder: &str, snap: &Snapshot) -> String {
             "{}/{collection}: the order of the entries differs from {}, and \
                  scmuggler sends no move request for this collection, so the order is \
                  left as it is (reorder them by hand)",
-            shown_container(folder),
+            folder.shown(),
             snap.shown()
         ),
         (false, true) => format!(
@@ -643,7 +646,7 @@ fn order_note(c: &'static Collection, folder: &str, snap: &Snapshot) -> String {
                  rule without a name or content, a snippet marker, a rule whose create \
                  may be refused, or a rule the plan does not cover is in the way), so \
                  the order is left as it is",
-            shown_container(folder),
+            folder.shown(),
             snap.shown()
         ),
     }
@@ -702,7 +705,7 @@ pub(super) fn after_moves(
     below: &dyn Fn(&str, &str) -> bool,
 ) -> Vec<RuleToken> {
     for (place, order) in arranged.iter().filter(|(p, _)| p.collection == collection) {
-        let folder = &place.container;
+        let folder = place.container.as_str();
         let mut above: Option<RuleToken> = None;
         for (key, stays) in order {
             let token = (key.clone(), None);
@@ -712,7 +715,7 @@ pub(super) fn after_moves(
                     Some(above) => list.iter().position(|t| t == above).map(|i| i + 1),
                     None => list
                         .iter()
-                        .position(|t| t.0.folder == *folder)
+                        .position(|t| t.0.folder == folder)
                         .or_else(|| list.iter().position(|t| below(&t.0.folder, folder))),
                 };
                 list.insert(at.unwrap_or(list.len()), token.clone());
@@ -737,11 +740,11 @@ pub(super) fn after_appends(
     below: &dyn Fn(&str, &str) -> bool,
 ) -> Vec<RuleToken> {
     for (place, keys) in appended.iter().filter(|(p, _)| p.collection == collection) {
-        let folder = &place.container;
+        let folder = place.container.as_str();
         for key in keys {
             // A rule that is deleted and created again leaves its place.
             list.retain(|t| *t != (key.clone(), None));
-            let own = list.iter().rposition(|t| t.0.folder == *folder);
+            let own = list.iter().rposition(|t| t.0.folder == folder);
             let at = match own {
                 Some(last) => last + 1,
                 None => list

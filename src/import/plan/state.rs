@@ -7,7 +7,7 @@ use crate::client;
 use crate::diff::Snapshot;
 use crate::error::Result;
 use crate::folders::Tree;
-use crate::import::{at_of, home_key, snippet_key, snippet_of, Op, Place, PlaceRef};
+use crate::import::{at_of, home_key, home_of, ContainerKey, ContainerRef, Op, Place, PlaceRef};
 use crate::json::Value;
 use crate::snapshot::ObjectKey;
 use crate::text::printable;
@@ -40,7 +40,7 @@ impl<'p> Changes<'p> {
         for p in pending.iter().filter(|p| p.kind == Kind::Create) {
             let at = at_of(&p.op);
             created
-                .entry(PlaceRef::new(&at.folder, at.collection))
+                .entry(PlaceRef::new(at.container(), at.collection))
                 .or_default()
                 .push(p);
         }
@@ -141,42 +141,45 @@ fn before(
                 ));
                 continue;
             }
+            let container = ContainerKey::folder(folder.name.as_str());
             let listing = items
                 .into_iter()
-                .map(|v| (key_in(c.name, &v, &folder.name), v))
+                .map(|v| (key_in(c.name, &v, container.as_ref()), v))
                 .collect();
-            before.insert(Place::new(folder.name.as_str(), c.name), listing);
+            before.insert(Place::new(container, c.name), listing);
         }
     }
     // The snippets the tenant listed, each under its own key. One that
     // this plan creates has every collection, and none holds an object.
     for entry in live.manifest().snippets.iter().flat_map(|s| &s.exported) {
-        let container = snippet_key(&entry.name);
+        let container = ContainerKey::snippet(&entry.name);
         for c in live.snippet_collections() {
             let items = live
                 .snippet_listing(&entry.name, c.name)?
                 .unwrap_or_default();
             let listing = items
                 .into_iter()
-                .map(|v| (key_in(c.name, &v, &container), v))
+                .map(|v| (key_in(c.name, &v, container.as_ref()), v))
                 .collect();
-            before.insert(Place::new(container.as_str(), c.name), listing);
+            before.insert(Place::new(container.clone(), c.name), listing);
         }
     }
     for name in cx.snippet_names.iter().filter(|n| !holds_snippet(live, n)) {
         for c in &scope.of_snippets {
-            before.insert(Place::new(snippet_key(name), c.name), Vec::new());
+            before.insert(Place::new(ContainerKey::snippet(name), c.name), Vec::new());
         }
     }
     // A folder this plan creates lists what its parent lists, and the
     // objects of the snippets attached to it.
     for (name, parent) in &cx.new_folders {
+        let (container, above) = (ContainerRef::of(name), ContainerRef::of(parent));
         for c in client::all_collections().filter(|c| c.bound_to.is_empty()) {
-            let Some(mut listing) = before.get(PlaceRef::new(parent, c.name).key()).cloned() else {
+            let Some(mut listing) = before.get(PlaceRef::new(above, c.name).key()).cloned() else {
                 continue;
             };
             for snippet in cx.attached_final(name) {
-                let own = before.get(PlaceRef::new(&snippet_key(snippet), c.name).key());
+                let from = ContainerKey::snippet(snippet);
+                let own = before.get(PlaceRef::new(from.as_ref(), c.name).key());
                 listing.extend(own.into_iter().flatten().cloned());
             }
             // The markers of the snippets attached to the new folder come
@@ -187,9 +190,9 @@ fn before(
                     snap.manifest().is_marker(v, name)
                         && v.get("folder").and_then(Value::as_str) == Some(name.as_str())
                 });
-                listing.extend(own.map(|v| (key_in(c.name, &v, name), v)));
+                listing.extend(own.map(|v| (key_in(c.name, &v, container), v)));
             }
-            before.insert(Place::new(name.as_str(), c.name), listing);
+            before.insert(Place::new(container.to_key(), c.name), listing);
         }
     }
     Ok(before)
@@ -214,9 +217,9 @@ fn take_out(after: &mut BTreeMap<Place, Listing>, changes: &Changes) -> Vec<Over
     let mut overrides: Vec<Override> = Vec::new();
     for (place, listing) in after.iter_mut() {
         let collection = &place.collection;
-        if snippet_of(&place.container).is_none() {
+        if !place.container.as_ref().is_snippet() {
             for (k, _) in listing.iter() {
-                let own = k.snippet.is_none() && snippet_of(&k.folder).is_none();
+                let own = k.snippet.is_none() && !home_of(k).is_snippet();
                 if let (true, true, Some(name)) =
                     (own, deleted.contains(&(*collection, k)), k.name.as_ref())
                 {
@@ -254,7 +257,8 @@ fn bring_back(
             continue;
         }
         let above = tree.lineage(&home).into_iter().skip(1).find_map(|above| {
-            let listing = after.get(PlaceRef::new(above, place.collection).key())?;
+            let listing =
+                after.get(PlaceRef::new(ContainerRef::of(above), place.collection).key())?;
             listing
                 .iter()
                 .find(|(k, _)| {
@@ -298,20 +302,20 @@ fn follow_attachments(
     // What each snippet holds of the objects the tenant has now.
     let snippet_state: BTreeMap<Place, Listing> = after
         .iter()
-        .filter(|(place, _)| snippet_of(&place.container).is_some())
+        .filter(|(place, _)| place.container.as_ref().is_snippet())
         .map(|(place, listing)| (place.clone(), listing.clone()))
         .collect();
     // The copies a folder no longer lists because the plan detaches their
     // snippet from it or from a folder above it.
     let mut gone: BTreeSet<(Place, ObjectKey)> = BTreeSet::new();
     for (place, listing) in after.iter_mut() {
-        let (folder, collection) = (&place.container, &place.collection);
-        if snippet_of(folder).is_none() {
+        let (folder, collection) = (place.container.as_str(), &place.collection);
+        if !place.container.as_ref().is_snippet() {
             let line = tree.lineage(folder);
             let was: BTreeSet<&str> = line.iter().flat_map(|f| cx.attached_before(f)).collect();
             let will: BTreeSet<&str> = line.iter().flat_map(|f| cx.attached_final(f)).collect();
             listing.retain(|(k, _)| {
-                let from = snippet_of(&k.folder);
+                let from = home_of(k).snippet();
                 let detached = from.is_some_and(|s| was.contains(s) && !will.contains(s));
                 if detached {
                     gone.insert((place.clone(), k.clone()));
@@ -320,7 +324,8 @@ fn follow_attachments(
             });
             // A snippet the plan attaches brings the objects it holds.
             for snippet in will.difference(&was) {
-                let own = snippet_state.get(PlaceRef::new(&snippet_key(snippet), collection).key());
+                let from = ContainerKey::snippet(snippet);
+                let own = snippet_state.get(PlaceRef::new(from.as_ref(), collection).key());
                 for (k, v) in own.into_iter().flatten() {
                     if !listing.iter().any(|(listed, _)| listed == k) {
                         listing.push((k.clone(), v.clone()));
@@ -330,7 +335,7 @@ fn follow_attachments(
         }
         for defining in tree.lineage(folder) {
             for p in created
-                .get(&PlaceRef::new(defining, collection))
+                .get(&PlaceRef::new(ContainerRef::of(defining), collection))
                 .into_iter()
                 .flatten()
             {
@@ -339,8 +344,8 @@ fn follow_attachments(
             // The folder also lists the objects of the snippets attached
             // to it or to a folder above it.
             for snippet in cx.attached_final(defining) {
-                let container = snippet_key(snippet);
-                let new = created.get(&PlaceRef::new(&container, collection));
+                let container = ContainerKey::snippet(snippet);
+                let new = created.get(&PlaceRef::new(container.as_ref(), collection));
                 for p in new.into_iter().flatten() {
                     listing.push((p.key.clone(), p.value.clone()));
                 }
@@ -401,7 +406,7 @@ pub(super) struct Rank {
 /// the create.
 pub(super) struct HolderSwap {
     /// The folder of the holder.
-    pub(super) home: String,
+    pub(super) home: ContainerKey,
     /// The name the holder has.
     pub(super) held_as: String,
     /// The note for the case that the delete cannot go first.
@@ -409,14 +414,14 @@ pub(super) struct HolderSwap {
 }
 
 /// The key of `value` in the planner's listing of `container`.
-pub(super) fn key_in(collection: &str, value: &Value, container: &str) -> ObjectKey {
-    home_key(ObjectKey::keyed(collection, value, container))
+pub(super) fn key_in(collection: &str, value: &Value, container: ContainerRef) -> ObjectKey {
+    home_key(ObjectKey::keyed(collection, value, container.as_str()))
 }
 
 /// The listing of one collection of a folder; empty when there is none.
 pub(super) fn listed<'a>(
     state: &'a BTreeMap<Place, Listing>,
-    folder: &str,
+    folder: ContainerRef,
     collection: &'static str,
 ) -> &'a [(ObjectKey, Value)] {
     state
@@ -424,16 +429,16 @@ pub(super) fn listed<'a>(
         .map_or(&[], Vec::as_slice)
 }
 
-/// The named objects of every listing, by folder, collection, and name. A
+/// The named objects of every listing, by container, collection, and name. A
 /// place the tenant did not list has no entry.
 pub(super) type Names<'a> =
-    BTreeMap<&'a str, BTreeMap<&'static str, BTreeMap<&'a str, Vec<&'a ObjectKey>>>>;
+    BTreeMap<ContainerRef<'a>, BTreeMap<&'static str, BTreeMap<&'a str, Vec<&'a ObjectKey>>>>;
 
 pub(super) fn names_of(state: &BTreeMap<Place, Listing>) -> Names<'_> {
     let mut names = Names::new();
     for (place, listing) in state {
         let here = names
-            .entry(place.container.as_str())
+            .entry(place.container.as_ref())
             .or_default()
             .entry(place.collection)
             .or_default();
@@ -447,21 +452,21 @@ pub(super) fn names_of(state: &BTreeMap<Place, Listing>) -> Names<'_> {
 }
 
 /// True when the tenant listed `collection` for `folder`.
-pub(super) fn has_listing(names: &Names, folder: &str, collection: &str) -> bool {
+pub(super) fn has_listing(names: &Names, folder: ContainerRef, collection: &str) -> bool {
     names
-        .get(folder)
+        .get(folder.as_str())
         .is_some_and(|here| here.contains_key(collection))
 }
 
 /// The objects called `name` that `folder` lists in `collection`.
 pub(super) fn named<'n, 'a>(
     names: &'n Names<'a>,
-    folder: &str,
+    folder: ContainerRef,
     collection: &str,
     name: &str,
 ) -> &'n [&'a ObjectKey] {
     names
-        .get(folder)
+        .get(folder.as_str())
         .and_then(|here| here.get(collection))
         .and_then(|here| here.get(name))
         .map_or(&[], Vec::as_slice)

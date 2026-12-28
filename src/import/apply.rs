@@ -223,7 +223,7 @@ pub(super) fn send(
     let (_, c) = collection_named(at_of(op).collection);
     let created_id = |created: &Created, at: &Target, name: &str| {
         created
-            .get(ObjectAtRef::new(&at.folder, at.collection, name).key())
+            .get(ObjectAtRef::new(at.container(), at.collection, name).key())
             .cloned()
             .ok_or_else(|| {
                 ClientError::BadArgument(format!(

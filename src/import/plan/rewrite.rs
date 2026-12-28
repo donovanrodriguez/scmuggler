@@ -9,7 +9,7 @@ use super::Inherited;
 use crate::client;
 use crate::diff::{self, Item, Snapshot};
 use crate::error::{bail, Result};
-use crate::import::{collection_named, shown_container, snippet_of, Quiet, CONTEXT_LINES};
+use crate::import::{collection_named, ContainerRef, Quiet, CONTEXT_LINES};
 use crate::json::Value;
 use crate::linediff;
 use crate::snapshot::{self, ObjectKey};
@@ -69,12 +69,13 @@ fn split_recreated(report: &mut diff::Report, inp: &PassInput) -> Result<Vec<Str
         if !held_back.recreates(rule.as_ref()) {
             continue;
         }
-        let (folder, collection, name) = (&rule.container, &rule.collection, &rule.name);
+        // Only the rules of folders are created again for their place.
+        let (folder, collection, name) = (rule.container.as_str(), &rule.collection, &rule.name);
         let home = |place: &diff::Place, key: &diff::Key| {
             place.scope == diff::Scope::Folder
-                && place.folder == *folder
+                && place.folder == folder
                 && place.collection == *collection
-                && key.object.folder == *folder
+                && key.object.folder == folder
                 && key.object.snippet.is_none()
                 && key.object.name.as_deref() == Some(name.as_str())
                 && !key.marker
@@ -122,7 +123,7 @@ fn split_recreated(report: &mut diff::Report, inp: &PassInput) -> Result<Vec<Str
                 content_info.push(format!(
                     "{}/{collection}/{}: this rule is deleted and created again for its place, \
                      and its content changes too:\n{}",
-                    shown_container(folder),
+                    rule.container.as_ref().shown(),
                     printable(name),
                     lines.join("\n")
                 ));
@@ -138,14 +139,14 @@ fn split_recreated(report: &mut diff::Report, inp: &PassInput) -> Result<Vec<Str
                         .into_iter()
                         .find(|v| {
                             v.get("name").and_then(Value::as_str) == Some(name.as_str())
-                                && v.get("folder").and_then(Value::as_str) == Some(folder.as_str())
+                                && v.get("folder").and_then(Value::as_str) == Some(folder)
                                 && v.get("snippet").is_none()
                                 && !side.manifest().is_marker(v, folder)
                         }))
                 };
                 if let (Some(old), Some(new)) = (own(live)?, own(snap)?) {
                     let place = diff::Place {
-                        folder: folder.clone(),
+                        folder: folder.to_string(),
                         collection,
                         scope: diff::Scope::Folder,
                     };
@@ -332,7 +333,7 @@ fn refuse_nul_folders(live: &Snapshot, snap: &Snapshot) -> Result<()> {
             .manifest()
             .folders
             .iter()
-            .any(|f| snippet_of(&f.name).is_some())
+            .any(|f| ContainerRef::of(&f.name).is_snippet())
         {
             bail!(
                 "{} lists a folder whose name starts with a NUL character, which no folder of \

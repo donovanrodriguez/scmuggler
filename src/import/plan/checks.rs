@@ -9,8 +9,8 @@ use crate::client::{self, Reference};
 use crate::diff::{self, Item, Snapshot};
 use crate::error::Result;
 use crate::import::{
-    at_of, collection_named, listing_of, references, shown_container, snippet_key, snippet_of,
-    target_label, ObjectAt, ObjectAtRef, Place, PlaceRef, Target, REFERRERS_SHOWN,
+    at_of, collection_named, home_of, listing_of, references, snippet_key, target_label,
+    ContainerRef, ObjectAt, ObjectAtRef, Place, PlaceRef, Target, REFERRERS_SHOWN,
 };
 use crate::json::Value;
 use crate::snapshot::ObjectKey;
@@ -30,7 +30,7 @@ pub(super) fn rule_deletes(pending: &[Pending]) -> RuleDeletes<'_> {
         .iter()
         .filter(|p| p.kind == Kind::Delete)
         .map(|p| at_of(&p.op))
-        .filter(|at| at.tenant.is_none() && snippet_of(&at.folder).is_none())
+        .filter(|at| at.tenant.is_none() && !at.container().is_snippet())
         .filter(|at| collection_named(at.collection).1.rulebase().is_some())
         .map(ObjectAtRef::of)
         .collect()
@@ -164,9 +164,11 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         let twin = collection_named(at.collection).1.other_rulebase();
         twin.is_some_and(|twin| {
             p.kind == Kind::Create
-                && self
-                    .rule_deletes
-                    .contains(&ObjectAtRef::new(&at.folder, twin.name, &at.name))
+                && self.rule_deletes.contains(&ObjectAtRef::new(
+                    at.container(),
+                    twin.name,
+                    &at.name,
+                ))
         })
     }
 
@@ -184,16 +186,14 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         let cx = self.pass.cx;
         let (shadowed, used) = (&provided.shadowed, &provided.used);
         let at = at_of(&p.op);
-        let shadow = shadowed
-            .get(name)
-            .into_iter()
-            .flatten()
-            .find(|s| reference.to.contains(&s.collection) && cx.can_name(&at.folder, s.home));
-        let uses = used
-            .get(name)
-            .into_iter()
-            .flatten()
-            .find(|u| reference.to.contains(&u.collection) && cx.can_name(&at.folder, u.home));
+        let shadow = shadowed.get(name).into_iter().flatten().find(|s| {
+            reference.to.contains(&s.collection)
+                && cx.can_name(at.container(), ContainerRef::of(s.home))
+        });
+        let uses = used.get(name).into_iter().flatten().find(|u| {
+            reference.to.contains(&u.collection)
+                && cx.can_name(at.container(), ContainerRef::of(u.home))
+        });
         if let Some(Used {
             collection: c,
             provider,
@@ -370,7 +370,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         let mut in_snapshot = false;
         let mut tenant_read = true;
         for t in reference.to.iter().filter(|t| self.either_holds(t)) {
-            let place = PlaceRef::new(&at.folder, t);
+            let place = PlaceRef::new(at.container(), t);
             if let std::collections::btree_map::Entry::Vacant(e) = snapshot_names.entry(place) {
                 e.insert(listing_of(snap, &at.folder, t)?.map(|items| {
                     items
@@ -385,7 +385,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                 .is_some_and(|names| names.contains(name));
             // A tenant that does not serve the collection holds no
             // object of it, which is as good as a listing.
-            tenant_read &= has_listing(before_names, &at.folder, t) || live.does_not_serve(t);
+            tenant_read &= has_listing(before_names, at.container(), t) || live.does_not_serve(t);
         }
         Ok((in_snapshot, tenant_read))
     }
@@ -408,7 +408,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         let resolves = reference
             .to
             .iter()
-            .any(|t| !named(after_names, &at.folder, t, name).is_empty());
+            .any(|t| !named(after_names, at.container(), t, name).is_empty());
         // The named object is one this plan decided not to create.
         // The tenant would refuse this write, so the next pass leaves
         // it out as well. That holds also where the tenant did not list
@@ -418,7 +418,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         let cause = st.not_created.iter().find(|(held, _)| {
             held.name == name
                 && reference.to.contains(&held.collection)
-                && cx.can_name(&at.folder, &held.container)
+                && cx.can_name(at.container(), held.container.as_ref())
         });
         // A field that holds only object names and a few words: a
         // member that is neither, anywhere, is a name the API refuses.
@@ -548,7 +548,9 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                 {
                     continue;
                 }
-                if !reference.to.contains(&collection) || !cx.can_name(&at.folder, &home) {
+                if !reference.to.contains(&collection)
+                    || !cx.can_name(at.container(), home.as_ref())
+                {
                     continue;
                 }
                 if self.swaps_rulebase(p) {
@@ -559,19 +561,22 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                     continue;
                 }
                 let only_held = reference.to.iter().all(|t| {
-                    named(after_names, &at.folder, t, &name).iter().all(|k| {
-                        k.snippet.is_none()
-                            && held.contains(ObjectAtRef::new(&k.folder, t, &name).key())
-                    })
+                    named(after_names, at.container(), t, &name)
+                        .iter()
+                        .all(|k| {
+                            k.snippet.is_none()
+                                && held.contains(ObjectAtRef::new(home_of(k), t, &name).key())
+                        })
                 });
-                let in_snapshot = match snapshot_names.get(&PlaceRef::new(&at.folder, collection)) {
-                    Some(names) => names.as_ref().is_some_and(|n| n.contains(&name)),
-                    None => listing_of(snap, &at.folder, collection)?.is_some_and(|items| {
-                        items
-                            .iter()
-                            .any(|v| v.get("name").and_then(Value::as_str) == Some(name.as_str()))
-                    }),
-                };
+                let in_snapshot =
+                    match snapshot_names.get(&PlaceRef::new(at.container(), collection)) {
+                        Some(names) => names.as_ref().is_some_and(|n| n.contains(&name)),
+                        None => listing_of(snap, &at.folder, collection)?.is_some_and(|items| {
+                            items.iter().any(|v| {
+                                v.get("name").and_then(Value::as_str) == Some(name.as_str())
+                            })
+                        }),
+                    };
                 if !only_held || !in_snapshot {
                     continue;
                 }
@@ -620,7 +625,7 @@ pub(super) fn check_deletes(
         st.problems.push(format!(
             "cannot detach {}: its {collection}/{} is still referenced by {}, which the plan \
              leaves in place; {}",
-            shown_container(&key.folder),
+            home_of(key).shown(),
             printable(key.name.as_deref().unwrap_or_default()),
             shown_referrers(found),
             remedy(found, DETACH_KEEP)
@@ -640,16 +645,25 @@ pub(super) fn check_deletes(
     }
 }
 
+/// An object that stays in the tenant, with one container whose listings
+/// its references are resolved in.
+struct Candidate<'x> {
+    resolved_in: ContainerRef<'x>,
+    collection: &'static str,
+    label: String,
+    value: &'x Value,
+}
+
 /// Every object that stays in the tenant with each folder whose listings
-/// its references are resolved in: the folder, the collection, a label, and
-/// the object.
+/// its references are resolved in.
 fn candidates<'x>(
     live: &'x Snapshot,
     cx: &'x Containers,
     after: &'x BTreeMap<Place, Listing>,
-) -> Vec<(&'x str, &'static str, String, &'x Value)> {
+) -> Vec<Candidate<'x>> {
     let tree = &cx.tree;
-    let listed_folders: BTreeSet<&str> = after.keys().map(|p| p.container.as_str()).collect();
+    let listed_folders: BTreeSet<ContainerRef> =
+        after.keys().map(|p| p.container.as_ref()).collect();
     // The folders each snippet is attached to once the plan ran.
     let mut attached_in: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let attaching = live
@@ -666,24 +680,31 @@ fn candidates<'x>(
             attached_in.entry(name).or_default().push(folder);
         }
     }
-    let mut candidates: Vec<(&str, &'static str, String, &Value)> = Vec::new();
+    let mut candidates: Vec<Candidate> = Vec::new();
     for (place, listing) in after {
-        let (folder, collection) = (&place.container, &place.collection);
+        let (folder, collection) = (place.container.as_ref(), place.collection);
         for (referrer, value) in listing {
             let label = format!(
                 "{}/{}/{}",
-                shown_container(&referrer.folder),
+                home_of(referrer).shown(),
                 collection,
                 printable(referrer.name.as_deref().unwrap_or("(no name)"))
             );
-            candidates.push((folder, collection, label.clone(), value));
+            let seen_from = |resolved_in: ContainerRef<'x>| Candidate {
+                resolved_in,
+                collection,
+                label: label.clone(),
+                value,
+            };
+            candidates.push(seen_from(folder));
             // The objects and rules of a snippet take effect in the folder
             // the snippet is attached to and in every folder below it, so
             // they are referrers in each of those folders' listings.
-            if let Some(snippet) = snippet_of(folder) {
+            if let Some(snippet) = folder.snippet() {
                 for attached_to in attached_in.get(snippet).into_iter().flatten() {
-                    for lower in listed_folders.iter().filter(|f| tree.sees(f, attached_to)) {
-                        candidates.push((lower, collection, label.clone(), value));
+                    let lower = listed_folders.iter();
+                    for lower in lower.filter(|f| tree.sees(f.as_str(), attached_to)) {
+                        candidates.push(seen_from(*lower));
                     }
                 }
                 continue;
@@ -697,9 +718,9 @@ fn candidates<'x>(
             }
             for lower in listed_folders
                 .iter()
-                .filter(|f| **f != folder.as_str() && tree.sees(f, folder))
+                .filter(|f| **f != folder && tree.sees(f.as_str(), folder.as_str()))
             {
-                candidates.push((lower, collection, label.clone(), value));
+                candidates.push(seen_from(*lower));
             }
         }
     }
@@ -709,11 +730,16 @@ fn candidates<'x>(
     for (folder, collection, items) in live.device_scoped() {
         let label = format!(
             "{DEVICE_REFERRER} ({}/{collection}, {} such object(s))",
-            shown_container(folder),
+            ContainerRef::of(folder).shown(),
             items.len()
         );
         for value in items {
-            candidates.push((folder.as_str(), collection, label.clone(), value));
+            candidates.push(Candidate {
+                resolved_in: ContainerRef::of(folder),
+                collection,
+                label: label.clone(),
+                value,
+            });
         }
     }
     candidates
@@ -730,7 +756,7 @@ fn find_referrers<'x>(
     views: &'x Views,
     changes: &Changes<'x>,
     deletes_named: &BTreeMap<(&'static str, &str), Vec<&'x Pending>>,
-    candidates: Vec<(&str, &'static str, String, &Value)>,
+    candidates: Vec<Candidate>,
 ) -> (Referrers<'x>, Referrers<'x>) {
     let (before_names, after_names) = (&views.before_names, &views.after_names);
     let (deleted, gone) = (&changes.deleted, views.gone);
@@ -739,7 +765,13 @@ fn find_referrers<'x>(
     // when the plan detaches the snippet.
     let mut detached_referrers: BTreeMap<(&'static str, &ObjectKey), BTreeSet<String>> =
         BTreeMap::new();
-    for (folder, collection, label, value) in candidates {
+    for candidate in candidates {
+        let Candidate {
+            resolved_in: folder,
+            collection,
+            label,
+            value,
+        } = candidate;
         for (reference, name) in references(collection, value) {
             let mut left: Vec<(&'static str, &ObjectKey)> = Vec::new();
             let mut lost: Vec<(&'static str, &ObjectKey)> = Vec::new();
@@ -749,7 +781,9 @@ fn find_referrers<'x>(
                     for hit in listed.map(|key| (*t, *key)) {
                         if deleted.contains(&hit) {
                             left.push(hit);
-                        } else if gone.contains(&(Place::new(folder, hit.0), hit.1.clone())) {
+                        } else if gone
+                            .contains(&(Place::new(folder.to_key(), hit.0), hit.1.clone()))
+                        {
                             lost.push(hit);
                         }
                     }
@@ -759,7 +793,7 @@ fn find_referrers<'x>(
                             .get(&(*t, name))
                             .into_iter()
                             .flatten()
-                            .filter(|p| cx.can_name(folder, &p.key.folder))
+                            .filter(|p| cx.can_name(folder, home_of(&p.key)))
                             .map(|p| (*t, &p.key)),
                     );
                 }

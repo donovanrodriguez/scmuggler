@@ -455,7 +455,7 @@ pub(super) fn with_keys_given(
         });
         if from_file {
             given.key_from_file(&at.folder, &at.name);
-            bodies.insert(ObjectAt::new(at.folder, at.collection, at.name), body);
+            bodies.insert(ObjectAt::of(&at), body);
         }
     }
     let mut plan = replan()?;

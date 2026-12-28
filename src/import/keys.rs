@@ -55,26 +55,119 @@ pub(super) fn id_key(key: &ObjectKey) -> ObjectKey {
     }
 }
 
+/// The key of a container among the planner's containers: a folder by its
+/// name, or a snippet. It holds the form `Target::folder` and a saved plan
+/// have (a folder name, or `SNIPPET_KEY` and the snippet's name), so it
+/// sorts exactly as that text does: every snippet before every folder
+/// whose name starts with no NUL character.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct ContainerKey(String);
+
+impl ContainerKey {
+    /// The key of the folder `name`.
+    pub(super) fn folder(name: impl Into<String>) -> ContainerKey {
+        ContainerKey(name.into())
+    }
+
+    /// The key of the snippet `name`.
+    pub(super) fn snippet(name: &str) -> ContainerKey {
+        ContainerKey(snippet_key(name))
+    }
+
+    pub(super) fn as_ref(&self) -> ContainerRef<'_> {
+        ContainerRef(&self.0)
+    }
+
+    /// The form `Target::folder` and the `folder` of a planner's
+    /// `ObjectKey` hold.
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A `ContainerKey` that borrows its text. It sorts as the key does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct ContainerRef<'a>(&'a str);
+
+impl<'a> ContainerRef<'a> {
+    /// The key that `Target::folder` or the `folder` of a planner's
+    /// `ObjectKey` holds.
+    pub(super) fn of(text: &'a str) -> ContainerRef<'a> {
+        ContainerRef(text)
+    }
+
+    /// The snippet the key stands for, or `None` for a folder.
+    pub(super) fn snippet(self) -> Option<&'a str> {
+        snippet_of(self.0)
+    }
+
+    pub(super) fn is_snippet(self) -> bool {
+        self.snippet().is_some()
+    }
+
+    /// The form `Target::folder` and the `folder` of a planner's
+    /// `ObjectKey` hold; for a folder, its name.
+    pub(super) fn as_str(self) -> &'a str {
+        self.0
+    }
+
+    /// The container as a request names it.
+    pub(super) fn container(self) -> Container<'a> {
+        container_of(self.0)
+    }
+
+    /// The container as a plan prints it.
+    pub(super) fn shown(self) -> String {
+        shown_container(self.0)
+    }
+
+    pub(super) fn to_key(self) -> ContainerKey {
+        ContainerKey(self.0.to_string())
+    }
+}
+
+impl Target {
+    /// The container of a folder or snippet operation. `Target::folder`
+    /// stays the text a saved plan holds; this is where the planner reads
+    /// it as a key.
+    pub(super) fn container(&self) -> ContainerRef<'_> {
+        ContainerRef::of(&self.folder)
+    }
+}
+
+/// The container that holds the object of a planner's key (`home_key`).
+pub(super) fn home_of(key: &ObjectKey) -> ContainerRef<'_> {
+    ContainerRef::of(&key.folder)
+}
+
+/// A map keyed by `ContainerRef` is asked with the text of another one,
+/// which is what both compare by.
+impl std::borrow::Borrow<str> for ContainerRef<'_> {
+    fn borrow(&self) -> &str {
+        self.0
+    }
+}
+
 /// A collection of a container: the container key and the collection.
 /// The derived order is the one of the pair `(container, collection)`,
 /// which the planner's maps of places are walked in.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Place {
-    pub(super) container: String,
+    pub(super) container: ContainerKey,
     pub(super) collection: &'static str,
 }
 
 impl Place {
-    pub(super) fn new(container: impl Into<String>, collection: &'static str) -> Place {
+    pub(super) fn new(container: ContainerKey, collection: &'static str) -> Place {
         Place {
-            container: container.into(),
+            container,
             collection,
         }
     }
 
     pub(super) fn as_ref(&self) -> PlaceRef<'_> {
         PlaceRef {
-            container: &self.container,
+            container: self.container.as_ref(),
             collection: self.collection,
         }
     }
@@ -84,12 +177,12 @@ impl Place {
 /// map keyed by `Place` is asked with one through `PlaceRef::key`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct PlaceRef<'a> {
-    pub(super) container: &'a str,
+    pub(super) container: ContainerRef<'a>,
     pub(super) collection: &'a str,
 }
 
 impl<'a> PlaceRef<'a> {
-    pub(super) fn new(container: &'a str, collection: &'a str) -> PlaceRef<'a> {
+    pub(super) fn new(container: ContainerRef<'a>, collection: &'a str) -> PlaceRef<'a> {
         PlaceRef {
             container,
             collection,
@@ -151,19 +244,19 @@ impl Ord for dyn AtPlace + '_ {
 /// the planner's maps of held-back objects are walked in.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ObjectAt {
-    pub(super) container: String,
+    pub(super) container: ContainerKey,
     pub(super) collection: &'static str,
     pub(super) name: String,
 }
 
 impl ObjectAt {
     pub(super) fn new(
-        container: impl Into<String>,
+        container: ContainerKey,
         collection: &'static str,
         name: impl Into<String>,
     ) -> ObjectAt {
         ObjectAt {
-            container: container.into(),
+            container,
             collection,
             name: name.into(),
         }
@@ -171,12 +264,12 @@ impl ObjectAt {
 
     /// The object a folder or snippet operation is about.
     pub(super) fn of(at: &Target) -> ObjectAt {
-        ObjectAt::new(at.folder.as_str(), at.collection, at.name.as_str())
+        ObjectAtRef::of(at).to_owned(at.collection)
     }
 
     pub(super) fn as_ref(&self) -> ObjectAtRef<'_> {
         ObjectAtRef {
-            container: &self.container,
+            container: self.container.as_ref(),
             collection: self.collection,
             name: &self.name,
         }
@@ -188,13 +281,17 @@ impl ObjectAt {
 /// `ObjectAtRef::key`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ObjectAtRef<'a> {
-    pub(super) container: &'a str,
+    pub(super) container: ContainerRef<'a>,
     pub(super) collection: &'a str,
     pub(super) name: &'a str,
 }
 
 impl<'a> ObjectAtRef<'a> {
-    pub(super) fn new(container: &'a str, collection: &'a str, name: &'a str) -> ObjectAtRef<'a> {
+    pub(super) fn new(
+        container: ContainerRef<'a>,
+        collection: &'a str,
+        name: &'a str,
+    ) -> ObjectAtRef<'a> {
         ObjectAtRef {
             container,
             collection,
@@ -204,7 +301,12 @@ impl<'a> ObjectAtRef<'a> {
 
     /// The object a folder or snippet operation is about.
     pub(super) fn of(at: &'a Target) -> ObjectAtRef<'a> {
-        ObjectAtRef::new(&at.folder, at.collection, &at.name)
+        ObjectAtRef::new(at.container(), at.collection, &at.name)
+    }
+
+    /// The same object, owned, in the collection it is in.
+    pub(super) fn to_owned(self, collection: &'static str) -> ObjectAt {
+        ObjectAt::new(self.container.to_key(), collection, self.name)
     }
 
     /// The form a map or set keyed by `ObjectAt` is asked with.

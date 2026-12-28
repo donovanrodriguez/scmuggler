@@ -9,7 +9,7 @@ use crate::client;
 use crate::diff::{self, Item, Snapshot, Which};
 use crate::error::Result;
 use crate::folders::Tree;
-use crate::import::{at_of, collection_named, shown_container, snippet_of, Place, PlaceRef};
+use crate::import::{at_of, collection_named, home_of, Place, PlaceRef};
 use crate::json::Value;
 use crate::snapshot::ObjectKey;
 use crate::text::printable;
@@ -125,7 +125,7 @@ fn unlisted_snippets(live: &Snapshot, unchecked: &str, notes: &mut Vec<String>) 
 fn unread_folders_of_snippets(live: &Snapshot, pending: &[Pending], notes: &mut Vec<String>) {
     let mut gone_in: BTreeMap<&str, usize> = BTreeMap::new();
     for p in pending.iter().filter(|p| p.kind == Kind::Delete) {
-        if let Some(snippet) = snippet_of(&at_of(&p.op).folder) {
+        if let Some(snippet) = at_of(&p.op).container().snippet() {
             *gone_in.entry(snippet).or_default() += 1;
         }
     }
@@ -140,7 +140,7 @@ fn unread_folders_of_snippets(live: &Snapshot, pending: &[Pending], notes: &mut 
                     "{}: {} did not read this folder, which has snippet {} attached, so \
                      references from it and from the folders below it to the {count} \
                      object(s) to delete in that snippet were not checked",
-                    printable(folder),
+                    printable(folder.as_str()),
                     live.shown(),
                     printable(snippet)
                 ));
@@ -229,14 +229,14 @@ pub(super) fn stub_rules(
         let mut stubs: BTreeMap<PlaceRef, BTreeSet<&ObjectKey>> = BTreeMap::new();
         let folders = after
             .iter()
-            .filter(|(p, _)| snippet_of(&p.container).is_none());
+            .filter(|(p, _)| !p.container.as_ref().is_snippet());
         for (place, listing) in folders {
-            let (listed_in, collection) = (&place.container, &place.collection);
+            let (listed_in, collection) = (place.container.as_str(), &place.collection);
             let c = collection_named(collection).1;
             let stub = |v: &Value| is_stub(c, v) && !live.manifest().is_marker(v, listed_in);
             for (key, _) in listing.iter().filter(|(_, v)| stub(v)) {
                 stubs
-                    .entry(PlaceRef::new(&key.folder, collection))
+                    .entry(PlaceRef::new(home_of(key), collection))
                     .or_default()
                     .insert(key);
             }
@@ -245,7 +245,7 @@ pub(super) fn stub_rules(
             let (folder, collection) = (place.container, place.collection);
             let in_reach = nameable
                 .iter()
-                .filter(|p| cx.can_name(folder, &p.key.folder))
+                .filter(|p| cx.can_name(folder, home_of(&p.key)))
                 .count();
             if in_reach > 0 {
                 let key = collection_named(collection).1.content_key;
@@ -253,7 +253,7 @@ pub(super) fn stub_rules(
                     "{}/{collection}: {} listed {} rule(s) of this folder without content (no \
                      `{}`), so references from them to the {in_reach} object(s) to delete \
                      that they can name were not checked",
-                    printable(folder),
+                    printable(folder.as_str()),
                     live.shown(),
                     rules.len(),
                     key.unwrap_or_default()
@@ -321,7 +321,7 @@ pub(super) fn copies_and_counts(unplanned: Unplanned, snap: &Snapshot, st: &mut 
              between the tenant and {}, but the listing of the snippet itself does not; not \
              planned",
             printable(key.name.as_deref().unwrap_or_default()),
-            shown_container(&key.folder),
+            home_of(&key).shown(),
             snap.shown()
         );
         st.note_once(text);
@@ -340,7 +340,7 @@ pub(super) fn copies_and_counts(unplanned: Unplanned, snap: &Snapshot, st: &mut 
         st.notes.push(format!(
             "{}/{collection}: {count} change(s) to objects without a name, which cannot be \
              addressed; not planned",
-            shown_container(folder)
+            folder.as_ref().shown()
         ));
     }
 }
