@@ -5,10 +5,6 @@ use crate::snapshot;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Takes every item scoped to a device out of a folder or snippet listing
-/// and returns them. Such an object belongs to one firewall and its
-/// `device` value is the serial number, which no snapshot holds. A
-/// `device` key that is `null`, empty, or `false` names no device.
 /// What `GET <path>/<id>` gave for the `secrets_by_id` keys of the objects
 /// read so far, by collection and id. A folder lists the objects of the
 /// folders above it with the same ids, so each object is read once.

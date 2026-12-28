@@ -562,6 +562,10 @@ fn warn(all: &mut Vec<String>, warning: String) {
     all.push(warning);
 }
 
+/// Takes every item scoped to a device out of a folder or snippet listing
+/// and returns them. Such an object belongs to one firewall and its
+/// `device` value is the serial number, which no snapshot holds. A
+/// `device` key that is `null`, empty, or `false` names no device.
 fn drop_device_items(items: &mut Vec<Value>) -> Vec<Value> {
     let (dropped, kept) = std::mem::take(items)
         .into_iter()

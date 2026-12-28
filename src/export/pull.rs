@@ -388,8 +388,6 @@ fn with_folders_above(
     selected: Vec<folders::Folder>,
 ) -> Vec<folders::Folder> {
     let wanted = cx.wanted;
-    // A named folder the tenant lacks: the first folder above it that the
-    // tenant has, by the parents the snapshot gives.
     let mut above: BTreeSet<&str> = BTreeSet::new();
     let known = |name: &str| {
         found
@@ -427,20 +425,26 @@ fn with_folders_above(
     }
 }
 
+/// What `--snippet` names, checked against the tenant.
+struct NamedSnippets {
+    /// The raw listing of the tenant's snippet definitions, when `--snippet`
+    /// names a snippet.
+    definitions: Option<Vec<Value>>,
+    /// The named snippets the tenant has.
+    names: Vec<String>,
+}
+
 /// Lists the tenant's snippet definitions when `--snippet` names a snippet
 /// and gives them with the named snippets the tenant has. An export fails
 /// on a name that is no snippet, and every pull that leaves out predefined
 /// content fails on a name SCM ships with.
-fn list_named_snippets(
-    client: &mut ScmClient,
-    cx: &PullCx,
-) -> Result<(Option<Vec<Value>>, Vec<String>)> {
+fn list_named_snippets(client: &mut ScmClient, cx: &PullCx) -> Result<NamedSnippets> {
     let wanted = cx.wanted;
     // The snippets the tenant has, for the names `--snippet` gave. An
     // export fails on a name that is no snippet; a diff or an import leaves
     // it out, and its side then says that the tenant has no such snippet.
     let mut definitions: Option<Vec<Value>> = None;
-    let mut named_snippets: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     if let (true, Some(c)) = (
         cx.by_snippet(),
         scope::SETUP.collection(scope::SETUP_SNIPPETS),
@@ -452,7 +456,7 @@ fn list_named_snippets(
         let known: BTreeSet<&str> = raw.iter().filter_map(|item| c.name_of(item)).collect();
         for name in &wanted.only_snippets {
             match known.contains(name.as_str()) {
-                true => named_snippets.push(name.clone()),
+                true => names.push(name.clone()),
                 false if cx.lenient() => {}
                 false => {
                     let all: Vec<String> = known.iter().map(|n| text::printable(n)).collect();
@@ -479,7 +483,7 @@ fn list_named_snippets(
         }
         definitions = Some(raw);
     }
-    Ok((definitions, named_snippets))
+    Ok(NamedSnippets { definitions, names })
 }
 
 /// The `filter` of the manifest: the folders an export was limited to.
@@ -714,9 +718,6 @@ fn locked_snippets(
     work: &Working,
     definitions: Option<&[Value]>,
 ) -> Result<Option<Vec<String>>> {
-    // What SCM ships with, when this pull leaves it out: the snippet
-    // definitions say which snippets are locked. A pull that reads them for
-    // no other reason lists them here.
     Ok(match (cx.leave_out(), definitions) {
         (false, _) => None,
         (true, Some(raw)) => Some(snapshot::Shipped::locked_snippets(raw)),
@@ -765,6 +766,18 @@ fn was_held(previous: Option<&Manifest>, name: &str, c: &Collection) -> bool {
     })
 }
 
+impl FolderRead<'_> {
+    /// The manifest entry of the folder.
+    fn into_entry(self) -> FolderEntry {
+        FolderEntry {
+            name: self.folder.name.clone(),
+            dir: self.dir,
+            listed_as: self.folder.listed_as.clone(),
+            unavailable: self.unavailable,
+        }
+    }
+}
+
 /// Reads every selected collection one folder is served for, and records
 /// the folder's manifest entry, or the folder as skipped when the API
 /// refused all of them.
@@ -797,12 +810,7 @@ fn read_folder(
     // asked anything. It is no skipped folder: the manifest lists it,
     // and it has no file and so no directory.
     if served.is_empty() {
-        out.entries.push(FolderEntry {
-            name: name.clone(),
-            dir: at.dir,
-            listed_as: folder.listed_as.clone(),
-            unavailable: at.unavailable,
-        });
+        out.entries.push(at.into_entry());
         return Ok(());
     }
     work.asked += 1;
@@ -816,10 +824,24 @@ fn read_folder(
     for &c in &served {
         read_folder_collection(client, cx, prep, out, work, &mut at, c)?;
     }
-    let shown = &at.shown;
+    close_folder(cx, prep, out, work, at, served.len())
+}
+
+/// Records a folder whose collections were read: as skipped when the API
+/// refused all `asked` of them, which is an error for a named folder of an
+/// export, and with its manifest entry otherwise.
+fn close_folder(
+    cx: &PullCx,
+    prep: &Prepared,
+    out: &mut PullOut,
+    work: &mut Working,
+    at: FolderRead,
+    asked: usize,
+) -> Result<()> {
+    let (name, shown) = (&at.folder.name, &at.shown);
     // A folder that was refused everything is skipped. A collection
     // the tenant does not serve at all is no refusal of the folder.
-    if !at.loud.is_empty() && at.unavailable.len() == served.len() {
+    if !at.loud.is_empty() && at.unavailable.len() == asked {
         if prep.named.contains(name) && !cx.lenient() {
             bail!(
                 "folder `{shown}` was named with --folder, but the API lists no \
@@ -838,12 +860,7 @@ fn read_folder(
         );
     }
     work.answered += 1;
-    out.entries.push(FolderEntry {
-        name: name.clone(),
-        dir: at.dir,
-        listed_as: folder.listed_as.clone(),
-        unavailable: at.unavailable,
-    });
+    out.entries.push(at.into_entry());
     Ok(())
 }
 
@@ -1178,13 +1195,11 @@ fn ensure_no_snippet_dropped(
     ensure_other_snippets_read(cx, out, work, wanted)
 }
 
-/// Fails when the previous snapshot holds a snippet as a custom one that
-/// the tenant now locks, which this export would leave out.
+/// Fails when the snapshot in --out holds a snippet as a custom one that
+/// the tenant now locks (its type changed, or it is shared from another
+/// tenant): it would lose its directory, and an export never drops exported
+/// config without a word.
 fn ensure_no_snippet_turned_locked(cx: &PullCx, shipped: Option<&snapshot::Shipped>) -> Result<()> {
-    // A snippet the snapshot in --out holds as a custom one that the
-    // tenant now locks (its type changed, or it is shared from another
-    // tenant) would lose its directory. An export never drops exported
-    // config without a word, so it stops.
     let held_before = cx
         .previous
         .filter(|_| !cx.lenient())
@@ -1210,20 +1225,17 @@ fn ensure_no_snippet_turned_locked(cx: &PullCx, shipped: Option<&snapshot::Shipp
 }
 
 /// Fails when a snippet that an earlier export read because `--snippet`
-/// named it is not read by this export and is still in the tenant's
-/// listing, and warns when the listing no longer holds it.
+/// named it (a predefined or read-only one that is attached to no folder is
+/// read for no other reason) is not read by this export and is still in the
+/// tenant's listing, and warns when the listing no longer holds it. Such a
+/// snippet would lose its directory, and an export never drops exported
+/// config without a word.
 fn ensure_named_snippets_read(
     cx: &PullCx,
     out: &mut PullOut,
     work: &Working,
     wanted: &BTreeSet<String>,
 ) -> Result<()> {
-    // A snippet that an earlier export read because `--snippet` named it
-    // (a predefined or read-only one that is attached to no folder is read
-    // for no other reason) and that this export does not read would lose
-    // its directory. An export never drops exported config without a word:
-    // it stops while the tenant still has the snippet, and warns when the
-    // tenant's listing no longer holds it.
     let named_before = cx.named_before();
     if let Some(p) = named_before {
         let held = |n: &&String| p.snippets.as_ref().is_some_and(|s| s.entry(n).is_some());
@@ -1324,36 +1336,65 @@ fn ensure_other_snippets_read(
     Ok(())
 }
 
+/// The snapshot directories of the snippets read so far.
+#[derive(Default)]
+struct SnippetDirs<'n> {
+    /// The snippet that took each directory name, by the name in lower case.
+    taken: BTreeMap<String, &'n str>,
+    /// How many snippets asked for a directory.
+    asked: usize,
+}
+
+impl<'n> SnippetDirs<'n> {
+    /// The directory of the snippet `name`, shown as `shown`. An export
+    /// fails on a name that gives no directory name, and on one whose
+    /// directory another snippet took.
+    fn take(&mut self, cx: &PullCx, name: &'n str, shown: &str) -> Result<String> {
+        let lenient = cx.lenient();
+        let index = self.asked;
+        self.asked += 1;
+        // Only an export writes directories. For a diff or an import the
+        // name is a key in memory, where `#` keeps it apart from the rest.
+        let dir = match lenient {
+            true => folders::dir_name(name).unwrap_or_else(|_| format!("#{index}")),
+            false => folders::dir_name(name)
+                .with_context(|| format!("directory name of snippet `{shown}`"))?,
+        };
+        let twin = self.taken.insert(dir.to_ascii_lowercase(), name);
+        if let (Some(other), false) = (twin, lenient) {
+            bail!(
+                "snippets `{}` and `{shown}` would share one snapshot directory on a file \
+                 system that ignores letter case, so they cannot be in one export; export \
+                 folders that do not have both attached with --folder",
+                text::printable(other)
+            );
+        }
+        Ok(dir)
+    }
+}
+
+/// One snippet while its collections are read.
+struct SnippetRead<'a> {
+    name: &'a str,
+    /// The snippet's name as a message shows it.
+    shown: String,
+}
+
 /// Reads every snippet collection of one snippet and records the snippet
 /// as exported, or as skipped when the API refuses one of its collections.
-/// `snippet_dirs` holds the directory names taken so far, in lower case.
 fn read_snippet<'n>(
     client: &mut ScmClient,
     cx: &PullCx,
     out: &mut PullOut,
     work: &mut Working,
-    snippet_dirs: &mut BTreeMap<String, &'n str>,
+    dirs: &mut SnippetDirs<'n>,
     name: &'n str,
-    index: usize,
 ) -> Result<()> {
-    let lenient = cx.lenient();
-    let shown = text::printable(name);
-    // Only an export writes directories. For a diff or an import the
-    // name is a key in memory, where `#` keeps it apart from the rest.
-    let dir = match lenient {
-        true => folders::dir_name(name).unwrap_or_else(|_| format!("#{index}")),
-        false => folders::dir_name(name)
-            .with_context(|| format!("directory name of snippet `{shown}`"))?,
+    let at = SnippetRead {
+        name,
+        shown: text::printable(name),
     };
-    let twin = snippet_dirs.insert(dir.to_ascii_lowercase(), name);
-    if let (Some(other), false) = (twin, lenient) {
-        bail!(
-            "snippets `{}` and `{shown}` would share one snapshot directory on a file \
-             system that ignores letter case, so they cannot be in one export; export \
-             folders that do not have both attached with --folder",
-            text::printable(other)
-        );
-    }
+    let dir = dirs.take(cx, name, &at.shown)?;
     let ahead: Vec<(&Collection, Container)> = cx
         .snippet_collections
         .iter()
@@ -1361,11 +1402,11 @@ fn read_snippet<'n>(
         .collect();
     client
         .prefetch_in(&ahead)
-        .with_context(|| format!("export snippet `{shown}`"))?;
+        .with_context(|| format!("export snippet `{}`", at.shown))?;
     let mut read: Vec<(&'static str, Vec<Value>)> = Vec::new();
     let mut refused = false;
     for c in &cx.snippet_collections {
-        match read_snippet_collection(client, cx, out, work, name, &shown, c)? {
+        match read_snippet_collection(client, cx, out, work, &at, c)? {
             Some(items) => read.push((c.name, items)),
             None => {
                 refused = true;
@@ -1398,80 +1439,103 @@ fn read_snippet_collection(
     cx: &PullCx,
     out: &mut PullOut,
     work: &mut Working,
-    name: &str,
-    shown: &str,
+    at: &SnippetRead,
     c: &'static Collection,
 ) -> Result<Option<Vec<Value>>> {
-    let (keep_secrets, descend) = (cx.keep_secrets, cx.descend());
+    let shown = &at.shown;
     eprint!("{} snippet {shown}/{} ... ", cx.verb(), c.name);
-    match client.list_in(c, Container::Snippet(name)) {
-        Ok(mut items) => {
-            // The listing also holds the predefined objects every
-            // snippet sees; the file holds what the snippet defines.
-            items.retain(|i| i.get("snippet").and_then(Value::as_str) == Some(name));
-            let devices = drop_device_items(&mut items).len();
-            out.ids.record(c.name, "", &items);
-            // An import hands a hash out as the placeholder, which
-            // is what the listing's mask becomes too, so it does
-            // not ask for one.
-            if keep_secrets && !descend {
-                read_secrets_by_id(client, c, &mut items, &mut work.secrets_read)
-                    .with_context(|| format!("export snippet `{shown}`"))?;
-            }
-            if keep_secrets {
-                for item in &mut items {
-                    snapshot::encode_listed_secrets(item, c.secrets);
-                }
-            }
-            if let Some(keys) = work.keys_read.as_mut() {
-                keys.read(client, c, &mut items, &|_| false)
-                    .with_context(|| format!("export snippet `{shown}`"))?;
-            }
-            let items = snapshot::canonicalize_keeping(items, c, keep_secrets);
-            eprintln!("{}", items.len());
-            let place = format!("snippet {shown}");
-            if let Some(w) = device_warning(&place, c.name, devices) {
-                warn(&mut out.warnings, w);
-            }
-            if c.warns_without_content() {
-                let of_snippet = format!(" of snippet `{shown}`");
-                let other_schema = |i: &Value| i.get("policy_type") == Some(&"Internet".into());
-                let warning =
-                    content_warning(c, &of_snippet, &items, cx.purpose_noun(), &other_schema);
-                if let Some(w) = warning {
-                    warn(&mut out.warnings, w);
-                }
-            }
-            Ok(Some(items))
-        }
-        Err(e @ ClientError::SnippetUnavailable { .. }) => {
-            eprintln!("not available");
-            // A refused snippet is skipped as a whole, so every
-            // file the previous snapshot holds of it would go,
-            // whichever collection the API refuses.
-            let was_held = cx
-                .previous
-                .and_then(|p| p.snippets.as_ref())
-                .is_some_and(|s| s.entry(name).is_some());
-            if was_held {
-                return Err(e).with_context(|| {
-                    format!(
-                        "the snapshot in --out holds snippet `{shown}`, and the API \
-                         does not list its {} now; the export stops and the previous \
-                         snapshot is unchanged (export to another directory if the \
-                         tenant no longer serves them)",
-                        c.name
-                    )
-                });
-            }
-            eprintln!("warning: {e}");
-            Ok(None)
-        }
+    match client.list_in(c, Container::Snippet(at.name)) {
+        Ok(items) => keep_snippet_items(client, cx, out, work, at, c, items).map(Some),
+        Err(e @ ClientError::SnippetUnavailable { .. }) => snippet_refusal(cx, at, c, e),
         Err(e) => {
             eprintln!("failed");
             Err(e).with_context(|| format!("export snippet `{shown}`"))
         }
     }
+}
+
+/// Turns the listed items of one collection of a snippet into the items of
+/// its file, with ids recorded and the secrets and keys read where the pull
+/// keeps them, and prints the count and the warnings.
+fn keep_snippet_items(
+    client: &mut ScmClient,
+    cx: &PullCx,
+    out: &mut PullOut,
+    work: &mut Working,
+    at: &SnippetRead,
+    c: &'static Collection,
+    mut items: Vec<Value>,
+) -> Result<Vec<Value>> {
+    let (name, shown) = (at.name, &at.shown);
+    let (keep_secrets, descend) = (cx.keep_secrets, cx.descend());
+    // The listing also holds the predefined objects every
+    // snippet sees; the file holds what the snippet defines.
+    items.retain(|i| i.get("snippet").and_then(Value::as_str) == Some(name));
+    let devices = drop_device_items(&mut items).len();
+    out.ids.record(c.name, "", &items);
+    // An import hands a hash out as the placeholder, which
+    // is what the listing's mask becomes too, so it does
+    // not ask for one.
+    if keep_secrets && !descend {
+        read_secrets_by_id(client, c, &mut items, &mut work.secrets_read)
+            .with_context(|| format!("export snippet `{shown}`"))?;
+    }
+    if keep_secrets {
+        for item in &mut items {
+            snapshot::encode_listed_secrets(item, c.secrets);
+        }
+    }
+    if let Some(keys) = work.keys_read.as_mut() {
+        keys.read(client, c, &mut items, &|_| false)
+            .with_context(|| format!("export snippet `{shown}`"))?;
+    }
+    let items = snapshot::canonicalize_keeping(items, c, keep_secrets);
+    eprintln!("{}", items.len());
+    let place = format!("snippet {shown}");
+    if let Some(w) = device_warning(&place, c.name, devices) {
+        warn(&mut out.warnings, w);
+    }
+    if c.warns_without_content() {
+        let of_snippet = format!(" of snippet `{shown}`");
+        let other_schema = |i: &Value| i.get("policy_type") == Some(&"Internet".into());
+        let warning = content_warning(c, &of_snippet, &items, cx.purpose_noun(), &other_schema);
+        if let Some(w) = warning {
+            warn(&mut out.warnings, w);
+        }
+    }
+    Ok(items)
+}
+
+/// Handles the API's refusal of one collection for a snippet: `None`, with
+/// a warning, or the end of the export when the previous snapshot holds
+/// the snippet.
+fn snippet_refusal(
+    cx: &PullCx,
+    at: &SnippetRead,
+    c: &'static Collection,
+    e: ClientError,
+) -> Result<Option<Vec<Value>>> {
+    eprintln!("not available");
+    // A refused snippet is skipped as a whole, so every
+    // file the previous snapshot holds of it would go,
+    // whichever collection the API refuses.
+    let was_held = cx
+        .previous
+        .and_then(|p| p.snippets.as_ref())
+        .is_some_and(|s| s.entry(at.name).is_some());
+    if was_held {
+        return Err(e).with_context(|| {
+            format!(
+                "the snapshot in --out holds snippet `{}`, and the API \
+                 does not list its {} now; the export stops and the previous \
+                 snapshot is unchanged (export to another directory if the \
+                 tenant no longer serves them)",
+                at.shown, c.name
+            )
+        });
+    }
+    eprintln!("warning: {e}");
+    Ok(None)
 }
 
 /// What a pull reads of the tenant level.
@@ -1507,18 +1571,16 @@ fn read_tenant_level(
     scope: TenantScope,
 ) -> Result<Option<Vec<snapshot::TenantEntry>>> {
     let read_tenant = matches!(scope, TenantScope::Apis);
-    // Tenant-level config belongs to no folder, so a pull that is limited
-    // to some folders leaves it out.
-    // Which products the tenant has, from its subscription. A failure says
-    // nothing about any product, so every API is asked then.
     if !read_tenant && !cx.named_apis.is_empty() {
         eprintln!(
             "note: --tenant-api has no effect here: this pull reads no tenant-level config (it is \
              limited with --folder, --snippet, or --collection)"
         );
     }
-    // Named APIs are read whatever the subscription says, so it is read only
-    // when no API is named.
+    // Which products the tenant has, from its subscription. A failure says
+    // nothing about any product, so every API is asked then. Named APIs are
+    // read whatever the subscription says, so it is read only when no API is
+    // named.
     let licensed = match read_tenant && cx.named_apis.is_empty() {
         false => None,
         true => match client.licensed_apps() {
@@ -1559,18 +1621,21 @@ fn record_read_collections(out: &mut PullOut, tenant: Option<&[snapshot::TenantE
     }
 }
 
-/// For an export, takes the collections the tenant does not serve out of
-/// what a snippet directory holds, and fails when the previous snapshot
-/// holds a snippet file of one of them.
-fn ensure_unserved_not_held(client: &ScmClient, cx: &PullCx, out: &mut PullOut) -> Result<()> {
-    // A snippet reads as holding none of a collection the tenant does not
-    // serve, so what the snapshot in `--out` holds of it there would go
-    // without a word.
-    let exporting = cx.exporting();
-    for name in client.unserved().into_iter().filter(|_| exporting) {
-        // A snapshot says of a snippet what it says of a folder: that the
-        // collection was not available, and never that there is none.
-        out.snippets.collections.retain(|held| held != name);
+/// Takes the collections the tenant does not serve out of what a snippet
+/// directory holds. A snapshot says of a snippet what it says of a folder:
+/// that the collection was not available, and never that there is none.
+fn forget_unserved(out: &mut PullOut, unserved: &BTreeSet<&'static str>) {
+    out.snippets
+        .collections
+        .retain(|held| !unserved.contains(held.as_str()));
+}
+
+/// Fails when the previous snapshot holds a snippet file of a collection
+/// the tenant does not serve. A snippet reads as holding none of such a
+/// collection, so what the snapshot in `--out` holds of it there would go
+/// without a word.
+fn ensure_unserved_not_held(cx: &PullCx, unserved: &BTreeSet<&'static str>) -> Result<()> {
+    for name in unserved {
         let file = format!("/{name}.yaml");
         let held = cx
             .previous
@@ -1619,14 +1684,16 @@ pub fn pull(
         );
     }
     let Selection { selected, named } = select_folders(&cx, &found)?;
-    let (definitions, named_snippets) = list_named_snippets(client, &cx)?;
+    let NamedSnippets {
+        definitions,
+        names: named_snippets,
+    } = list_named_snippets(client, &cx)?;
     let filter = filter_of(&cx, &selected);
     ensure_not_narrowed(&cx, &found, &filter)?;
     let dirs = folders::dir_names(selected.iter().map(|f| f.name.as_str()))?;
     list_setup_ahead(client, &cx, &mut work, &listing)?;
     let locked = locked_snippets(client, &cx, &work, definitions.as_deref())?;
     let prep = Prepared::of(&found, named, locked);
-    debug_assert_eq!(prep.unwritten(&cx).is_some(), cx.records_left_out());
     for (folder, dir) in selected.iter().zip(dirs) {
         read_folder(client, &cx, &prep, &mut out, &mut work, folder, dir)?;
     }
@@ -1642,17 +1709,9 @@ pub fn pull(
     let shipped = shipped.as_ref();
     let to_read = snippets_to_read(&cx, &out, &mut work, &tree, &named_snippets, shipped);
     ensure_no_snippet_dropped(&cx, &mut out, &work, shipped, &to_read)?;
-    let mut snippet_dirs: BTreeMap<String, &str> = BTreeMap::new();
-    for (index, name) in to_read.iter().enumerate() {
-        read_snippet(
-            client,
-            &cx,
-            &mut out,
-            &mut work,
-            &mut snippet_dirs,
-            name,
-            index,
-        )?;
+    let mut snippet_dirs = SnippetDirs::default();
+    for name in &to_read {
+        read_snippet(client, &cx, &mut out, &mut work, &mut snippet_dirs, name)?;
     }
     let scope = TenantScope::of(&cx, definitions);
     let tenant = read_tenant_level(client, &cx, &mut out, &mut work, scope)?;
@@ -1664,7 +1723,10 @@ pub fn pull(
             warn(&mut out.warnings, w);
         }
     }
-    ensure_unserved_not_held(client, &cx, &mut out)?;
     let unserved = client.unserved();
+    if cx.exporting() {
+        ensure_unserved_not_held(&cx, &unserved)?;
+        forget_unserved(&mut out, &unserved);
+    }
     Ok(out.into_pulled(&cx, unserved, filter, tenant, tree, locked_snippets))
 }
