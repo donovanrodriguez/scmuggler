@@ -1325,6 +1325,164 @@ fn read_snippet_collection(
     }
 }
 
+/// Reads the tenant level: every tenant-level API when this pull reads
+/// them, or the definitions of the named snippets alone, or nothing. The
+/// subscription is read first, when no API is named, to leave out the
+/// products the tenant does not have.
+fn read_tenant_level(
+    client: &mut ScmClient,
+    cx: &PullCx,
+    out: &mut PullOut,
+    read_tenant: bool,
+    record_left_out: bool,
+    definitions: Option<Vec<Value>>,
+) -> Result<Option<Vec<snapshot::TenantEntry>>> {
+    // Tenant-level config belongs to no folder, so a pull that is limited
+    // to some folders leaves it out.
+    // Which products the tenant has, from its subscription. A failure says
+    // nothing about any product, so every API is asked then.
+    if !read_tenant && !cx.named_apis.is_empty() {
+        eprintln!(
+            "note: --tenant-api has no effect here: this pull reads no tenant-level config (it is \
+             limited with --folder, --snippet, or --collection)"
+        );
+    }
+    // Named APIs are read whatever the subscription says, so it is read only
+    // when no API is named.
+    let licensed = match read_tenant && cx.named_apis.is_empty() {
+        false => None,
+        true => match client.licensed_apps() {
+            Ok(apps) => Some(apps),
+            Err(e) => {
+                eprintln!(
+                    "note: the subscription's list of products could not be read ({e}); every \
+                     tenant-level API is asked"
+                );
+                None
+            }
+        },
+    };
+    Ok(match (read_tenant, definitions) {
+        (true, _) => Some(pull_tenant(
+            client,
+            cx,
+            out,
+            licensed.as_ref(),
+            record_left_out,
+        )?),
+        // The definitions of the named snippets, and nothing else of the
+        // tenant level.
+        (false, Some(raw)) => Some(vec![named_definitions(
+            raw,
+            &cx.wanted.only_snippets,
+            cx.tsg_id,
+            &mut out.files,
+            &mut out.ids,
+        )?]),
+        (false, None) => None,
+    })
+}
+
+/// Gives every tenant-level collection that was read an entry in the
+/// left-out keys, for an export without predefined content.
+fn record_read_collections(out: &mut PullOut, tenant: Option<&[snapshot::TenantEntry]>) {
+    // Every collection an export without predefined content read gets an
+    // entry, also an empty one: a snapshot that records nothing for a
+    // collection is read as one that does not say what it left out.
+    for entry in tenant.iter().copied().flatten().filter(|t| t.has_dir()) {
+        let keys = out.left_out.entry(entry.api.clone()).or_default();
+        for c in entry.collections.iter().filter(|c| entry.holds(c)) {
+            keys.entry(c.clone()).or_default();
+        }
+    }
+}
+
+/// For an export, takes the collections the tenant does not serve out of
+/// what a snippet directory holds, and fails when the previous snapshot
+/// holds a snippet file of one of them.
+fn ensure_unserved_not_held(client: &ScmClient, cx: &PullCx, out: &mut PullOut) -> Result<()> {
+    // A snippet reads as holding none of a collection the tenant does not
+    // serve, so what the snapshot in `--out` holds of it there would go
+    // without a word.
+    let exporting = cx.exporting;
+    for name in client.unserved().into_iter().filter(|_| exporting) {
+        // A snapshot says of a snippet what it says of a folder: that the
+        // collection was not available, and never that there is none.
+        out.snippets.collections.retain(|held| held != name);
+        let file = format!("/{name}.yaml");
+        let held = cx
+            .previous
+            .and_then(|p| p.files.as_ref())
+            .into_iter()
+            .flatten()
+            .find(|f| f.starts_with("snippets/") && f.ends_with(&file));
+        if let Some(held) = held {
+            bail!(
+                "the snapshot in --out holds {}, and the tenant does not serve {name} now \
+                 (its path answers HTTP 404); the export stops and the previous snapshot is \
+                 unchanged (export to another directory if the tenant no longer serves it)",
+                text::printable(held)
+            );
+        }
+    }
+    Ok(())
+}
+
+impl PullOut {
+    /// Builds the manifest and the `Pulled` from what was read. `unserved`
+    /// holds the collections the tenant does not serve, `filter` the folders
+    /// an export was limited to, and `locked_snippets` the snippets that
+    /// were left out as predefined content.
+    fn into_pulled(
+        self,
+        cx: &PullCx,
+        unserved: BTreeSet<&'static str>,
+        filter: Vec<String>,
+        tenant: Option<Vec<snapshot::TenantEntry>>,
+        tree: folders::Tree,
+        locked_snippets: Option<Vec<String>>,
+    ) -> Pulled {
+        let out = self;
+        let names = |ordered_only: bool| -> Vec<String> {
+            cx.collections
+                .iter()
+                .filter(|c| c.ordered || !ordered_only)
+                .map(|c| c.name.to_string())
+                .collect()
+        };
+        Pulled {
+            manifest: Manifest {
+                tsg_id: cx.tsg_id.to_string(),
+                exported_at: rfc3339_utc(unix_now()),
+                tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                folders: out.entries,
+                skipped_folders: out.skipped_folders,
+                filter,
+                ordered_collections: names(true),
+                collections: names(false),
+                before_discovery: false,
+                snippets: cx.with_snippets.then_some(out.snippets),
+                tenant,
+                converted_from: None,
+                snippet_filter: cx.wanted.only_snippets.clone(),
+                without_predefined: locked_snippets,
+                secrets_kept: cx.keep_secrets,
+                tenant_secrets: cx.keep_secrets,
+                files: None,
+            },
+            files: out.files,
+            ids: out.ids,
+            tree,
+            warnings: out.warnings,
+            tenant_warnings: out.tenant_warnings,
+            refused_parents: out.refused_parents,
+            unserved,
+            left_out: out.left_out,
+            device_scoped: out.device_scoped,
+        }
+    }
+}
+
 /// Lists the tenant's folders and every wanted collection for each selected
 /// one, canonicalized, then the same collections for every snippet the pull
 /// covers, as far as a snippet has them (`client::snippet_collections`):
@@ -1343,11 +1501,7 @@ pub fn pull(
 ) -> Result<Pulled> {
     let cx = PullCx::new(client, tsg_id, only, wanted, &purpose);
     let mut out = PullOut::new(&cx, &purpose)?;
-    let collections = cx.collections;
-    let keep_secrets = cx.keep_secrets;
-    let with_snippets = cx.with_snippets;
-    let previous = cx.previous;
-    ensure_predefined_kept(previous, wanted)?;
+    ensure_predefined_kept(cx.previous, wanted)?;
     let listing = client.list_folders().context("list the tenant's folders")?;
     let found = folders::discover(&listing)?;
     for kind in &found.unknown_types {
@@ -1383,127 +1537,24 @@ pub fn pull(
     for (index, name) in to_read.iter().enumerate() {
         read_snippet(client, &cx, &mut out, &mut snippet_dirs, name, index)?;
     }
-    let only_snippets = &wanted.only_snippets;
-    let read_tenant = prep.read_tenant;
-    let unwritten = prep.unwritten(&cx);
-    // Tenant-level config belongs to no folder, so a pull that is limited
-    // to some folders leaves it out.
-    // Which products the tenant has, from its subscription. A failure says
-    // nothing about any product, so every API is asked then.
-    if !read_tenant && !cx.named_apis.is_empty() {
-        eprintln!(
-            "note: --tenant-api has no effect here: this pull reads no tenant-level config (it is \
-             limited with --folder, --snippet, or --collection)"
-        );
-    }
-    // Named APIs are read whatever the subscription says, so it is read only
-    // when no API is named.
-    let licensed = match read_tenant && cx.named_apis.is_empty() {
-        false => None,
-        true => match client.licensed_apps() {
-            Ok(apps) => Some(apps),
-            Err(e) => {
-                eprintln!(
-                    "note: the subscription's list of products could not be read ({e}); every \
-                     tenant-level API is asked"
-                );
-                None
-            }
-        },
-    };
-    let tenant = match (read_tenant, definitions) {
-        (true, _) => Some(pull_tenant(
-            client,
-            &cx,
-            &mut out,
-            licensed.as_ref(),
-            unwritten.is_some(),
-        )?),
-        // The definitions of the named snippets, and nothing else of the
-        // tenant level.
-        (false, Some(raw)) => Some(vec![named_definitions(
-            raw,
-            only_snippets,
-            tsg_id,
-            &mut out.files,
-            &mut out.ids,
-        )?]),
-        (false, None) => None,
-    };
-    let names = |ordered_only: bool| -> Vec<String> {
-        collections
-            .iter()
-            .filter(|c| c.ordered || !ordered_only)
-            .map(|c| c.name.to_string())
-            .collect()
-    };
-    // Every collection an export without predefined content read gets an
-    // entry, also an empty one: a snapshot that records nothing for a
-    // collection is read as one that does not say what it left out.
-    if unwritten.is_some() {
-        for entry in tenant.iter().flatten().filter(|t| t.has_dir()) {
-            let keys = out.left_out.entry(entry.api.clone()).or_default();
-            for c in entry.collections.iter().filter(|c| entry.holds(c)) {
-                keys.entry(c.clone()).or_default();
-            }
-        }
+    let unwritten = prep.unwritten(&cx).is_some();
+    let tenant = read_tenant_level(
+        client,
+        &cx,
+        &mut out,
+        prep.read_tenant,
+        unwritten,
+        definitions,
+    )?;
+    if unwritten {
+        record_read_collections(&mut out, tenant.as_deref());
     }
     if let Some(keys) = &out.keys_read {
         for w in keys.warnings() {
             warn(&mut out.warnings, w);
         }
     }
-    // A snippet reads as holding none of a collection the tenant does not
-    // serve, so what the snapshot in `--out` holds of it there would go
-    // without a word.
-    let exporting = cx.exporting;
-    for name in client.unserved().into_iter().filter(|_| exporting) {
-        // A snapshot says of a snippet what it says of a folder: that the
-        // collection was not available, and never that there is none.
-        out.snippets.collections.retain(|held| held != name);
-        let file = format!("/{name}.yaml");
-        let held = previous
-            .and_then(|p| p.files.as_ref())
-            .into_iter()
-            .flatten()
-            .find(|f| f.starts_with("snippets/") && f.ends_with(&file));
-        if let Some(held) = held {
-            bail!(
-                "the snapshot in --out holds {}, and the tenant does not serve {name} now \
-                 (its path answers HTTP 404); the export stops and the previous snapshot is \
-                 unchanged (export to another directory if the tenant no longer serves it)",
-                text::printable(held)
-            );
-        }
-    }
-    Ok(Pulled {
-        manifest: Manifest {
-            tsg_id: tsg_id.to_string(),
-            exported_at: rfc3339_utc(unix_now()),
-            tool_version: env!("CARGO_PKG_VERSION").to_string(),
-            folders: out.entries,
-            skipped_folders: out.skipped_folders,
-            filter,
-            ordered_collections: names(true),
-            collections: names(false),
-            before_discovery: false,
-            snippets: with_snippets.then_some(out.snippets),
-            tenant,
-            converted_from: None,
-            snippet_filter: only_snippets.clone(),
-            without_predefined: prep.locked_snippets,
-            secrets_kept: keep_secrets,
-            tenant_secrets: keep_secrets,
-            files: None,
-        },
-        files: out.files,
-        ids: out.ids,
-        tree,
-        warnings: out.warnings,
-        tenant_warnings: out.tenant_warnings,
-        refused_parents: out.refused_parents,
-        unserved: client.unserved(),
-        left_out: out.left_out,
-        device_scoped: out.device_scoped,
-    })
+    ensure_unserved_not_held(client, &cx, &mut out)?;
+    let unserved = client.unserved();
+    Ok(out.into_pulled(&cx, unserved, filter, tenant, tree, prep.locked_snippets))
 }
