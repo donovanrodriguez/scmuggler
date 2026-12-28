@@ -16290,6 +16290,16 @@ mod item_20 {
 
     impl Side {
         fn build(&self, shown: &str, tsg: &str) -> (Snapshot, IdMap) {
+            self.build_with(shown, tsg, |_| ())
+        }
+
+        /// As `build`, with a last change to the manifest.
+        fn build_with(
+            &self,
+            shown: &str,
+            tsg: &str,
+            tweak: impl Fn(&mut Manifest),
+        ) -> (Snapshot, IdMap) {
             let names: Vec<&str> = match self.no_folders {
                 true => Vec::new(),
                 false => self.folders.iter().map(|(n, _)| *n).collect(),
@@ -16300,6 +16310,7 @@ mod item_20 {
                 let entry = m.folders.iter_mut().find(|e| e.name == *folder);
                 entry.unwrap().unavailable.push(collection.to_string());
             }
+            tweak(&mut m);
             let extra = |c: &&Collection| self.on_request.contains(&c.name);
             let extra: Vec<&Collection> = client::all_collections().filter(extra).collect();
             m.collections
@@ -18665,6 +18676,69 @@ mod item_20 {
     /// Review of the split of `plan_pass` into phases (2026-12-28): the
     /// seams around the snippets and the tenant-level plan that the
     /// mutation pass found without a test.
+    /// Review of the planner split of 2026-12-28 (second round).
+    mod revplan2 {
+        use super::*;
+
+        /// The notes about tenant data that was not read come in one
+        /// order: the folders of bound collections, the refused folders,
+        /// the collections that were not listed, the refused snippets, the
+        /// unread folders a snippet with a delete is attached to, the
+        /// snippets outside the selection, and the predefined snippets.
+        #[test]
+        fn revplan2_the_notes_about_unread_data_keep_their_order() {
+            let tag = |n: u32, name: &str| json!({"id": (id(n)), "name": name, "snippet": "mine", "color": "Red"});
+            let mut live = base();
+            live.definitions = Some(vec![custom(50, "mine")]);
+            live.limited_to = vec!["mine"];
+            live.snippets = vec![("mine", vec![("tags", vec![tag(1, "kept"), tag(2, "gone")])])];
+            live.attached = vec![
+                ("All", vec!["mine", "theirs", "pre", "refused"]),
+                ("Away", vec!["mine"]),
+            ];
+            live.skipped = vec!["refused"];
+            live.unavailable = vec![("Shared", "security-rules")];
+            let mut snap = base();
+            snap.definitions = Some(vec![custom(50, "mine")]);
+            snap.limited_to = vec!["mine"];
+            snap.no_folders = true;
+            snap.snippets = vec![("mine", vec![("tags", vec![tag(1, "kept")])])];
+            let (tenant, ids) = live.build_with("tenant:lab", "tsg-lab", |m| {
+                m.skipped_folders = vec!["Dark".to_string()];
+                m.without_predefined = Some(vec!["pre".to_string()]);
+            });
+            let (wanted, _) = snap.build("snap", "tsg-src");
+            let tree =
+                Tree::from_pairs(&[("All", ""), ("Shared", "All"), ("Mobile Users", "Shared")]);
+            let plan = plan(&tenant, &wanted, &ids, &tree).unwrap();
+            assert_eq!(lines(&plan), ["delete snippet mine/tags/gone"]);
+            let starts: Vec<String> = plan
+                .notes
+                .iter()
+                .map(|n| n.chars().take(60).collect())
+                .collect();
+            let wanted_starts = [
+                "Mobile Users: tenant:lab was not read for this folder, which",
+                "Dark: tenant:lab refused every request for this folder, so r",
+                "Shared/security-rules: tenant:lab did not list it, so refere",
+                "snippet refused: tenant:lab did not list it, so references f",
+                "Away: tenant:lab did not read this folder, which has snippet",
+                "snippets pre, theirs: tenant:lab was read only for the snipp",
+                "predefined snippets pre: tenant:lab was read without what SC",
+            ];
+            let at: Vec<Option<usize>> = wanted_starts
+                .iter()
+                .map(|w| starts.iter().position(|s| s == w))
+                .collect();
+            assert!(at.iter().all(Option::is_some), "{:#?}", plan.notes);
+            assert!(
+                at.windows(2).all(|w| w[0] < w[1]),
+                "{at:?} {:#?}",
+                plan.notes
+            );
+        }
+    }
+
     mod revplan {
         use super::*;
 
@@ -32329,5 +32403,270 @@ mod revten {
                  adns/edls/example-edl, which the plan leaves in place",
             ],
         );
+    }
+}
+
+/// Review of the planner split of 2026-12-28 (second round): what the
+/// tests did not hold in place at the new seams.
+mod revplan2 {
+    use super::*;
+
+    const F: &str = "Branch";
+
+    fn router(n: u32, name: &str, next: &str) -> Value {
+        json!({"id": (id(n)), "name": name, "folder": F,
+               "routing_table": {"ip": {"static_route": [
+                   {"name": "plain", "destination": "10.0.0.0/8",
+                    "nexthop": {"ip_address": "192.0.2.1"}},
+                   {"name": "hop", "destination": "10.0.0.0/8",
+                    "nexthop": {"next_vr": next}}]}}})
+    }
+
+    /// The moves are sent before the update that takes a loop of deletes
+    /// apart, and that update before the deletes.
+    #[test]
+    fn revplan2_the_moves_come_before_the_update_that_frees_a_delete() {
+        let pair = vec![router(1, "a", "b"), router(2, "b", "a")];
+        let tenant = live(
+            &[F],
+            vec![
+                (F, "virtual-routers", pair),
+                (
+                    F,
+                    "security-rules",
+                    vec![rule(11, "r1", F), rule(12, "r2", F)],
+                ),
+            ],
+        );
+        let wanted = snap(
+            &[F],
+            vec![(
+                F,
+                "security-rules",
+                vec![rule(12, "r2", F), rule(11, "r1", F)],
+            )],
+        );
+        let plan = planned(&tenant, &wanted);
+        let lines = brief(&plan);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines[0].starts_with("move Branch/security-rules/"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[1..],
+            [
+                "update Branch/virtual-routers/a",
+                "delete Branch/virtual-routers/b",
+                "delete Branch/virtual-routers/a",
+            ]
+        );
+    }
+
+    /// Only the create of a rule is one half of a change of rulebase. An
+    /// update of a rule that names an object the tenant will not have is
+    /// held back like any other write, with the note of such a write,
+    /// also when the plan deletes a rule of that name in the other
+    /// rulebase. That delete is then left out by the last check of the
+    /// pass, which sees a delete without its create and gives its own
+    /// reason; the reason of a refused create belongs to a create.
+    #[test]
+    fn revplan2_an_update_next_to_a_delete_in_the_other_rulebase_is_no_rulebase_change() {
+        let mut web = address(1, "web", "Shared", "10.0.0.1/32");
+        web.as_object_mut()
+            .unwrap()
+            .insert("snippet".to_string(), Value::from("extra"));
+        let named = with_field(rule(2, "r", "Shared"), "source", strings(&["web"]));
+        let tenant = live(
+            &["Shared"],
+            vec![
+                ("Shared", "security-rules", vec![rule(2, "r", "Shared")]),
+                (
+                    "Shared",
+                    "security-rules-post",
+                    vec![rule(3, "r", "Shared")],
+                ),
+            ],
+        );
+        let wanted = snap(
+            &["Shared"],
+            vec![
+                ("Shared", "addresses", vec![web]),
+                ("Shared", "security-rules", vec![named]),
+            ],
+        );
+        let plan = planned(&tenant, &wanted);
+        assert!(plan.ops.is_empty(), "{:#?}", brief(&plan));
+        assert_eq!(plan.notes.len(), 3, "{:#?}", plan.notes);
+        assert_eq!(
+            plan.notes[1],
+            "Shared/security-rules/r: its `source` names `web`, which this plan does not create \
+             (the snapshot's object of that name is not written by this plan); the API refuses \
+             a write that names an object the tenant does not have, so this update is not \
+             planned either"
+        );
+        assert!(
+            plan.notes[2].starts_with(
+                "Shared/security-rules/r: the tenant holds this rule in security-rules-post"
+            ) && plan.notes[2].contains("the snapshot's rule cannot be created as it is")
+                && !plan.notes[2].contains("the create names an object")
+                && plan.notes[2].ends_with("Neither the delete nor the create is planned"),
+            "{:#?}",
+            plan.notes
+        );
+    }
+
+    /// An object of `All` whose copies differ in two folders below it,
+    /// while the listing of `All` itself does not, gets one note and not
+    /// one per folder that lists the copy.
+    #[test]
+    fn revplan2_a_copy_that_differs_in_two_lower_folders_is_noted_once() {
+        let home = address(1, "web", "All", "10.0.0.1/32");
+        let other = address(1, "web", "All", "10.0.0.2/32");
+        let tenant = live(
+            &["All", "Mid", "Leaf"],
+            vec![
+                ("All", "addresses", vec![home.clone()]),
+                ("Mid", "addresses", vec![home.clone()]),
+                ("Leaf", "addresses", vec![home.clone()]),
+            ],
+        );
+        let wanted = snap(
+            &["All", "Mid", "Leaf"],
+            vec![
+                ("All", "addresses", vec![home]),
+                ("Mid", "addresses", vec![other.clone()]),
+                ("Leaf", "addresses", vec![other]),
+            ],
+        );
+        let plan = planned(&tenant, &wanted);
+        assert!(plan.ops.is_empty(), "{:#?}", brief(&plan));
+        assert_eq!(
+            plan.notes,
+            [
+                "addresses/web (folder All): the listing of a folder below All differs between \
+              the tenant and snap, but the listing of All itself does not; not planned"
+            ]
+        );
+    }
+
+    /// A collection that neither side holds says nothing about a name: a
+    /// rule that names an application group the plan does not write is
+    /// held back although neither side read `applications`, which the
+    /// field can name too.
+    #[test]
+    fn revplan2_a_collection_neither_side_holds_does_not_hide_a_missing_name() {
+        let f = "Shared";
+        let without_applications = |tsg: &str| {
+            let mut m = manifest(tsg, &[f]);
+            m.collections.retain(|c| c != "applications");
+            m
+        };
+        let named = with_field(rule(1, "r", f), "application", strings(&["grp"]));
+        let grp = json!({"name": "grp", "folder": f, "snippet": "x", "members": ["ssl"]});
+        let tenant = side_with("tenant:lab", without_applications("tsg-lab"), Vec::new());
+        let wanted = side_with(
+            "snap",
+            without_applications("tsg-src"),
+            vec![
+                (f, "security-rules", vec![named]),
+                (f, "application-groups", vec![grp]),
+            ],
+        )
+        .0;
+        let plan = planned(&tenant, &wanted);
+        assert!(plan.ops.is_empty(), "{:#?}", brief(&plan));
+        assert!(
+            plan.notes.iter().any(|n| n.starts_with(
+                "Shared/security-rules/r: its `application` names `grp`, which this plan does \
+                 not create"
+            )),
+            "{:#?}",
+            plan.notes
+        );
+    }
+
+    fn provided_rule(name: &str, locked: bool, snippet: Option<&str>) -> Item {
+        let mut by = json!({"name": name, "folder": "All", "action": "allow"});
+        if let Some(snippet) = snippet {
+            by.as_object_mut()
+                .unwrap()
+                .insert("snippet".to_string(), Value::from(snippet));
+        }
+        Item::Provided {
+            place: diff::Place {
+                folder: F.to_string(),
+                collection: "security-rules",
+                scope: diff::Scope::Folder,
+            },
+            key: diff::Key {
+                object: ObjectKey {
+                    name: Some(name.to_string()),
+                    folder: F.to_string(),
+                    snippet: None,
+                },
+                content: None,
+                marker: false,
+            },
+            value: json!({"name": name, "folder": F, "action": "allow"}),
+            by,
+            by_collection: "security-rules",
+            side: Which::B,
+            same: true,
+            locked,
+            named_by: Vec::new(),
+            also: Vec::new(),
+            names_other: None,
+        }
+    }
+
+    /// The notes for rules the tenant already holds with the same
+    /// content, by where the rule is: in a folder above (quiet), in a
+    /// snippet (quiet), in a predefined or read-only snippet (shown), and
+    /// the case the comparison never makes, a locked provider without a
+    /// snippet, which gets the text about a shared name as it always did.
+    #[test]
+    fn revplan2_each_kind_of_provided_rule_keeps_its_text_and_its_flag() {
+        let report = diff::Report {
+            a: ("tenant:lab".to_string(), "tsg-lab".to_string()),
+            b: ("snap".to_string(), "tsg-src".to_string()),
+            items: vec![
+                provided_rule("above", false, None),
+                provided_rule("snip", false, Some("s")),
+                provided_rule("shipped", true, Some("s")),
+                provided_rule("odd", true, None),
+            ],
+            warnings: Vec::new(),
+        };
+        let notes = provided_notes(&report, "snap", Inherited::Hold);
+        let found: Vec<(bool, bool, bool, bool, bool)> = notes
+            .iter()
+            .map(|(text, quiet)| {
+                (
+                    *quiet,
+                    text.contains("that a folder above already holds"),
+                    text.contains("that a snippet attached to this folder"),
+                    text.contains("is predefined or read-only"),
+                    text.contains("whose name the tenant lists in this folder in security-rules"),
+                )
+            })
+            .collect();
+        // Kinds 10, 13, 20, and 23, in that order.
+        assert_eq!(
+            found,
+            [
+                (true, false, true, false, false),
+                (false, false, true, true, false),
+                (true, true, false, false, false),
+                (false, false, false, false, true),
+            ],
+            "{notes:#?}"
+        );
+        let names: Vec<bool> = ["`snip`", "`shipped`", "`above`", "`odd`"]
+            .iter()
+            .zip(&notes)
+            .map(|(name, (text, _))| text.contains(name))
+            .collect();
+        assert_eq!(names, [true; 4], "{notes:#?}");
     }
 }

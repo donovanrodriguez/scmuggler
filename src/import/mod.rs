@@ -34,14 +34,13 @@ use crate::client::{
     self, Address, ClientError, Collection, Container, FolderIn, MoveTo, Reference, ScmClient,
     WriteOutcome,
 };
-use crate::diff::{self, Item, Snapshot};
+use crate::diff::{self, Snapshot};
 use crate::error::{bail, Context, Result};
 use crate::export::{self, Purpose};
-use crate::folders::Tree;
-use crate::json::{self, Value};
+use crate::json::Value;
 use crate::linediff;
 use crate::scope::{self, Effect, TenantApi, TenantCollection};
-use crate::snapshot::{self, IdMap, Manifest, ObjectKey};
+use crate::snapshot::{self, Manifest, ObjectKey};
 use crate::text::printable;
 use crate::yaml;
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,7 +51,13 @@ use std::path::Path;
 #[cfg(test)]
 use crate::client::Writes;
 #[cfg(test)]
-use crate::diff::Which;
+use crate::diff::{Item, Which};
+#[cfg(test)]
+use crate::folders::Tree;
+#[cfg(test)]
+use crate::json;
+#[cfg(test)]
+use crate::snapshot::IdMap;
 
 /// Unchanged lines printed around each change of an update.
 const CONTEXT_LINES: usize = 2;
