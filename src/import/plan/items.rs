@@ -1710,7 +1710,7 @@ pub(super) fn comparable(c: &Collection, value: &Value) -> Value {
 
 /// For a rule collection, the rulebase it holds and the name of the
 /// collection that holds the other one.
-pub(in crate::import) fn rulebases(c: &Collection) -> Option<(&'static str, &'static str)> {
+pub(super) fn rulebases(c: &Collection) -> Option<(&'static str, &'static str)> {
     Some((c.rulebase()?.as_str(), c.other_rulebase()?.name))
 }
 
