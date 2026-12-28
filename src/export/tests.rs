@@ -1,4 +1,7 @@
 use super::*;
+use crate::client::EXPORT_PATHS;
+use crate::snapshot::TenantEntry;
+use std::path::PathBuf;
 
 /// Item 51: a read that was not sent because the run was interrupted
 /// is never a reason to leave a collection out and go on.
