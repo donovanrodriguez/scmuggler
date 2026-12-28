@@ -164,11 +164,21 @@ fn plan_delete<'r>(
     change: &TenantChange<'r>,
     left_with: &mut BTreeMap<&'r str, usize>,
 ) -> Result<()> {
+    settled(delete_steps(cx, st, del, c, change, left_with))
+}
+
+/// The steps of `plan_delete`.
+fn delete_steps<'r>(
+    cx: &ApiCx,
+    st: &mut ApiState<'_, '_, 'r>,
+    del: &mut Deletes<'r>,
+    c: &'static TenantCollection,
+    change: &TenantChange<'r>,
+    left_with: &mut BTreeMap<&'r str, usize>,
+) -> Step {
     let (api, live, ids) = (cx.api, cx.live, cx.ids);
     let label = cx.label(c, change.name);
-    let Flow::Go(()) = left_alone(cx, st, del, c, change, &label, left_with)? else {
-        return Ok(());
-    };
+    left_alone(cx, st, del, c, change, &label, left_with)?;
     let found = referrers(cx, del, &st.written, c, change)?;
     let shown = |found: &[String]| {
         let mut names: Vec<String> = found.iter().take(REFERRERS_SHOWN).cloned().collect();
@@ -183,7 +193,7 @@ fn plan_delete<'r>(
              remove the reference in the snapshot's source or keep the object",
             shown(&found.named_by)
         ));
-        return Ok(());
+        return Err(Stop::Skip);
     }
     if !found.revisions_naming.is_empty() {
         st.notes.push(format!(
@@ -192,7 +202,7 @@ fn plan_delete<'r>(
             shown(&found.revisions_naming)
         ));
         del.staying.insert((c.name, change.name));
-        return Ok(());
+        return Err(Stop::Skip);
     }
     for referrer in found.unread {
         st.notes.push(format!(
@@ -205,7 +215,7 @@ fn plan_delete<'r>(
         st.problems.push(format!(
             "cannot delete {label}: the tenant listed no usable id for it"
         ));
-        return Ok(());
+        return Err(Stop::Skip);
     }
     let stored = ids.revisions(api.name, c.name, change.name);
     // Without revisions, two entries are copies of one object (a
@@ -244,19 +254,19 @@ fn left_alone<'r>(
     change: &TenantChange<'r>,
     label: &str,
     left_with: &mut BTreeMap<&'r str, usize>,
-) -> Result<Flow> {
+) -> Step {
     let (api, live, snap, ids) = (cx.api, cx.live, cx.snap, cx.ids);
     if let Some(why) = cx.held_back(c, change.name) {
         st.notes.push(format!(
             "{label}: in the tenant and not in {}; {why}, so it is left alone",
             snap.shown()
         ));
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     // A view goes with the object it is a view of, which has a
     // change of its own.
     if c.view_of.is_some() {
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     // What goes with the object it is told by needs no line.
     let goes_along = c.names.iter().any(|(field, to)| {
@@ -267,7 +277,7 @@ fn left_alone<'r>(
             })
     });
     if !c.deletes && goes_along {
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     if !c.deletes {
         st.notes.push(format!(
@@ -277,7 +287,7 @@ fn left_alone<'r>(
             a(c.noun),
             because(c)
         ));
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     if change
         .current
@@ -289,21 +299,21 @@ fn left_alone<'r>(
             snap.shown(),
             c.noun
         ));
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     if !c.name_ok(change.name) {
         st.notes.push(unaddressable(label, c));
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     if two_of_a_name(live, api, change)? {
         st.notes.push(by_name_note(label, c));
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     if let Some(within) = c.within {
         let parent = change.current.and_then(|v| c.parent_of(v));
         if let Some(p) = parent.filter(|p| del.staying.contains(&(within.parent, *p))) {
             *left_with.entry(p).or_default() += 1;
-            return Ok(Flow::Skip);
+            return Err(Stop::Skip);
         }
         if parent.is_some_and(|p| cx.locked[within.parent].contains(p)) {
             st.notes.push(format!(
@@ -313,7 +323,7 @@ fn left_alone<'r>(
                 snap.shown(),
                 diff::tenant_subject(api.name, Some(within.parent))
             ));
-            return Ok(Flow::Skip);
+            return Err(Stop::Skip);
         }
         if !parent.is_some_and(|p| usable_in(api, ids, within.parent, p)) {
             st.problems.push(format!(
@@ -321,10 +331,10 @@ fn left_alone<'r>(
                  of {} it belongs to",
                 diff::tenant_subject(api.name, Some(within.parent))
             ));
-            return Ok(Flow::Skip);
+            return Err(Stop::Skip);
         }
     }
-    Ok(Flow::Go(()))
+    Ok(())
 }
 
 /// Looks through every collection that can name an object of `c` for what

@@ -12,7 +12,7 @@ pub(super) fn against_current(
     w: &Writing,
     body: &mut Value,
     kept_files: bool,
-) -> Flow<Option<Value>> {
+) -> Step<Option<Value>> {
     let c = w.c;
     let change = w.change;
     let wanted = w.wanted;
@@ -37,7 +37,7 @@ pub(super) fn against_current(
                 fixed.join("`, `"),
                 a(c.noun)
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
         // A key the update must hold a value for, where the
         // snapshot has none: the API has no request that takes
@@ -56,7 +56,7 @@ pub(super) fn against_current(
                 unset.join("`, `"),
                 a(c.noun)
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
         // A key a create sends and an update does not cannot be
         // changed on an object that exists.
@@ -88,7 +88,7 @@ pub(super) fn against_current(
         }
         // A part that was left as it is has its own note.
         if old == *body && st.notes.len() > said {
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
         let again = cx
             .pushed
@@ -96,17 +96,17 @@ pub(super) fn against_current(
             .any(|(of, name, ..)| std::ptr::eq(*of, c) && name == change.name);
         if old == *body && !again && kept_files {
             col.names.insert(change.name.to_string());
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
         if old == *body && !again {
             st.notes.push(format!(
                 "{label}: differs only in fields a write does not send; not planned"
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
         before = Some(old);
     }
-    Flow::Go(before)
+    Ok(before)
 }
 
 /// The body of an update of a collection that changes only some fields:

@@ -4,7 +4,7 @@ use super::*;
 
 /// Every object the write names must be one the tenant will have with a
 /// usable id after the plan, and a name must say which object is meant.
-pub(super) fn check(cx: &ApiCx, st: &mut ApiState, col: &CollectionWrites, w: &Writing) -> Flow {
+pub(super) fn check(cx: &ApiCx, st: &mut ApiState, col: &CollectionWrites, w: &Writing) -> Step {
     let api = cx.api;
     let ids = cx.ids;
     let c = w.c;
@@ -33,7 +33,7 @@ pub(super) fn check(cx: &ApiCx, st: &mut ApiState, col: &CollectionWrites, w: &W
             printable(name),
             all.join(", ")
         ));
-        return Flow::Skip;
+        return Err(Stop::Skip);
     }
     let missing = c.referenced(wanted).into_iter().find(|(reference, name)| {
         // The parent of a folder has a check of its own below.
@@ -63,7 +63,7 @@ pub(super) fn check(cx: &ApiCx, st: &mut ApiState, col: &CollectionWrites, w: &W
             printable(name),
             diff::tenant_subject(api.name, Some(reference.to))
         ));
-        return Flow::Skip;
+        return Err(Stop::Skip);
     }
     let parent = c
         .parent_key
@@ -76,15 +76,15 @@ pub(super) fn check(cx: &ApiCx, st: &mut ApiState, col: &CollectionWrites, w: &W
              plan; not planned",
             printable(parent)
         ));
-        return Flow::Skip;
+        return Err(Stop::Skip);
     }
-    Flow::Go(())
+    Ok(())
 }
 
 /// A name the write would add must be one the tenant will have. Notes
 /// what the write grants, opens, and brings about, and which objects list
 /// the one it updates.
-pub(super) fn effects(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &Value) -> Result<Flow> {
+pub(super) fn effects(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &Value) -> Step {
     let api = cx.api;
     let live = cx.live;
     let c = w.c;
@@ -107,7 +107,7 @@ pub(super) fn effects(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &Value) 
             printable(name),
             diff::tenant_subject(api.name, Some(to))
         ));
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     let granted = c.granted(body);
     if !granted.is_empty() {
@@ -157,5 +157,5 @@ pub(super) fn effects(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &Value) 
             ));
         }
     }
-    Ok(Flow::Go(()))
+    Ok(())
 }

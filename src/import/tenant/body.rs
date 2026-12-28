@@ -10,7 +10,7 @@ pub(super) fn build(
     st: &mut ApiState,
     col: &mut CollectionWrites,
     w: &Writing,
-) -> Flow<Value> {
+) -> Step<Value> {
     let c = w.c;
     let change = w.change;
     let wanted = w.wanted;
@@ -26,7 +26,7 @@ pub(super) fn build(
     };
     if viewed.is_some() && body.as_object().is_some_and(|f| f.values().all(nothing)) {
         col.names.insert(change.name.to_string());
-        return Flow::Skip;
+        return Err(Stop::Skip);
     }
     // A new object never names a locked one (a predefined snippet
     // is never attached).
@@ -43,13 +43,13 @@ pub(super) fn build(
             }
         }
     }
-    Flow::Go(body)
+    Ok(body)
 }
 
 /// The training files of a new object, by part, from the paths the user
 /// gave. An object without one of its files, or with an upload text that
 /// cannot be sent, is not planned.
-pub(super) fn files(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Flow<json::Map> {
+pub(super) fn files(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step<json::Map> {
     let api = cx.api;
     let snap = cx.snap;
     let c = w.c;
@@ -92,18 +92,18 @@ pub(super) fn files(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Flow<json::Ma
                 lacks.join(", "),
                 snapshot::MISSING_SECRETS_FILE
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
         if let Some(why) = unread {
             st.notes.push(format!("{label}: {why}; not planned"));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
     }
     if let Err(why) = c.upload_text(wanted) {
         st.notes.push(format!("{label}: {why}; not planned"));
-        return Flow::Skip;
+        return Err(Stop::Skip);
     }
-    Flow::Go(files)
+    Ok(files)
 }
 
 /// What became of the uploaded files an object names.
@@ -117,7 +117,7 @@ pub(super) struct Assets {
 /// Puts the tenant's own file, or the path the user gave, where the body
 /// names an uploaded file by an id of another tenant. An object without one
 /// of its files is not planned.
-pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &mut Value) -> Flow<Assets> {
+pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &mut Value) -> Step<Assets> {
     let api = cx.api;
     let snap = cx.snap;
     let c = w.c;
@@ -185,11 +185,11 @@ pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &mut Valu
                 lacks.join(", "),
                 snapshot::MISSING_SECRETS_FILE
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
         if let Some(why) = unread {
             st.notes.push(format!("{label}: {why}; not planned"));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
         c.each_asset_mut(body, &mut |_, _, id| {
             (id.as_str() == Some(NO_FILE)).then_some(Value::Null)
@@ -202,7 +202,7 @@ pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &mut Valu
             st.plan.info.push(said.to_string());
         }
     }
-    Flow::Go(Assets {
+    Ok(Assets {
         kept_files,
         left_out,
     })
@@ -218,7 +218,7 @@ pub(super) fn finish(
     secrets: &Given,
     files: json::Map,
     body: &mut Value,
-) -> Flow {
+) -> Step {
     let c = w.c;
     let change = w.change;
     let wanted = w.wanted;
@@ -239,7 +239,7 @@ pub(super) fn finish(
         st.notes.push(format!(
             "{label}: a write request cannot carry this object ({why}); not planned"
         ));
-        return Flow::Skip;
+        return Err(Stop::Skip);
     }
     // A value only the tenant holds goes away when the request says
     // so, and stays when it says nothing.
@@ -268,5 +268,5 @@ pub(super) fn finish(
     if !from_file.is_empty() {
         given(cx, w, body, false);
     }
-    Flow::Go(())
+    Ok(())
 }

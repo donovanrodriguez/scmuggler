@@ -14,7 +14,7 @@ pub(super) struct Given {
 /// Fills in the secrets the file of missing secrets gives, and leaves the
 /// object out when a write of it would be incomplete or would remove a
 /// secret of the tenant.
-pub(super) fn fill_in(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Flow<Given> {
+pub(super) fn fill_in(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step<Given> {
     let c = w.c;
     let change = w.change;
     let wanted = w.wanted;
@@ -39,7 +39,7 @@ pub(super) fn fill_in(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Flow<Given>
              can be sent, so a write would be incomplete; not planned (create or change \
              it by hand)"
         ));
-        return Flow::Skip;
+        return Err(Stop::Skip);
     }
     // A new object goes out with `null` where the API listed no
     // secret. The API also lists `null` for a secret it hides, so
@@ -89,9 +89,9 @@ pub(super) fn fill_in(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Flow<Given>
             "{label}: the tenant's object holds a secret and the snapshot's does not, so \
              an update would remove it; not planned (change it by hand)"
         ));
-        return Flow::Skip;
+        return Err(Stop::Skip);
     }
-    Flow::Go(Given {
+    Ok(Given {
         with_given,
         from_file,
     })

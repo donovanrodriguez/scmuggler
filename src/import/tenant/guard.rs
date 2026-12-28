@@ -5,7 +5,7 @@ use super::*;
 
 /// A predefined or default object, and one that is never written because
 /// of what it holds, is not planned.
-pub(super) fn locked(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Flow {
+pub(super) fn locked(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step {
     let c = w.c;
     let change = w.change;
     let wanted = w.wanted;
@@ -25,13 +25,13 @@ pub(super) fn locked(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Flow {
                 _ => "changes",
             }
         ));
-        return Flow::Skip;
+        return Err(Stop::Skip);
     }
     if let Some(why) = cx.held_back(c, change.name) {
         st.notes.push(format!("{label}: {why}; not planned"));
-        return Flow::Skip;
+        return Err(Stop::Skip);
     }
-    Flow::Go(())
+    Ok(())
 }
 
 /// A new folder is not planned under a name that begins or ends with
@@ -43,7 +43,7 @@ pub(super) fn folder_create(
     st: &mut ApiState,
     col: &CollectionWrites,
     w: &Writing,
-) -> Flow {
+) -> Step {
     let snap = cx.snap;
     let c = w.c;
     let change = w.change;
@@ -62,7 +62,7 @@ pub(super) fn folder_create(
                  keeps it apart from the name without it was never seen; not planned \
                  (rename it in the snapshot's source)"
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
         let parent = c.parent_key.and_then(|k| wanted.get(k)?.as_str());
         let known = cx
@@ -88,10 +88,10 @@ pub(super) fn folder_create(
                 "cannot create {label}: {why}; fix the folder definitions of {}",
                 snap.shown()
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
     }
-    Flow::Go(())
+    Ok(())
 }
 
 /// A new snippet is not planned under a name that is, in some letter case
@@ -102,7 +102,7 @@ pub(super) fn snippet_create(
     st: &mut ApiState,
     col: &CollectionWrites,
     w: &Writing,
-) -> Flow {
+) -> Step {
     let snap = cx.snap;
     let c = w.c;
     let change = w.change;
@@ -118,7 +118,7 @@ pub(super) fn snippet_create(
                  keeps it apart from the name without it was never seen; not planned \
                  (rename it in the snapshot's source)"
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
         let lower = change.name.trim().to_lowercase();
         let pseudo = client::is_locked_snippet_name(change.name);
@@ -137,7 +137,7 @@ pub(super) fn snippet_create(
                  apart was never seen; not planned (rename it in the snapshot's source)",
                 printable(theirs)
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
         if pseudo || alike {
             st.notes.push(format!(
@@ -145,7 +145,7 @@ pub(super) fn snippet_create(
                  read-only snippet, which scmuggler never creates or writes into; not \
                  planned (rename it in the snapshot's source)"
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
         if col.planned_snippets.contains(&lower) {
             st.problems.push(format!(
@@ -153,10 +153,10 @@ pub(super) fn snippet_create(
                  another letter case; fix the snippet definitions of {}",
                 snap.shown()
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
     }
-    Flow::Go(())
+    Ok(())
 }
 
 /// Why the object `name` of `collection`, which this one needs the id of,
@@ -195,7 +195,7 @@ fn unusable_holder(
 
 /// The object of the collection this object belongs to, or is another
 /// view of, must be one a request of this plan can name by its id.
-pub(super) fn holder(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Flow {
+pub(super) fn holder(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step {
     let api = cx.api;
     let c = w.c;
     let change = w.change;
@@ -207,7 +207,7 @@ pub(super) fn holder(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Flow {
                 "{label}: it has no `{}`, which says what it belongs to; not planned",
                 within.key
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         };
         if cx.locked[within.parent].contains(parent) {
             st.notes.push(format!(
@@ -219,14 +219,14 @@ pub(super) fn holder(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Flow {
                     _ => "changes",
                 }
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
         if let Some(why) = unusable_holder(cx, &st.after, within.parent, parent) {
             st.notes.push(format!(
                 "{label}: it belongs to an object the request must name by its id, and \
                  {why}; not planned"
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
     }
     // An object the tenant's view lacks is written by an update of
@@ -238,14 +238,14 @@ pub(super) fn holder(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Flow {
                 "{label}: it is written with an update of the object of that name, and \
                  {why}; not planned"
             ));
-            return Flow::Skip;
+            return Err(Stop::Skip);
         }
     }
-    Flow::Go(())
+    Ok(())
 }
 
 /// The collection must take the kind of write this change needs.
-pub(super) fn allowed(st: &mut ApiState, w: &Writing) -> Flow {
+pub(super) fn allowed(st: &mut ApiState, w: &Writing) -> Step {
     let c = w.c;
     let change = w.change;
     let viewed = w.viewed;
@@ -264,15 +264,15 @@ pub(super) fn allowed(st: &mut ApiState, w: &Writing) -> Flow {
             a(c.noun),
             because(c)
         ));
-        return Flow::Skip;
+        return Err(Stop::Skip);
     }
-    Flow::Go(())
+    Ok(())
 }
 
 /// The object must be one a request can name, with ids that mean something
 /// in this tenant, and the snapshot must be one that changes definitions
 /// the tenant already has.
-pub(super) fn addressable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Result<Flow> {
+pub(super) fn addressable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step {
     let api = cx.api;
     let live = cx.live;
     let snap = cx.snap;
@@ -282,11 +282,11 @@ pub(super) fn addressable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Result<
     let label = &w.label;
     if !c.name_ok(change.name) {
         st.notes.push(unaddressable(label, c));
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     if two_of_a_name(live, api, change)? {
         st.notes.push(by_name_note(label, c));
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     // A path at the place of a file's id is the planner's own form
     // for a file the user named, so a snapshot never brings one.
@@ -295,7 +295,7 @@ pub(super) fn addressable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Result<
             "{label}: it holds something that is no id where it names an uploaded \
              file, which no export writes; not planned (correct the snapshot)"
         ));
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     if !cx.same_tenant && c.holds_ids(&c.without_assets(wanted)) {
         st.notes.push(format!(
@@ -306,7 +306,7 @@ pub(super) fn addressable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Result<
             printable(&snap.manifest().tsg_id),
             printable(&live.manifest().tsg_id)
         ));
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     // A converted snapshot defines what it converted, which says
     // nothing about the rest of a definition the tenant already has
@@ -335,7 +335,7 @@ pub(super) fn addressable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Result<
                 snap.shown(),
                 printable(want.as_deref().unwrap_or_default())
             ));
-            return Ok(Flow::Skip);
+            return Err(Stop::Skip);
         }
         st.notes.push(format!(
             "{label}: differs from {}, which was converted from a Panorama config; an \
@@ -343,7 +343,7 @@ pub(super) fn addressable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Result<
              left as it is",
             snap.shown()
         ));
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     if change.kind == Kind::Create && snap.was_renamed(change.name) && c.parent_key.is_some() {
         st.notes.push(format!(
@@ -351,7 +351,7 @@ pub(super) fn addressable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Result<
              scmuggler does not create the target of a --map-folder; not planned",
             c.noun
         ));
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
     // The target of a --map-folder is the tenant's own folder. The
     // snapshot's folder of another name says nothing about its
@@ -362,7 +362,7 @@ pub(super) fn addressable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Result<
              gave this name; scmuggler never changes the definition of the target of a \
              --map-folder, so it is left as it is"
         ));
-        return Ok(Flow::Skip);
+        return Err(Stop::Skip);
     }
-    Ok(Flow::Go(()))
+    Ok(())
 }

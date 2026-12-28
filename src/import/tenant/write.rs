@@ -2,21 +2,31 @@
 
 use super::*;
 
-/// Whether the planning of one change goes on. `Skip` is what a `continue`
-/// of the loop over the changes was: the change is left out or done with.
-pub(super) enum Flow<T = ()> {
-    Go(T),
+/// Why the planning of one change ends before its operation is planned.
+pub(super) enum Stop {
+    /// The change is left out or done with: what a `continue` of the loop
+    /// over the changes was.
     Skip,
+    /// The plan cannot be made.
+    Fail(crate::error::Error),
 }
 
-/// Takes the value of a step, or ends the planning of the change.
-macro_rules! go {
-    ($step:expr) => {
-        match $step {
-            Flow::Go(value) => value,
-            Flow::Skip => return Ok(()),
-        }
-    };
+impl From<crate::error::Error> for Stop {
+    fn from(error: crate::error::Error) -> Self {
+        Stop::Fail(error)
+    }
+}
+
+/// What one step of the plan of a change gives.
+pub(super) type Step<T = ()> = std::result::Result<T, Stop>;
+
+/// The outcome of the steps of one change: a change that was skipped is
+/// done with, and only a failure ends the plan.
+pub(super) fn settled(steps: Step) -> Result<()> {
+    match steps {
+        Ok(()) | Err(Stop::Skip) => Ok(()),
+        Err(Stop::Fail(error)) => Err(error),
+    }
 }
 
 /// The create or update that is planned, with what every step reads.
@@ -113,32 +123,40 @@ pub(super) fn plan_writes<'c, 'r>(
 }
 
 /// Plans the create or update of one object, or notes why it is left out.
-/// The steps run in the order the notes of a plan are written in.
 fn plan_write<'c, 'r>(
     cx: &ApiCx,
     st: &mut ApiState<'_, 'c, 'r>,
     col: &mut CollectionWrites<'r>,
     change: &'c TenantChange<'r>,
 ) -> Result<()> {
+    settled(write_steps(cx, st, col, change))
+}
+
+/// The steps of `plan_write`, in the order the notes of a plan are written
+/// in.
+fn write_steps<'c, 'r>(
+    cx: &ApiCx,
+    st: &mut ApiState<'_, 'c, 'r>,
+    col: &mut CollectionWrites<'r>,
+    change: &'c TenantChange<'r>,
+) -> Step {
     let w = Writing::of(cx, col.c, change);
-    go!(guard::locked(cx, st, &w));
-    go!(guard::folder_create(cx, st, col, &w));
-    go!(guard::snippet_create(cx, st, col, &w));
-    go!(guard::holder(cx, st, &w));
-    go!(guard::allowed(st, &w));
-    let secrets = go!(secret::fill_in(cx, st, &w));
-    go!(guard::addressable(cx, st, &w)?);
-    let mut body = go!(body::build(cx, st, col, &w));
-    let files = go!(body::files(cx, st, &w));
-    let assets = go!(body::assets(cx, st, &w, &mut body));
-    go!(body::finish(cx, st, &w, &secrets, files, &mut body));
-    go!(reference::check(cx, st, col, &w));
+    guard::locked(cx, st, &w)?;
+    guard::folder_create(cx, st, col, &w)?;
+    guard::snippet_create(cx, st, col, &w)?;
+    guard::holder(cx, st, &w)?;
+    guard::allowed(st, &w)?;
+    let secrets = secret::fill_in(cx, st, &w)?;
+    guard::addressable(cx, st, &w)?;
+    let mut body = body::build(cx, st, col, &w)?;
+    let files = body::files(cx, st, &w)?;
+    let assets = body::assets(cx, st, &w, &mut body)?;
+    body::finish(cx, st, &w, &secrets, files, &mut body)?;
+    reference::check(cx, st, col, &w)?;
     let kept_files = assets.kept_files;
-    let before = go!(update::against_current(
-        cx, st, col, &w, &mut body, kept_files
-    ));
-    go!(reference::effects(cx, st, &w, &body)?);
-    let op = go!(operation(cx, st, col, &w, &body, before));
+    let before = update::against_current(cx, st, col, &w, &mut body, kept_files)?;
+    reference::effects(cx, st, &w, &body)?;
+    let op = operation(cx, st, col, &w, &body, before)?;
     emit(cx, st, &w, &body, assets.left_out, op);
     Ok(())
 }
@@ -153,7 +171,7 @@ fn operation(
     w: &Writing,
     body: &Value,
     before: Option<Value>,
-) -> Flow<Op> {
+) -> Step<Op> {
     let api = cx.api;
     let ids = cx.ids;
     let c = w.c;
@@ -196,7 +214,7 @@ fn operation(
                 st.problems.push(format!(
                     "cannot update {label}: the tenant listed no usable id for it"
                 ));
-                return Flow::Skip;
+                return Err(Stop::Skip);
             };
             Op::Update {
                 at: cx.at(c, change, None),
@@ -206,7 +224,7 @@ fn operation(
             }
         }
     };
-    Flow::Go(op)
+    Ok(op)
 }
 
 /// Says what the request holds besides the printed body, and puts the
