@@ -255,6 +255,12 @@ fn new_private_file(path: &Path) -> std::io::Result<std::fs::File> {
 /// scmuggler removes and replaces only what it wrote.
 pub fn prepare(path: &Path) -> Result<()> {
     let shown = printable(&path.display().to_string());
+    if was_sent(path) {
+        bail!(
+            "--plan-out {shown}: the name ends in `.sent`, which is where a plan file is moved \
+             before it is sent, and --apply-plan never reads such a file; name another file"
+        );
+    }
     let partial = partial_of(path, &shown)?;
     // Said before the tenant is read, not at `--apply-plan`.
     if let Some(why) = shared_directory(path) {
@@ -1430,3 +1436,7 @@ mod tests {
         }
     }
 }
+
+/// Review of the fix pass (release review 2).
+#[cfg(test)]
+mod revrel;

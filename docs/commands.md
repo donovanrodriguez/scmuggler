@@ -939,7 +939,8 @@ the directory could bring back a plan that was sent. Keep plan files in a
 directory only you can write. A dry run with `--plan-out` removes a plan file an earlier run
 left at that path before it reads the tenant, so a run that fails leaves no
 older plan behind; a file at that path that is no plan file is not touched,
-and the command stops.
+and the command stops. A name that ends in `.sent` is refused for `--plan-out`,
+because `--apply-plan` never reads such a file.
 
 A plan is sent once. After the confirmation and before the first request,
 `--apply-plan` moves the file to `<FILE>.sent`, so running the same command
