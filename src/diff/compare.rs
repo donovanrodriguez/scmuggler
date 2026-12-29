@@ -758,6 +758,34 @@ fn compare_definitions(
     Ok(())
 }
 
+/// The object every place has one of (`standing`) and an ordinary object
+/// are never one object, whatever their names: a change between the two
+/// is the delete of the one and the add of the other.
+fn apart_by_standing(c: &TenantCollection, item: Item) -> Vec<Item> {
+    match item {
+        Item::Modified {
+            place,
+            key,
+            before,
+            after,
+        } if c.stands(&before) != c.stands(&after) => vec![
+            Item::Deleted {
+                place: place.clone(),
+                key: key.clone(),
+                value: before,
+                position: None,
+            },
+            Item::Added {
+                place,
+                key,
+                value: after,
+                position: None,
+            },
+        ],
+        other => vec![other],
+    }
+}
+
 /// Takes out of both sides the objects below a parent that a side did not
 /// read `c` for (`Snapshot::unread_parents`), so that they are never an
 /// add, a delete, or a change, and reports one line per parent for what
@@ -914,7 +942,16 @@ fn compare_tenant(
             };
             let la = a.load(items_a, &place, false, warnings)?;
             let lb = b.load(items_b, &place, false, warnings)?;
+            let first = items.len();
             diff_collection(&place, &la, &lb, (false, false), items);
+            if c.plan.standing.is_some() {
+                let found = items.split_off(first);
+                items.extend(
+                    found
+                        .into_iter()
+                        .flat_map(|item| apart_by_standing(c, item)),
+                );
+            }
         }
     }
     // Files of an API this version does not know are not read, and that

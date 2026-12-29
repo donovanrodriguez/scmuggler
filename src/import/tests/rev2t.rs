@@ -581,3 +581,89 @@ mod fixes {
         );
     }
 }
+
+/// The finding about the baseline, for the two collections that have a
+/// standing object.
+mod standing {
+    use super::*;
+    use crate::import::tests::item_26::named;
+
+    #[test]
+    fn the_baseline_is_changed_as_the_baseline_and_the_ordinary_rule_waits() {
+        let swapped: Edit = (
+            "sign-in-policy",
+            Box::new(|items| {
+                let baseline = named(items, "name", "example-baseline-rule");
+                set(baseline, "name", json!("corp-baseline"));
+                let rule = named(items, "name", "example-sign-in-rule");
+                set(rule, "name", json!("example-baseline-rule"));
+                set(rule, "description", json!("an ordinary rule"));
+            }),
+        );
+        let base = Scratch::new("fixc-baseline");
+        let dir = base.join("snap");
+        let (mut exporter, _) = tenant("browser", &[swapped], &|_, _| false);
+        export::export(&mut exporter, "tsg-lab", &dir, &[]).unwrap();
+        let (importer, _) = tenant("browser", &[], &|_, _| false);
+        let (result, out, _) = run_with(&dir, &[], false, Some(importer));
+        assert!(result.is_ok(), "{result:?}\n{out}");
+        assert!(out.contains("+name: corp-baseline"), "{out}");
+        assert!(!out.contains("an ordinary rule"), "{out}");
+        assert!(!out.contains("lists no baseline"), "{out}");
+        assert!(
+            out.contains("a second one of that name is not created"),
+            "{out}"
+        );
+        assert!(
+            out.contains("? tenant browser/sign-in-policy-order/settings: names"),
+            "{out}"
+        );
+        assert!(out.contains("plan: 0 to create, 1 to update"), "{out}");
+    }
+
+    const DEFAULT_CLUSTER: &str = "00000000-0000-4000-8000-00000000300e";
+
+    /// A hub cluster is told by its name and site, and the default one
+    /// of a site (`default_cluster`) by its flag. The snapshot's default
+    /// cluster has another name, and it holds an ordinary cluster under
+    /// the name of the tenant's default one.
+    #[test]
+    fn an_ordinary_cluster_never_overwrites_the_default_cluster_of_a_site() {
+        let swapped: Edit = (
+            "site-hubclusters",
+            Box::new(|items| {
+                let mut ordinary = items[0].clone();
+                set(&mut ordinary, "default_cluster", json!(false));
+                set(&mut ordinary, "description", json!("an ordinary cluster"));
+                set(
+                    &mut ordinary,
+                    "id",
+                    json!("00000000-0000-4000-8000-00000000300f"),
+                );
+                set(&mut items[0], "name", json!("corp-default"));
+                items.push(ordinary);
+            }),
+        );
+        let base = Scratch::new("fixc-default-cluster");
+        let dir = base.join("snap");
+        let (mut exporter, _) = tenant("sdwan", &[swapped], &|_, _| false);
+        export::export(&mut exporter, "tsg-lab", &dir, &[]).unwrap();
+        let (importer, t) = tenant("sdwan", &[], &|_, _| false);
+        let (_, out, _) = run_with(&dir, &[], true, Some(importer));
+        assert!(
+            out.contains("a second one of that name is not created"),
+            "{out}"
+        );
+        for (method, url, body) in sent(&t, "sdwan") {
+            assert!(
+                !(url.ends_with(DEFAULT_CLUSTER) && body.contains("an ordinary cluster")),
+                "{method:?} {url} writes an ordinary cluster over the default one:\n{body}\n{out}"
+            );
+        }
+        let planned: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("update tenant sdwan/site-hubclusters"))
+            .collect();
+        assert!(planned.is_empty(), "{out}");
+    }
+}

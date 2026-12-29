@@ -195,6 +195,7 @@ fn write_steps<'c, 'r>(
 ) -> Step {
     let w = Writing::of(cx, col.c, change);
     guard::writable(cx, st, &w)?;
+    guard::twin(cx, st, col, &w)?;
     guard::folder_create(cx, st, col, &w)?;
     guard::snippet_create(cx, st, col, &w)?;
     guard::holder(cx, st, &w)?;

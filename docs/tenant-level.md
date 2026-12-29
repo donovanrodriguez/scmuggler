@@ -296,7 +296,10 @@ What differs from the products above:
   Users (by email address), user groups, device groups, applications,
   application groups, and DLP profiles are names, and an import puts the ids
   of the target tenant back. A baseline rule is changed and never created or
-  deleted. A rule can name an uploaded file by its id: a company logo, a browser
+  deleted, and it is the tenant's baseline under whatever name it has there:
+  a baseline and an ordinary rule of one name are two rules, `diff` shows
+  them as a `D` and an `A` line, and the ordinary one is created by a later
+  import, once the baseline has its new name. A rule can name an uploaded file by its id: a company logo, a browser
   icon, a background image, a PAC file, a license text, or a web app icon.
   The API takes such a file and never gives it back, so for another tenant
   you name the file: `import --apply` asks for its path at a terminal, and a
