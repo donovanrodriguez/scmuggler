@@ -818,15 +818,21 @@ mod first_pages {
         t.respond(200, &token_body("tok-1", 900));
         let (c, by_url) = with_workers(client(&t, 2), 3);
         let mut c = c.with_region(Some("americas".to_string()));
+        // A cursor listing is never asked ahead: its first page holds the
+        // cursor of the second.
         let browser = scope::api("browser").unwrap();
         let all: Vec<&TenantCollection> = browser.collections.iter().collect();
-        let asked = c.prefetch_tenant(browser, &all[..3]).unwrap();
+        assert!(c.prefetch_tenant(browser, &all).unwrap().is_empty());
+        assert!(by_url.seen().is_empty());
+        let dlp = &scope::DLP;
+        let all: Vec<&TenantCollection> = dlp.collections.iter().collect();
+        let asked = c.prefetch_tenant(dlp, &all[..3]).unwrap();
         let wanted: Vec<String> = all[..3]
             .iter()
             .filter(|coll| coll.within.is_none() && coll.list.headers.is_empty())
-            .map(|coll| c.first_page_url(browser, coll))
+            .map(|coll| c.first_page_url(dlp, coll))
             .collect();
-        assert!(wanted.len() >= 2 && wanted.len() < 3, "{wanted:?}");
+        assert!(wanted.len() >= 2, "{wanted:?}");
         assert_eq!(asked, wanted);
         assert!(by_url.other_headers.lock().unwrap().is_empty());
         c.forget_ahead(&asked);
@@ -835,7 +841,6 @@ mod first_pages {
         let ztna = scope::api("ztna-connector").unwrap();
         let all: Vec<&TenantCollection> = ztna.collections.iter().collect();
         assert!(c.prefetch_tenant(ztna, &all).unwrap().is_empty());
-        let dlp = &scope::DLP;
         let one: Vec<&TenantCollection> = dlp.collections.iter().take(1).collect();
         assert!(c.prefetch_tenant(dlp, &one).unwrap().is_empty());
         assert_eq!(by_url.seen().len(), wanted.len());

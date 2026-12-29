@@ -33,6 +33,11 @@ impl ScmClient {
         if of.is_some_and(|(api, c)| api.region_header.is_some() || !c.list.headers.is_empty()) {
             return Ok(false);
         }
+        // A run that was asked to stop fetches nothing ahead, and asks
+        // for no token to find that out.
+        if self.interrupt.requested() {
+            return Ok(false);
+        }
         if let Some((name, _)) = session_of(base, path) {
             let token = self.auth.token(self.transport.as_ref())?;
             if self.sessions.get(name) != Some(&token) {

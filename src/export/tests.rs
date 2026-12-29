@@ -10817,4 +10817,65 @@ mod tenant_first_pages {
         }
         assert!(workers.seen().iter().any(|k| of_api(&scope::IOT, k)));
     }
+
+    /// Review (`revpages`): a pull that fails in the middle of an API
+    /// leaves none of the first pages it fetched ahead in the client. The
+    /// listing of a later collection of that API is then sent, and not
+    /// answered from what waited (in an import the same client goes on to
+    /// write, and lists again after some writes).
+    #[test]
+    fn revpages_a_pull_that_fails_leaves_no_first_page_behind() {
+        let (_, log) = recorded(&|t| fixtures::queue_all(t));
+        let dlp = &scope::DLP;
+        let plain: Vec<&scope::TenantCollection> = dlp
+            .collections
+            .iter()
+            .filter(|c| c.within.is_none() && c.list.reuse.is_none() && c.links.view_of.is_none())
+            .collect();
+        assert!(plain.len() >= 5);
+        let (broken, later) = (plain[2], plain[4]);
+        let at = |c: &scope::TenantCollection| format!("GET {}{}?", dlp.base_url, c.list_path);
+        let mut hit = 0;
+        for (key, answer) in log.lock().unwrap().iter_mut() {
+            if key.starts_with(&at(broken)) {
+                answer.status = 500;
+                answer.body = b"down".to_vec();
+                hit += 1;
+            }
+        }
+        assert!(hit > 0);
+        let main = Replay::of(&log);
+        let workers = main.sharing();
+        let shared = workers.clone();
+        let factory: client::TransportFactory =
+            Box::new(move || Ok(Box::new(shared.clone()) as Box<dyn Transport>));
+        let mut client = ScmClient::new(Box::new(main.clone()), authenticator(&FakeClock::new()))
+            .with_region(Some("americas".to_string()))
+            .with_workers(factory, 3);
+        let failed = pull(
+            &mut client,
+            "0",
+            &[],
+            &DEFAULT,
+            Purpose::Export { previous: None },
+        );
+        assert!(failed.is_err());
+        assert!(
+            workers.seen().iter().any(|k| k.starts_with(&at(later))),
+            "the later first page was fetched ahead"
+        );
+        let asked = |m: &Replay| {
+            m.seen()
+                .iter()
+                .filter(|k| k.starts_with(&at(later)))
+                .count()
+        };
+        let before = asked(&main);
+        let _ = client.list_tenant(dlp, later);
+        assert_eq!(
+            asked(&main),
+            before + 1,
+            "answered from a first page that was left behind"
+        );
+    }
 }

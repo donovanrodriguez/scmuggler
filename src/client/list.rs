@@ -127,6 +127,20 @@ impl ScmClient {
             return Ok(Vec::new());
         }
         let token = self.auth.token(self.transport.as_ref())?;
+        // The token can be a new one since the caller's guard looked: a
+        // request of an API with a session call goes ahead only with the
+        // token that call was made with.
+        let sessions = &self.sessions;
+        wanted.retain(|url| {
+            crate::scope::TENANT_APIS.iter().all(|api| {
+                api.session_path.is_none()
+                    || !url.starts_with(&format!("{}{}/", api.base_url, api.prefix))
+                    || sessions.get(api.name) == Some(&token)
+            })
+        });
+        if wanted.len() < 2 {
+            return Ok(Vec::new());
+        }
         let answers = fetch_ahead(factory, self.jobs, &token, &wanted, &self.interrupt);
         self.prefetched.extend(answers);
         Ok(wanted)

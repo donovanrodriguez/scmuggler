@@ -211,6 +211,12 @@ impl ScmClient {
         }
         let mut urls = Vec::new();
         for c in collections.iter().filter(|c| c.within.is_none()) {
+            // The first page of a cursor listing holds the cursor of the
+            // second, and how long a cursor lives was never seen, so such
+            // a page is asked for when it is read.
+            if matches!(c.paging.unwrap_or(api.paging), Paging::Cursor) {
+                continue;
+            }
             let base = match c.paging.unwrap_or(api.paging) {
                 Paging::OffsetWithTotal => BASE_URL,
                 _ => api.base_url,
