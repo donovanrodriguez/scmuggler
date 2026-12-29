@@ -23,8 +23,6 @@ pub(super) struct OrderCheck<'c, 'a, 'p> {
     /// What each planned change means for the tenant, by collection and
     /// object.
     pub(super) planned: &'c BTreeMap<(&'static str, ObjectKey), Kind>,
-    /// The places whose rule order a side did not record.
-    pub(super) unordered: &'c BTreeSet<Place>,
     /// The places where the comparison found the order changed.
     pub(super) reordered: BTreeSet<Place>,
 }
@@ -65,6 +63,9 @@ struct PlaceRules<'t> {
     kept: &'t BTreeSet<&'t RuleToken>,
     /// The tenant's listing after the planned moves and creates.
     moved: &'t [RuleToken],
+    /// The rules this plan creates in the place, when it has no move
+    /// request.
+    created: Option<&'t Vec<ObjectKey>>,
 }
 
 impl OrderCheck<'_, '_, '_> {
@@ -94,7 +95,7 @@ impl OrderCheck<'_, '_, '_> {
         let (live, snap) = (self.pass.inp.live, self.pass.inp.snap);
         let (pass, cx) = (self.pass, self.pass.cx);
         let (before, created) = (self.views.before, &self.changes.created);
-        let (planned, unordered) = (self.planned, self.unordered);
+        let planned = self.planned;
         let OrderPlan {
             moves,
             arranged,
@@ -116,7 +117,9 @@ impl OrderCheck<'_, '_, '_> {
         // A snippet's rule file is always in the listed order.
         let recorded = in_snippet
             || (live.manifest().keeps_order_of(c.name) && snap.manifest().keeps_order_of(c.name));
-        if !recorded || unordered.contains(&place) {
+        // A place whose order the comparison could not compare is one of
+        // these: it says so only when a manifest does not record the order.
+        if !recorded {
             let new_rules = created
                 .get(&PlaceRef::new(container, c.name))
                 .map_or(0, Vec::len);
@@ -422,7 +425,7 @@ impl OrderCheck<'_, '_, '_> {
         let (live, snap, held_back) = (inp.live, inp.snap, inp.held_back);
         let (scope, cx, tree) = (self.pass.scope, self.pass.cx, &self.pass.cx.tree);
         let (before, after) = (self.views.before, self.views.after);
-        let (unordered, reordered) = (self.unordered, &self.reordered);
+        let reordered = &self.reordered;
         let (arranged, appended, held_places) =
             (&order.arranged, &order.appended, &order.held_places);
         let below =
@@ -434,10 +437,9 @@ impl OrderCheck<'_, '_, '_> {
         let collection = c.name;
         let place = Place::new(folder.to_key(), collection);
         let changed = reordered.contains(&place);
-        let recorded = (in_snippet
+        let recorded = in_snippet
             || (live.manifest().keeps_order_of(collection)
-                && snap.manifest().keeps_order_of(collection)))
-            && !unordered.contains(&place);
+                && snap.manifest().keeps_order_of(collection));
         if !changed && !(recorded && cx.compared(folder)) {
             return Ok(());
         }
@@ -495,8 +497,9 @@ impl OrderCheck<'_, '_, '_> {
                 in_tenant: &in_tenant,
                 kept: &kept,
                 moved: &moved,
+                created: appended.get(&place),
             };
-            if let Some(new) = self.rules_to_recreate(folder, c, &rules, appended.get(&place)) {
+            if let Some(new) = self.rules_to_recreate(folder, c, &rules) {
                 st.risky.recreate.extend(new);
                 return Ok(());
             }
@@ -559,7 +562,6 @@ impl OrderCheck<'_, '_, '_> {
         folder: ContainerRef,
         c: &'static Collection,
         rules: &PlaceRules,
-        appended: Option<&Vec<ObjectKey>>,
     ) -> Option<Vec<ObjectAt>> {
         let inp = self.pass.inp;
         let (snap, ids, held_back) = (inp.snap, inp.ids, inp.held_back);
@@ -567,7 +569,7 @@ impl OrderCheck<'_, '_, '_> {
         let collection = c.name;
         let (wanted_keys, in_tenant, kept, moved) =
             (rules.wanted, rules.in_tenant, rules.kept, rules.moved);
-        let created_here: BTreeSet<&ObjectKey> = appended.into_iter().flatten().collect();
+        let created_here: BTreeSet<&ObjectKey> = rules.created.into_iter().flatten().collect();
         let tenant_values: BTreeMap<&ObjectKey, &Value> = listed(before, folder, collection)
             .iter()
             .map(|(k, v)| (k, &**v))

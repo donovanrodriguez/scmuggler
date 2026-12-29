@@ -65,6 +65,132 @@ pub(super) struct Pairs<'p> {
     kept_holders: BTreeSet<usize>,
 }
 
+/// What the operations of one kind wait for.
+struct Waits {
+    /// For each operation, the operations it waits for (a write) or that
+    /// wait for it (a delete).
+    deps: Vec<BTreeSet<usize>>,
+    hard: BTreeSet<(usize, usize)>,
+    why: Why,
+}
+
+impl Waits {
+    fn none(len: usize) -> Waits {
+        Waits {
+            deps: vec![BTreeSet::new(); len],
+            hard: BTreeSet::new(),
+            why: BTreeMap::new(),
+        }
+    }
+}
+
+/// A write waits for the creates it names. A member names the object of
+/// that name which the referrer's own folder lists, so the same names
+/// in two folders that do not see each other give no dependency.
+fn writes_wait_for_creates(cx: &Containers, views: &Views, writes: &[&Pending]) -> Waits {
+    let after_names = &views.after_names;
+    let mut waits = Waits::none(writes.len());
+    let creates_at = index_of(writes, Some(Kind::Create));
+    for (i, write) in writes.iter().enumerate() {
+        let at = at_of(&write.op);
+        for (reference, name) in references(at.collection, &write.value) {
+            let mut needed: Vec<usize> = Vec::new();
+            for t in reference.to {
+                if has_listing(after_names, at.container(), t) {
+                    for key in named(after_names, at.container(), t, name) {
+                        needed.extend(creates_at.get(&(*t, *key)).filter(|&&j| j != i));
+                    }
+                } else {
+                    needed.extend(unlisted(
+                        cx,
+                        writes,
+                        Kind::Create,
+                        (t, name),
+                        at.container(),
+                        i,
+                    ));
+                }
+            }
+            for j in needed {
+                waits.deps[i].insert(j);
+                let why = waits.why.entry((i, j)).or_default();
+                why.push((reference, name.to_string()));
+                if !reference.peer {
+                    waits.hard.insert((i, j));
+                }
+            }
+        }
+    }
+    waits
+}
+
+/// In a rulebase without a move request a rule gets its place when it
+/// is created, so each create there also waits for the create before it
+/// in the snapshot's order (`writes` is sorted by rank, which holds that
+/// order). A create that waits for an object it names then holds back
+/// the rules after it too. The result is the dependencies this adds,
+/// which never go.
+fn creates_wait_in_order(
+    cx: &Containers,
+    writes: &[&Pending],
+    waits: &mut Waits,
+) -> BTreeSet<(usize, usize)> {
+    let mut fixed = BTreeSet::new();
+    let mut last_create: BTreeMap<(&'static str, &str), usize> = BTreeMap::new();
+    for (i, write) in writes.iter().enumerate() {
+        let at = at_of(&write.op);
+        let c = collection_named(at.collection).1;
+        let in_order = c.keeps_creation_order() || (c.is_ordered() && cx.is_fresh(at.container()));
+        if write.kind != Kind::Create || !in_order || at.tenant.is_some() {
+            continue;
+        }
+        if let Some(before) = last_create.insert((at.collection, at.folder.as_str()), i) {
+            waits.deps[i].insert(before);
+            waits.hard.insert((i, before));
+            fixed.insert((i, before));
+        }
+    }
+    fixed
+}
+
+/// A delete waits for the deletes that name it.
+fn deletes_wait_for_referrers(cx: &Containers, views: &Views, deletes: &[&Pending]) -> Waits {
+    let before_names = &views.before_names;
+    let mut waits = Waits::none(deletes.len());
+    let deletes_at = index_of(deletes, None);
+    for (j, delete) in deletes.iter().enumerate() {
+        let at = at_of(&delete.op);
+        for (reference, name) in references(at.collection, &delete.value) {
+            let mut waiting: Vec<usize> = Vec::new();
+            for t in reference.to {
+                if has_listing(before_names, at.container(), t) {
+                    for key in named(before_names, at.container(), t, name) {
+                        waiting.extend(deletes_at.get(&(*t, *key)).filter(|&&i| i != j));
+                    }
+                } else {
+                    waiting.extend(unlisted(
+                        cx,
+                        deletes,
+                        Kind::Delete,
+                        (t, name),
+                        at.container(),
+                        j,
+                    ));
+                }
+            }
+            for i in waiting {
+                waits.deps[i].insert(j);
+                let why = waits.why.entry((i, j)).or_default();
+                why.push((reference, name.to_string()));
+                if !reference.peer {
+                    waits.hard.insert((i, j));
+                }
+            }
+        }
+    }
+    waits
+}
+
 impl<'p> Graph<'p> {
     /// Sorts the pending operations and finds what each waits for.
     pub(super) fn build(cx: &Containers, views: &Views, pending: &'p [Pending]) -> Graph<'p> {
@@ -72,119 +198,19 @@ impl<'p> Graph<'p> {
             pending.iter().partition(|p| p.kind != Kind::Delete);
         writes.sort_by(|a, b| a.rank.cmp(&b.rank));
         deletes.sort_by(|a, b| b.rank.cmp(&a.rank));
-        let mut graph = Graph {
-            write_deps: vec![BTreeSet::new(); writes.len()],
-            delete_deps: vec![BTreeSet::new(); deletes.len()],
+        let mut for_writes = writes_wait_for_creates(cx, views, &writes);
+        let write_fixed = creates_wait_in_order(cx, &writes, &mut for_writes);
+        let for_deletes = deletes_wait_for_referrers(cx, views, &deletes);
+        Graph {
             writes,
             deletes,
-            write_hard: BTreeSet::new(),
-            delete_hard: BTreeSet::new(),
-            write_why: BTreeMap::new(),
-            delete_why: BTreeMap::new(),
-            write_fixed: BTreeSet::new(),
-        };
-        graph.writes_wait_for_creates(cx, views);
-        graph.creates_wait_in_order(cx);
-        graph.deletes_wait_for_referrers(cx, views);
-        graph
-    }
-
-    /// A write waits for the creates it names. A member names the object of
-    /// that name which the referrer's own folder lists, so the same names
-    /// in two folders that do not see each other give no dependency.
-    fn writes_wait_for_creates(&mut self, cx: &Containers, views: &Views) {
-        let after_names = &views.after_names;
-        let writes = &self.writes;
-        let creates_at = index_of(writes, Some(Kind::Create));
-        for (i, write) in writes.iter().enumerate() {
-            let at = at_of(&write.op);
-            for (reference, name) in references(at.collection, &write.value) {
-                let mut needed: Vec<usize> = Vec::new();
-                for t in reference.to {
-                    if has_listing(after_names, at.container(), t) {
-                        for key in named(after_names, at.container(), t, name) {
-                            needed.extend(creates_at.get(&(*t, *key)).filter(|&&j| j != i));
-                        }
-                    } else {
-                        needed.extend(unlisted(
-                            cx,
-                            writes,
-                            Kind::Create,
-                            (t, name),
-                            at.container(),
-                            i,
-                        ));
-                    }
-                }
-                for j in needed {
-                    self.write_deps[i].insert(j);
-                    let why = self.write_why.entry((i, j)).or_default();
-                    why.push((reference, name.to_string()));
-                    if !reference.peer {
-                        self.write_hard.insert((i, j));
-                    }
-                }
-            }
-        }
-    }
-
-    /// In a rulebase without a move request a rule gets its place when it
-    /// is created, so each create there also waits for the create before it
-    /// in the snapshot's order (`writes` is sorted by rank, which holds that
-    /// order). A create that waits for an object it names then holds back
-    /// the rules after it too.
-    fn creates_wait_in_order(&mut self, cx: &Containers) {
-        let mut last_create: BTreeMap<(&'static str, &str), usize> = BTreeMap::new();
-        for (i, write) in self.writes.iter().enumerate() {
-            let at = at_of(&write.op);
-            let c = collection_named(at.collection).1;
-            let in_order =
-                c.keeps_creation_order() || (c.is_ordered() && cx.is_fresh(at.container()));
-            if write.kind != Kind::Create || !in_order || at.tenant.is_some() {
-                continue;
-            }
-            if let Some(before) = last_create.insert((at.collection, at.folder.as_str()), i) {
-                self.write_deps[i].insert(before);
-                self.write_hard.insert((i, before));
-                self.write_fixed.insert((i, before));
-            }
-        }
-    }
-
-    /// A delete waits for the deletes that name it.
-    fn deletes_wait_for_referrers(&mut self, cx: &Containers, views: &Views) {
-        let before_names = &views.before_names;
-        let deletes = &self.deletes;
-        let deletes_at = index_of(deletes, None);
-        for (j, delete) in deletes.iter().enumerate() {
-            let at = at_of(&delete.op);
-            for (reference, name) in references(at.collection, &delete.value) {
-                let mut waiting: Vec<usize> = Vec::new();
-                for t in reference.to {
-                    if has_listing(before_names, at.container(), t) {
-                        for key in named(before_names, at.container(), t, name) {
-                            waiting.extend(deletes_at.get(&(*t, *key)).filter(|&&i| i != j));
-                        }
-                    } else {
-                        waiting.extend(unlisted(
-                            cx,
-                            deletes,
-                            Kind::Delete,
-                            (t, name),
-                            at.container(),
-                            j,
-                        ));
-                    }
-                }
-                for i in waiting {
-                    self.delete_deps[i].insert(j);
-                    let why = self.delete_why.entry((i, j)).or_default();
-                    why.push((reference, name.to_string()));
-                    if !reference.peer {
-                        self.delete_hard.insert((i, j));
-                    }
-                }
-            }
+            write_deps: for_writes.deps,
+            delete_deps: for_deletes.deps,
+            write_hard: for_writes.hard,
+            delete_hard: for_deletes.hard,
+            write_why: for_writes.why,
+            delete_why: for_deletes.why,
+            write_fixed,
         }
     }
 

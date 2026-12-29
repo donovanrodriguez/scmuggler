@@ -23,7 +23,7 @@ mod state;
 use checks::{check_deletes, rule_deletes, WriteCheck};
 use containers::Containers;
 use finish::{note_effects, note_left_entries};
-use items::{classify, Classified, ItemPlan, ItemPlanner, ReportIndex, Unplanned};
+use items::{classify, Classified, ItemPlan, ItemPlanner, ReportIndex};
 use order::OrderCheck;
 use pass::{Pass, PassInput, PassState, Scope};
 use sequence::Graph;
@@ -280,12 +280,17 @@ fn plan_pass(
         cx: &cx,
     };
     let tree = &cx.tree;
-    let mut unplanned = Unplanned::default();
     let Classified {
         one_sided,
-        unordered,
         reordered,
-    } = classify(&report, pass, &mut unplanned, &mut st);
+        unplanned,
+        notes,
+        quiet,
+    } = classify(&report, pass);
+    for text in quiet {
+        st.quiet.insert(text, crate::import::Quiet::NotCompared);
+    }
+    st.notes.extend(notes);
     let index = ReportIndex::of(&report);
     let (items, unplanned) =
         ItemPlanner::new(pass, &index, &one_sided, unplanned).plan_items(&report, &mut st)?;
@@ -318,7 +323,6 @@ fn plan_pass(
         views: &views,
         changes: &changes,
         planned: &planned,
-        unordered: &unordered,
         reordered: reordered.into_iter().collect(),
     };
     let order = ordering.plan_moves(&mut st)?;
@@ -333,7 +337,13 @@ fn plan_pass(
     st.problems.append(&mut tenant_problems);
     let pairs = graph.pair_deletes(pass, &mut st);
     let emitted = graph.emit(sequence, &pairs, moves, snap, &mut st);
-    finish::finish(&inp, report, tenant, emitted, content_info, st)
+    let parts = finish::Parts {
+        report,
+        tenant,
+        emitted,
+        content_info,
+    };
+    finish::finish(&inp, parts, st)
 }
 
 #[cfg(test)]

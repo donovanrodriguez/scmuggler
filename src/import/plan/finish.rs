@@ -12,19 +12,30 @@ use crate::json::Value;
 use crate::text::printable;
 use std::collections::BTreeMap;
 
+/// What the phases of a pass hand over to make its plan from.
+pub(super) struct Parts {
+    /// The comparison the pass planned from.
+    pub(super) report: diff::Report,
+    /// The tenant-level plan.
+    pub(super) tenant: TenantPlan,
+    /// The folder and snippet operations in the order they are sent.
+    pub(super) emitted: Emitted,
+    /// The lines about the content of rules that are created again.
+    pub(super) content_info: Vec<String>,
+}
+
 /// Puts the operations of a pass together and makes its plan: the writes
 /// of the tenant-level plan first and its deletes last, so that a folder
 /// object that names a tenant-level one finds it. Fails on the problems of
 /// the pass. Next to the plan it gives what the next pass must leave out.
-pub(super) fn finish(
-    inp: &PassInput,
-    report: diff::Report,
-    tenant: TenantPlan,
-    emitted: Emitted,
-    mut content_info: Vec<String>,
-    mut st: PassState,
-) -> Result<(Plan, HeldBack)> {
+pub(super) fn finish(inp: &PassInput, parts: Parts, mut st: PassState) -> Result<(Plan, HeldBack)> {
     let (live, snap, held_back) = (inp.live, inp.snap, inp.held_back);
+    let Parts {
+        report,
+        tenant,
+        emitted,
+        mut content_info,
+    } = parts;
     let Emitted {
         ops: emitted,
         mut order_info,

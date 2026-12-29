@@ -49,10 +49,15 @@ struct OwnNamesOf {
 pub(super) struct Classified<'r> {
     /// The folders only one side has, whose objects are not planned.
     pub(super) one_sided: BTreeSet<&'r str>,
-    /// The places whose rule order a side did not record.
-    pub(super) unordered: BTreeSet<Place>,
     /// The places where the comparison found the order changed.
     pub(super) reordered: Vec<Place>,
+    /// The changes that are not planned, of which the walk counts those
+    /// of a snippet that is not written.
+    pub(super) unplanned: Unplanned<'r>,
+    /// The notes of the walk, in the order of the report.
+    pub(super) notes: Vec<String>,
+    /// The notes among them that only say what the snapshot does not hold.
+    pub(super) quiet: Vec<String>,
 }
 
 /// What the item loop plans.
@@ -1875,19 +1880,16 @@ pub(in crate::import) fn is_stub(c: &Collection, value: &Value) -> bool {
 /// The first walk of the report, for the items that are no object to plan:
 /// what was not compared becomes a note, a changed order and a folder only
 /// one side has are recorded, and the changes of a snippet that is not
-/// written are counted in `unplanned`.
-pub(super) fn classify<'r>(
-    report: &'r diff::Report,
-    pass: Pass,
-    unplanned: &mut Unplanned<'r>,
-    st: &mut PassState,
-) -> Classified<'r> {
+/// written are counted. It changes nothing: the caller takes the notes.
+pub(super) fn classify<'r>(report: &'r diff::Report, pass: Pass) -> Classified<'r> {
     let (live, snap, cx) = (pass.inp.live, pass.inp.snap, pass.cx);
     let mut classified = Classified::default();
     let Classified {
         one_sided,
-        unordered,
         reordered,
+        unplanned,
+        notes,
+        quiet,
     } = &mut classified;
     let snippet_changes = &mut unplanned.snippet_changes;
     let shown = |side: &Which| match side {
@@ -1903,14 +1905,6 @@ pub(super) fn classify<'r>(
             | Item::TenantNotCompared { .. }
             | Item::PredefinedNotCompared { .. }
             | Item::ShippedOnOneSide { .. } => {
-                if let Item::NotCompared {
-                    folder,
-                    collection: Some(c),
-                    why: diff::Why::OrderNotRecorded(_),
-                } = item
-                {
-                    unordered.insert(Place::new(ContainerKey::folder(folder.as_str()), c));
-                }
                 let texts = not_compared_texts(item, &shown);
                 let why = match item {
                     Item::NotCompared { why, .. }
@@ -1920,9 +1914,9 @@ pub(super) fn classify<'r>(
                 };
                 for text in texts {
                     if why.is_some_and(snapshot_lacks) {
-                        st.quiet.insert(text.clone(), Quiet::NotCompared);
+                        quiet.push(text.clone());
                     }
-                    st.notes.push(text);
+                    notes.push(text);
                 }
             }
             Item::OrderChanged { place, .. } if place.scope == diff::Scope::Snippet => {
@@ -1950,7 +1944,7 @@ pub(super) fn classify<'r>(
             } if cx.is_new_folder(folder) => {}
             Item::FolderOnlyIn { folder, side } => {
                 one_sided.insert(folder);
-                st.notes.push(match side {
+                notes.push(match side {
                     Which::A => format!(
                         "folder {}: in the tenant and not in {}; its objects are left alone",
                         printable(folder),
