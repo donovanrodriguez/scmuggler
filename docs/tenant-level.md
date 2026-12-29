@@ -244,9 +244,9 @@ What differs from the products above:
   their values are only created, because the API has no other request for
   them.
 - A resolver profile with a category override names the category by an id
-  of the tenant's catalog. Nothing shows that the ids are the same in every
-  tenant, so such a profile is written only into the tenant it was exported
-  from; in another tenant the plan has a `?` line for it.
+  of the tenant's catalog. scmuggler reads the catalog for its names, so a
+  snapshot holds the category's name and a write carries the id the target
+  tenant gives that name.
 - A resolver subnet is created under its connection source. It is used only
   after someone opened its verification address, which the resolver shows,
   from that network, and the plan says so. A subnet larger than /28 needs a

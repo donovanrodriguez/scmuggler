@@ -1,0 +1,12 @@
+{
+  "data": [
+    {
+      "default_action": "alert",
+      "group_name": "example-group",
+      "id": "00000000-0000-4000-8000-000000000008",
+      "log_level": "informational",
+      "name": "example-category",
+      "sinkhole_domain": "sinkhole.example.com"
+    }
+  ]
+}

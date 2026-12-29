@@ -1821,6 +1821,7 @@ mod item_27 {
                 ("adns", "custom-fqdns", true, true, true),
                 ("adns", "internal-domains", true, true, true),
                 ("adns", "misconfigured-domains", true, true, true),
+                ("adns", "categories", false, false, false),
                 ("adns", "profiles", true, true, true),
                 ("adns", "connection-sources", true, true, true),
                 ("adns", "connection-source-subnets", true, false, true),
@@ -2284,11 +2285,13 @@ mod item_27 {
         );
         assert!(c.is_locked(&profiles[0]) != c.is_locked(&profiles[1]));
         assert!(c.holds_ids(&json!({"edl_overrides": [{"custom_sinkhole_id": "x"}]})));
-        // The category of an override is an id of the tenant's catalog.
-        assert!(c.holds_ids(custom));
-        let mut plain = custom.clone();
-        plain.as_object_mut().unwrap().remove("category_overrides");
-        assert!(!c.holds_ids(&plain));
+        // The category of an override travels by its name, so the
+        // snapshot holds no id of the tenant's catalog.
+        assert!(!c.holds_ids(custom));
+        assert_eq!(
+            custom["category_overrides"][0]["category_id"],
+            "example-category"
+        );
     }
 
     /// A listing says that an object has a secret without giving it:
@@ -4332,6 +4335,7 @@ mod item_28 {
             lookups,
             [
                 ("iot", "filters"),
+                ("adns", "categories"),
                 ("browser", "users"),
                 ("sdwan", "appdefs")
             ]

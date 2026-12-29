@@ -223,6 +223,28 @@ pub static ADNS: TenantApi = TenantApi {
             noun: "misconfigured domain",
             ..UNDER_DATA
         },
+        // Read only for the ids and names of the DNS categories, which a
+        // profile's category overrides name by id (seen live on
+        // 2026-12-29: `{data: [{id, name, group_name, ...}]}`, 74 of
+        // them); see `TenantCollection::lookup`.
+        TenantCollection {
+            name: "categories",
+            list_path: "/adns-resolver/v1/profiles/categories",
+            paging: ADNS_ONE_PAGE,
+            keep: Some(&["name"]),
+            list: ListSpec {
+                lookup: true,
+                ..UNDER_DATA.list
+            },
+            allow: Verbs {
+                creates: false,
+                changes: false,
+                deletes: false,
+                reason: "the DNS categories are read only to name the ones a profile overrides",
+            },
+            noun: "DNS category",
+            ..UNDER_DATA
+        },
         TenantCollection {
             name: "profiles",
             list_path: ADNS_PROFILES,
@@ -241,12 +263,14 @@ pub static ADNS: TenantApi = TenantApi {
             refs: &[
                 adns_override("edl_overrides", "edls"),
                 adns_override("custom_fqdn_overrides", "custom-fqdns"),
+                // No tenant showed that the ids of the category catalog
+                // are the same in every tenant, so a category travels by
+                // its name.
+                IdRef::id("category_overrides", "category_id", "categories"),
             ],
             links: LinkSpec {
-                // The spec does not say what a custom sinkhole id names, and
-                // no tenant showed that the ids of the category catalog are
-                // the same in every tenant.
-                id_keys: &["custom_sinkhole_id", "category_id"],
+                // The spec does not say what a custom sinkhole id names.
+                id_keys: &["custom_sinkhole_id"],
                 ..UNDER_DATA.links
             },
             sends: Some(ADNS_PROFILE_KEYS),

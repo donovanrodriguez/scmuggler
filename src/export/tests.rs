@@ -8114,7 +8114,7 @@ mod item_27 {
         let refused: Vec<&str> = adns.collections[1..]
             .iter()
             .map(|c| c.name)
-            .filter(|name| *name != "custom-fqdns")
+            .filter(|name| *name != "custom-fqdns" && *name != "categories")
             .collect();
         assert_eq!(entry.unavailable, refused);
         let dir = "tenant/adns".to_string();
@@ -8186,6 +8186,8 @@ mod item_27 {
                 .respond_api("adns", 200, empty)
                 .respond_api("adns", 200, empty)
                 .respond_api("adns", 200, empty)
+                // The category catalog, read for its names alone.
+                .respond_api("adns", 200, r#"{"data": []}"#)
                 .respond_api(
                     "adns",
                     200,

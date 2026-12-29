@@ -693,21 +693,21 @@ mod category_ids {
         importer.with_region(Some("de".to_string()))
     }
 
+    /// A category travels by its name (the catalog is read for names
+    /// and ids), so a profile with a category override is written into
+    /// another tenant, and the plan shows the name and no id of the
+    /// source tenant.
     #[test]
-    fn a_category_override_is_not_written_into_another_tenant() {
+    fn a_category_override_goes_into_another_tenant_by_its_name() {
         let base = snapshot_of("fixc-category-other", "tsg-other");
         let (result, out, _) =
             run_with(&base.join("snap"), &[], false, Some(without_the_profile()));
         assert!(result.is_ok(), "{result:?}\n{out}");
         assert!(
-            !out.contains("create tenant adns/profiles/example-profile"),
+            out.contains("create tenant adns/profiles/example-profile"),
             "{out}"
         );
-        let note = out
-            .lines()
-            .find(|l| l.starts_with("? tenant adns/profiles/example-profile: "))
-            .unwrap_or_else(|| panic!("{out}"));
-        assert!(note.contains("id"), "{note}");
+        assert!(out.contains("category_id: example-category"), "{out}");
         assert!(
             !out.contains("00000000-0000-4000-8000-000000000008"),
             "{out}"

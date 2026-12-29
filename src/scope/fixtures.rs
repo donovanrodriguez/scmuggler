@@ -123,6 +123,7 @@ pub const PRODUCTS: &[(&str, &str, &str)] = &[
     fx!("adns", "custom-fqdns"),
     fx!("adns", "internal-domains"),
     fx!("adns", "misconfigured-domains"),
+    fx!("adns", "categories"),
     fx!("adns", "profiles"),
     fx!("adns", "connection-sources"),
     fx!("adns", "connection-source-subnets"),
