@@ -1649,41 +1649,6 @@ fn by_name() -> &'static HashMap<&'static str, (usize, &'static Collection)> {
     })
 }
 
-#[cfg(test)]
-mod by_name_tests {
-    use super::*;
-
-    #[test]
-    fn a_collection_is_found_by_name_as_a_scan_of_the_registry_finds_it() {
-        let scan = |name: &str| all_collections().enumerate().find(|(_, c)| c.name == name);
-        let same = |name: &str| {
-            let (found, scanned) = (collection_named(name), scan(name));
-            assert_eq!(found.map(|(rank, _)| rank), scanned.map(|(rank, _)| rank));
-            match (found, scanned) {
-                (Some((_, a)), Some((_, b))) => assert!(std::ptr::eq(a, b), "{name}"),
-                (None, None) => {}
-                _ => panic!("{name}"),
-            }
-        };
-        for c in all_collections() {
-            same(c.name);
-        }
-        for name in [
-            "",
-            "nothing",
-            "Addresses",
-            "addresses ",
-            "security-rules-pre",
-        ] {
-            same(name);
-            assert!(collection_named(name).is_none());
-        }
-        // One entry per name, and the same map at every lookup.
-        assert_eq!(by_name().len(), all_collections().count());
-        assert!(std::ptr::eq(by_name(), by_name()));
-    }
-}
-
 /// True when `collections` holds every collection of `EXPORT_PATHS`. Such
 /// a selection counts as a whole one: tenant-level config is read with it.
 /// A snapshot from before item 19 holds exactly these, so the shaped
@@ -1793,4 +1758,39 @@ pub const SNIPPET_SECURITY_RULES: &str = "security-rules";
 pub enum Rulebase {
     Pre,
     Post,
+}
+
+#[cfg(test)]
+mod by_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_collection_is_found_by_name_as_a_scan_of_the_registry_finds_it() {
+        let scan = |name: &str| all_collections().enumerate().find(|(_, c)| c.name == name);
+        let same = |name: &str| {
+            let (found, scanned) = (collection_named(name), scan(name));
+            assert_eq!(found.map(|(rank, _)| rank), scanned.map(|(rank, _)| rank));
+            match (found, scanned) {
+                (Some((_, a)), Some((_, b))) => assert!(std::ptr::eq(a, b), "{name}"),
+                (None, None) => {}
+                _ => panic!("{name}"),
+            }
+        };
+        for c in all_collections() {
+            same(c.name);
+        }
+        for name in [
+            "",
+            "nothing",
+            "Addresses",
+            "addresses ",
+            "security-rules-pre",
+        ] {
+            same(name);
+            assert!(collection_named(name).is_none());
+        }
+        // One entry per name, and the same map at every lookup.
+        assert_eq!(by_name().len(), all_collections().count());
+        assert!(std::ptr::eq(by_name(), by_name()));
+    }
 }
