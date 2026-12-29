@@ -292,13 +292,18 @@ pub fn render_brief(plan: &Plan) -> String {
                 within_group(op),
                 suffix.unwrap_or_default()
             ));
-            let (before, body) = match op {
-                Op::Update { before, body, .. } | Op::Complete { before, body, .. } => {
-                    (before, body)
+            let (at, before, body) = match op {
+                Op::Update {
+                    at, before, body, ..
                 }
+                | Op::Complete {
+                    at, before, body, ..
+                } => (at, before, body),
                 _ => continue,
             };
-            let (before, body) = snapshot::shown_pair(before, body);
+            // A secret field of a tenant-level object is covered whole, as
+            // in the full plan.
+            let (before, body) = snapshot::shown_pair(&covered(at, before), &covered(at, body));
             let text = linediff::unified(&yaml::emit(&before), &yaml::emit(&body), CONTEXT_LINES);
             for line in text.lines() {
                 out.push_str(&format!("      {}\n", printable(line)));

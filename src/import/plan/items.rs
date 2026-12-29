@@ -1105,6 +1105,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             st.not_created.insert(this, why.to_string());
             return Ok(None);
         }
+        s.note_hosts("create", None, &body, st);
         let body = as_sent(body);
         Ok(Some((Draft::Create { body }, after_delete)))
     }
@@ -1403,6 +1404,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 ));
             }
         }
+        s.note_hosts("update", Some(&old), &new, st);
         let draft = Draft::Update {
             id,
             before: as_sent(old),
@@ -1507,7 +1509,14 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // An update is a PUT of the whole object, so a body without
         // the secret would remove the one the tenant holds.
         // An import of a certificate leaves the key as it is.
-        if c.secret.keyed.is_none() && c.holds_unsendable_secret(&old) {
+        // An update that carries a secret for every secret place of
+        // the tenant's object (from the file of missing secrets)
+        // removes none of them.
+        let carried = |old: &Value| {
+            let blocked = |v: &Value| c.holds_unsendable_secret(v);
+            snapshot::carries_secrets_of(old, &new, c.secret.paths, &blocked)
+        };
+        if c.secret.keyed.is_none() && c.holds_unsendable_secret(&old) && !carried(&old) {
             st.note_once(format!(
                 "{label}: the tenant's object holds a secret and the snapshot's does \
                  not, so an update would remove it; not planned (change it by hand)"
@@ -1826,6 +1835,28 @@ impl Subject<'_> {
             }
         }
         body
+    }
+
+    /// Notes the host of every URL of `body` that a plan prints as a
+    /// secret: where it points decides what the object does. An update
+    /// names only a URL the tenant's object (`old`) does not hold there.
+    fn note_hosts(&self, verb: &str, old: Option<&Value>, body: &Value, st: &mut PassState) {
+        let secrets = self.c.secret.paths;
+        let theirs = old.map(|old| snapshot::hidden_urls(old, secrets));
+        let mut hosts = BTreeSet::new();
+        for (place, url) in snapshot::hidden_urls(body, secrets) {
+            if theirs.as_ref().and_then(|t| t.get(&place)) != Some(&url) {
+                hosts.insert(crate::scope::url_host(&url).to_string());
+            }
+        }
+        for host in hosts {
+            st.note_once(format!(
+                "{}: this {verb} sends to the host `{}` (its URL can hold a credential \
+                 and is not shown); check it before applying (the {verb} stays planned)",
+                self.label,
+                printable(&host)
+            ));
+        }
     }
 
     /// The note for a body no write request can carry, if it is one.

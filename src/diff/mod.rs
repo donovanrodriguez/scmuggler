@@ -337,7 +337,27 @@ pub fn run_listing(
              secrets are not compared"
         );
     }
-    let (a, b) = (a.secrets_as(b_keeps), b.secrets_as(a_keeps));
+    let (mut a, mut b) = (a.secrets_as(b_keeps), b.secrets_as(a_keeps));
+    // Each tenant encrypts under a key of its own (seen live), so the
+    // stored secrets of two tenants differ whether the secrets do or not.
+    let converted = [&a, &b].iter().any(|s| s.manifest.converted_from.is_some());
+    if a_keeps && b_keeps && !converted && a.manifest.tsg_id != b.manifest.tsg_id {
+        eprintln!(
+            "note: {} and {} are of two different tenants, each of which stores its secrets \
+             in a form of its own, so stored secrets are not compared",
+            a.shown, b.shown
+        );
+        let foreign = || {
+            std::sync::Arc::new(MissingSecrets {
+                foreign: true,
+                ..Default::default()
+            })
+        };
+        (a, b) = (
+            a.with_missing_secrets(foreign()),
+            b.with_missing_secrets(foreign()),
+        );
+    }
     let (a_holds, b_holds) = (a.holds_tenant_secrets(), b.holds_tenant_secrets());
     let (a, b) = (a.tenant_secrets_as(b_holds), b.tenant_secrets_as(a_holds));
     let compared = match with_children {

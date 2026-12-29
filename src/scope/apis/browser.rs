@@ -700,6 +700,7 @@ pub static BROWSER: TenantApi = TenantApi {
             delete_path: "/seb-api/v1/policy/access-and-data/{kind}",
             secret: SecretSpec {
                 paths: BROWSER_RULE_SECRETS,
+                listed: &["controls.enterpriseBrowserPolicies.policies.value"],
                 ..BROWSER_POLICY.secret
             },
             ..BROWSER_POLICY
@@ -733,6 +734,7 @@ pub static BROWSER: TenantApi = TenantApi {
             delete_path: "/seb-api/v1/policy/customization/{kind}",
             secret: SecretSpec {
                 paths: BROWSER_RULE_SECRETS,
+                listed: &["controls.enterpriseBrowserPolicies.policies.value"],
                 ..BROWSER_POLICY.secret
             },
             ..BROWSER_POLICY

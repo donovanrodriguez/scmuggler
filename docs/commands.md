@@ -392,7 +392,10 @@ sent it back. So a snapshot can restore them:
   modified object. The output shows `<secret>` and `<secret, changed>` in
   place of the values.
 - `import` creates and updates objects that hold a secret and sends the
-  stored form. The plan says how many operations do so.
+  stored form. The plan says how many operations do so. For a URL that is
+  printed as `<secret>` because it can hold a credential (the URL of an
+  external dynamic list), a `?` line names the host a create sends to, and
+  an update names it when the URL changes.
 
 Some fields are treated as secret although the API lists their value as
 plain text: the header and parameter values and the URL format of an HTTP
@@ -517,6 +520,8 @@ Each key is the folder (or `snippet <name>`), the collection, the object,
 and the field. Write the secret between the quotes and run the import
 again: the object is then created with it, and the plan shows `<secret>` in
 its place and names the objects that get a secret from the file. An object
+the tenant already has is updated when the file gives a secret for every
+secret field the tenant's object holds, so the update removes none. An object
 whose line is still empty is left out with a `?` line, and so is what names
 it. The file also takes the path of each training
 file of a DLP document type and of each file a Prisma Access Browser rule
@@ -656,7 +661,10 @@ version is compared for what it has. `--jobs` works as for `export`.
 and `<secret, changed>` in place of the values. Against a snapshot from an
 earlier version, which holds `<secret not exported>` where a password or key
 is, secrets are not compared, so two objects that differ only in a secret
-compare as equal.
+compare as equal. The same holds for the stored secrets of two different
+tenants: each tenant stores a secret in a form of its own, so the two forms
+differ also when the secrets are equal, and `diff` says on stderr that it
+did not compare them.
 
 `A` is an object only the second side has, `D` one only the first side has,
 and `M` one that differs, followed by a unified diff of its YAML. By default

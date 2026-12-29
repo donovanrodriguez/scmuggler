@@ -1,4 +1,5 @@
 use crate::json::{self, Value};
+use std::collections::BTreeMap;
 
 /// How the config API lists a secret it stores encrypted. Seen live on
 /// 2026-12-23: a create and a PUT that carry this form store it unchanged.
@@ -278,18 +279,15 @@ pub fn url_secrets(url: &str) -> Vec<String> {
 /// The texts of `body` to hide in a server's answer to the request that
 /// carried it, by the registry paths `secrets` and not by key names: every
 /// text at a path that holds a real secret, whatever its length, and a
-/// text of eight or more characters at a path whose values the API lists
-/// as plain text (a header or parameter value, a URL format, an app
-/// setting, a URL), where a short value such as `no` is no secret and
-/// hiding it would hide most of an error text. The credential parts of a
-/// URL are hidden by themselves too.
-pub fn secrets_to_hide(body: &Value, secrets: &[&str]) -> Vec<String> {
+/// text of eight or more characters at a path of `listed`, the paths the
+/// registry says the API lists as plain text (a header or parameter value,
+/// a URL format, an app setting, a URL), where a short value such as `no`
+/// is no secret and hiding it would hide most of an error text. The
+/// credential parts of a URL are hidden by themselves too.
+pub fn secrets_to_hide(body: &Value, secrets: &[&str], listed: &[&str]) -> Vec<String> {
     let mut hidden = Vec::new();
     for pattern in secrets {
-        let listed = pattern.contains('@')
-            || [".value", "url_format", "ddns_vendor_config"]
-                .iter()
-                .any(|end| pattern.ends_with(end));
+        let listed = listed.contains(pattern);
         let mut placed = Vec::new();
         strings_at_secrets(body, &[pattern], &mut placed);
         for text in placed {
@@ -300,6 +298,53 @@ pub fn secrets_to_hide(body: &Value, secrets: &[&str]) -> Vec<String> {
         }
     }
     hidden
+}
+
+/// The secrets of `v` in the plain form that are URLs, each with its place
+/// as `each_secret_mut` names it: a plan prints such a URL as a secret, and
+/// where it points decides what the object does. Every text at an `@url`
+/// path counts, and a text with a scheme at any other secret path.
+pub fn hidden_urls(v: &Value, secrets: &[&str]) -> BTreeMap<String, String> {
+    let mut urls = BTreeMap::new();
+    for pattern in secrets {
+        let always = pattern.ends_with(URL_SUFFIX);
+        each_secret_mut(&mut v.clone(), &[*pattern], &[], &mut |place, value| {
+            if let Some(url) = plain_text(value) {
+                if always || url.contains("://") {
+                    urls.insert(place.to_string(), url);
+                }
+            }
+            None
+        });
+    }
+    urls
+}
+
+/// True when `new` holds a secret a request can carry at every secret
+/// place where `old` holds one that no request can carry, so that a write
+/// of `new` over `old` removes none of them. `blocked` says whether an
+/// object still holds a secret no request can carry.
+pub fn carries_secrets_of(
+    old: &Value,
+    new: &Value,
+    secrets: &[&str],
+    blocked: &dyn Fn(&Value) -> bool,
+) -> bool {
+    let mut carried = BTreeMap::new();
+    each_secret_mut(&mut new.clone(), secrets, &[], &mut |place, value| {
+        if is_sendable_secret(value) {
+            carried.insert(place.to_string(), value.clone());
+        }
+        None
+    });
+    if carried.is_empty() {
+        return false;
+    }
+    let mut covered = old.clone();
+    each_secret_mut(&mut covered, secrets, &[], &mut |place, _| {
+        carried.get(place).cloned()
+    });
+    !blocked(&covered)
 }
 
 /// Key names that mark a value as a secret whatever its length, for

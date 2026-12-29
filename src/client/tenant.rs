@@ -1288,12 +1288,16 @@ impl ScmClient {
             self.also_hidden.extend(crate::snapshot::secrets_to_hide(
                 &Value::Object(held),
                 &["url"],
+                &[],
             ));
         }
         // The texts, and the credential parts of a URL among them.
         if given {
-            self.also_hidden
-                .extend(crate::snapshot::secrets_to_hide(body, c.secret.paths));
+            self.also_hidden.extend(crate::snapshot::secrets_to_hide(
+                body,
+                c.secret.paths,
+                c.secret.listed,
+            ));
         }
     }
 

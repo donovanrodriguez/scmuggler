@@ -298,18 +298,26 @@ pub fn hide_values(text: &str, hidden: &[String]) -> String {
     // as much of the value as follows it.
     for value in hidden.iter().filter(|v| v.chars().count() >= 12) {
         let head: String = value.chars().take(8).collect();
-        let mut from = 0;
-        while let Some(at) = out[from..].find(head.as_str()) {
-            let start = from + at;
-            let run: usize = out[start..]
+        if !out.contains(head.as_str()) {
+            continue;
+        }
+        // Built in one pass, so the cost does not grow with the square of
+        // a text that repeats the start of a value.
+        let mut built = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(at) = rest.find(head.as_str()) {
+            let run: usize = rest[at..]
                 .chars()
                 .zip(value.chars())
                 .take_while(|(a, b)| a == b)
                 .map(|(a, _)| a.len_utf8())
                 .sum();
-            out.replace_range(start..start + run, HIDDEN);
-            from = start + HIDDEN.len();
+            built.push_str(&rest[..at]);
+            built.push_str(HIDDEN);
+            rest = &rest[at + run..];
         }
+        built.push_str(rest);
+        out = built;
     }
     let lowered: Vec<String> = hidden
         .iter()
@@ -1650,3 +1658,6 @@ mod fix34dsec {
         );
     }
 }
+
+#[cfg(test)]
+mod rev2s;

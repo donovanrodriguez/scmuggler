@@ -763,3 +763,6 @@ mod revrf;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod rev2s;

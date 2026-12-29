@@ -226,7 +226,11 @@ impl ScmClient {
                         path.strip_prefix(c.path)
                             .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', ':']))
                     }) {
-                        plain_texts.extend(crate::snapshot::secrets_to_hide(&wire, c.secret.paths));
+                        plain_texts.extend(crate::snapshot::secrets_to_hide(
+                            &wire,
+                            c.secret.paths,
+                            c.secret.listed,
+                        ));
                     }
                 }
                 wire
