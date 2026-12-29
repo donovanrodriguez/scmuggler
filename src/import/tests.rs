@@ -16608,6 +16608,8 @@ mod item_20 {
         in_snippet(rule(n, name, "x"), "mine")
     }
 
+    mod rev2f_snippets;
+
     /// Mutation review of item 64: the rules of a snippet are never
     /// deleted and created again for their order.
     #[test]
@@ -34190,3 +34192,6 @@ mod revhand {
 
 /// Review of the migration fixes of 2026-12-29.
 mod revmig;
+
+/// Second review of the folder planner (2026-12-29).
+mod rev2f;
