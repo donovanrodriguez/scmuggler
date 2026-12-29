@@ -31857,7 +31857,25 @@ mod rev72_mut {
         assert!(!render(&plan).contains(create), "{}", render(&plan));
         let encrypted = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nEEEE\n\
                              -----END ENCRYPTED PRIVATE KEY-----";
+        // A snapshot that keeps its secrets brings the key with its
+        // passphrase; a placeholder in the place of a key is no key.
         let plan = planned(&held(), &wanted(Some(json!(encrypted))));
+        assert!(!render(&plan).contains(create), "{}", render(&plan));
+        let mut keyed = cert(NEW, Some(json!(encrypted)));
+        set(
+            &mut keyed,
+            "passphrase",
+            json!("scmk1-0123456789abcdef01234567"),
+        );
+        let mut kept = manifest("tsg-src", &[f]);
+        kept.secrets_kept = true;
+        let files = vec![
+            (f, "certificates", vec![keyed]),
+            (f, "decryption-rules", vec![rule()]),
+        ];
+        let bringing = side_with("snap", kept, files).0.secrets_as(true);
+        let (tenant, ids) = held();
+        let plan = planned(&(tenant.secrets_as(true), ids), &bringing);
         assert!(render(&plan).contains(create), "{}", render(&plan));
     }
 

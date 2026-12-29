@@ -260,6 +260,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
     fn lacks_key(&self, at: &Target, reference: &'static Reference, name: &str) -> Result<bool> {
         let (live, snap) = (self.pass.inp.live, self.pass.inp.snap);
         let keys_from_files = &self.pass.inp.keys_from_files;
+        let (scope, cx) = (self.pass.scope, self.pass.cx);
         // A field that uses a certificate with its private key, and a
         // certificate the tenant will hold without one: the API
         // refuses that write (seen live for an inbound inspection
@@ -317,8 +318,22 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             let from_file = |v: &Value| keys_from_files.contains(&(home(v), name.to_string()));
             // A key counts only when the tenant will keep it: the API
             // drops the key of a certificate whose issuing CA it lacks.
+            // A key of the snapshot counts only when this plan writes the
+            // certificate: its collection and its folder or snippet are
+            // compared. Only a key block is a key (a placeholder is none).
+            let written = |v: &Value| {
+                let home = home(v);
+                let home = ContainerRef::of(&home);
+                let compared = match home.is_snippet() {
+                    true => &scope.of_snippets,
+                    false => &scope.in_scope,
+                };
+                compared.iter().any(|c| c.name == *t) && cx.compared(home)
+            };
             let has_key = |v: &Value| {
-                (v.get(keyed.key).is_some_and(|k| k.as_str().is_some()) || from_file(v))
+                (v.get(keyed.key)
+                    .is_some_and(|k| crate::snapshot::is_key_block(k) && written(v))
+                    || from_file(v))
                     && !crate::import::keys_files::issuer_absent(
                         v,
                         (t, &at.folder),
@@ -353,7 +368,9 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                 // object than the one the tenant lists there (an
                 // override of a copy from above): the plan creates
                 // it, with the key the snapshot or a file gives.
-                (Some(theirs), Some(ours)) if home(&theirs) != home(&ours) => !has_key(&ours),
+                (Some(theirs), Some(ours)) if home(&theirs) != home(&ours) && written(&ours) => {
+                    !has_key(&ours)
+                }
                 // The tenant's read says that a certificate has no
                 // key only when it asked for the keys.
                 (Some(theirs), ours) => {
@@ -362,8 +379,8 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                     // certificate once the plan is applied, and
                     // to the tenant's where the snapshot has none.
                     let given = match &ours {
-                        Some(ours) => has_key(ours),
-                        None => from_file(&theirs),
+                        Some(ours) if home(ours) == home(&theirs) => has_key(ours),
+                        _ => from_file(&theirs),
                     };
                     theirs.get(keyed.key) == Some(&Value::Null) && !ca(&theirs) && !given
                 }
