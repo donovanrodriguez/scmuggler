@@ -306,9 +306,15 @@ pub fn secrets_to_hide(body: &Value, secrets: &[&str], listed: &[&str]) -> Vec<S
 /// path counts, and a text with a scheme at any other secret path.
 pub fn hidden_urls(v: &Value, secrets: &[&str]) -> BTreeMap<String, String> {
     let mut urls = BTreeMap::new();
-    for pattern in secrets {
-        let always = pattern.ends_with(URL_SUFFIX);
-        each_secret_mut(&mut v.clone(), &[*pattern], &[], &mut |place, value| {
+    // One walk for the `@url` paths and one for the others, whatever the
+    // number of paths.
+    let (always, by_scheme): (Vec<&str>, Vec<&str>) =
+        secrets.iter().partition(|p| p.ends_with(URL_SUFFIX));
+    for (patterns, always) in [(always, true), (by_scheme, false)] {
+        if patterns.is_empty() {
+            continue;
+        }
+        each_secret_mut(&mut v.clone(), &patterns, &[], &mut |place, value| {
             if let Some(url) = plain_text(value) {
                 if always || url.contains("://") {
                     urls.insert(place.to_string(), url);

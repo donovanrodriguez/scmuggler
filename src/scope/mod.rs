@@ -223,6 +223,8 @@ mod tests;
 pub mod fixtures;
 
 #[cfg(test)]
+mod revrel;
+#[cfg(test)]
 mod sec_review;
 
 /// Tests of the security review of 2026-12-15 (snapshot contents). Each

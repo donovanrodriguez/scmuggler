@@ -1,23 +1,69 @@
-/// The host of a URL without its user info, for a plan line.
-pub fn url_host(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    host.rsplit('@').next().unwrap_or_default()
+/// The hosts a URL can point at, without its user info, for a plan line.
+/// One host for a URL that reads one way. Two for a backslash in the
+/// authority, which parsers that follow the URL standard of browsers take
+/// for the end of the host and others do not. None when no host can be
+/// named without doubt: an `@` behind the authority (a password with `/`,
+/// `?`, or `#` would end the authority early and put the user info in the
+/// place of the host), a `:` that starts no port, or no host at all. The
+/// scheme is taken off as `has_user_info` does it.
+pub fn url_hosts(url: &str) -> Vec<&str> {
+    let rest = after_scheme(url).trim_start_matches('/');
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, behind) = rest.split_at(end);
+    if behind.contains('@') {
+        return Vec::new();
+    }
+    fn host_of(part: &str) -> &str {
+        part.rsplit('@').next().unwrap_or_default()
+    }
+    let mut hosts = Vec::new();
+    if let Some((before, _)) = authority.split_once('\\') {
+        hosts.push(host_of(before));
+    }
+    hosts.push(host_of(authority));
+    match hosts.iter().all(|host| is_plain_host(host)) {
+        true => hosts,
+        false => Vec::new(),
+    }
 }
 
-/// True for a URL whose authority holds user info (`user:password@`).
-/// A scheme followed by any number of slashes (`https://`, `https:/`) and
-/// a scheme-relative `//` are taken off before the authority is read.
-pub fn has_user_info(url: &str) -> bool {
-    let scheme = url
-        .split_once(':')
+/// True for a host with nothing of a credential in it: not empty, no
+/// backslash, and a `:` only in front of a port or inside the brackets of
+/// an IPv6 address.
+fn is_plain_host(host: &str) -> bool {
+    let port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let name = match host.strip_prefix('[').and_then(|h| h.split_once(']')) {
+        Some((_, "")) => return !host.contains('\\'),
+        Some((_, behind)) => {
+            return !host.contains('\\') && behind.strip_prefix(':').is_some_and(port)
+        }
+        None => match host.rsplit_once(':') {
+            Some((name, p)) if port(p) => name,
+            Some(_) => return false,
+            None => host,
+        },
+    };
+    !name.is_empty() && !name.contains([':', '\\'])
+}
+
+/// A URL without its scheme: a scheme followed by a slash (`https://`,
+/// `https:/`) is taken off, and anything else is left as it is.
+fn after_scheme(url: &str) -> &str {
+    url.split_once(':')
         .filter(|(scheme, rest)| {
             let mut chars = scheme.chars();
             chars.next().is_some_and(|c| c.is_ascii_alphabetic())
                 && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
                 && rest.starts_with('/')
         })
-        .map_or(url, |(_, rest)| rest);
+        .map_or(url, |(_, rest)| rest)
+}
+
+/// True for a URL whose authority holds user info (`user:password@`).
+/// A scheme followed by any number of slashes (`https://`, `https:/`) and
+/// a scheme-relative `//` are taken off before the authority is read.
+pub fn has_user_info(url: &str) -> bool {
+    let scheme = after_scheme(url);
     let rest = scheme.trim_start_matches('/');
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     authority.contains('@')

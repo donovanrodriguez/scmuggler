@@ -17,18 +17,27 @@ pub(super) fn hosts_at(c: &TenantCollection, v: &Value) -> BTreeSet<String> {
     let mut hosts = BTreeSet::new();
     snapshot::each_secret_mut(&mut v.clone(), c.secret.not_given, &[], &mut |_, value| {
         if let Some(url) = snapshot::plain_text(value) {
-            hosts.insert(scope::url_host(&url).to_string());
+            hosts.extend(hosts_of(&url));
         }
         None
     });
     // Any URL in the plain form is hidden, whoever wrote it there.
     c.each_secret_url(&mut v.clone(), &mut |url| {
         if let Some(url) = snapshot::plain_text(&Value::from(url)) {
-            hosts.insert(scope::url_host(&url).to_string());
+            hosts.extend(hosts_of(&url));
         }
         None
     });
     hosts
+}
+
+/// What a note names as the host of `url`: every reading of its host, or
+/// a text that says that none can be named. Never a part of the user info.
+fn hosts_of(url: &str) -> Vec<String> {
+    match scope::url_hosts(url).as_slice() {
+        [] => vec!["(no host can be read from the URL without doubt)".to_string()],
+        hosts => hosts.iter().map(|host| host.to_string()).collect(),
+    }
 }
 
 /// The note for a list of names that differs in a locked object.
