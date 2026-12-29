@@ -7989,12 +7989,13 @@ mod rev52_bugs {
         );
     }
 
-    /// `diff tenant:a tenant:b` reads neither side with its stored
-    /// secrets, so two tenants that differ only in a secret compare as
-    /// equal, with no note, while the docs say that `diff` reports a
-    /// changed secret.
+    /// `diff tenant:a tenant:b` reads both sides with their stored
+    /// secrets, so a changed secret is a difference between two reads of
+    /// one tenant. Two different tenants store one secret in two forms
+    /// (seen live, item 66), so between them a stored secret is not
+    /// compared (second review of the secrets area).
     #[test]
-    fn rev52_two_tenants_that_differ_in_a_secret_are_not_reported_as_equal() {
+    fn rev52_two_reads_of_a_tenant_differ_in_a_secret_and_two_tenants_are_not_compared_in_it() {
         let radius = |secret: &str| {
             json!({"name": "r", "protocol": {"PAP": {}},
                    "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812, "secret": secret}]})
@@ -8011,28 +8012,37 @@ mod rev52_bugs {
             Home::folder("Mid"),
             &radius(OTHER),
         );
-        let mut connect = |name: &str| -> Result<(ScmClient, String)> {
-            Ok(match name {
-                "one" => (one.client(), TSG.to_string()),
-                _ => (two.client(), "999".to_string()),
-            })
+        let diff_as = |other_tsg: &str| {
+            let mut connect = |name: &str| -> Result<(ScmClient, String)> {
+                Ok(match name {
+                    "one" => (one.client(), TSG.to_string()),
+                    _ => (two.client(), other_tsg.to_string()),
+                })
+            };
+            let mut out = Vec::new();
+            diff::run_in(
+                "tenant:one",
+                "tenant:two",
+                &[],
+                &[],
+                &[],
+                &mut connect,
+                &mut out,
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap()
         };
-        let mut out = Vec::new();
-        diff::run_in(
-            "tenant:one",
-            "tenant:two",
-            &[],
-            &[],
-            &[],
-            &mut connect,
-            &mut out,
-        )
-        .unwrap();
-        let text = String::from_utf8(out).unwrap();
+        let text = diff_as(TSG);
         assert!(!text.contains("-AQ=="), "{text}");
         assert!(
             text.contains("M Mid/radius-server-profiles/r\n"),
-            "two tenants with different secrets compare as equal:\n{text}"
+            "two reads of a tenant with different secrets compare as equal:\n{text}"
+        );
+        let text = diff_as("999");
+        assert!(!text.contains("-AQ=="), "{text}");
+        assert!(
+            !text.contains("M Mid/radius-server-profiles/r\n"),
+            "the stored forms of two tenants were compared:\n{text}"
         );
     }
 

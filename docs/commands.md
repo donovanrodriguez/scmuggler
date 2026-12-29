@@ -656,7 +656,10 @@ version is compared for what it has. `--jobs` works as for `export`.
 and `<secret, changed>` in place of the values. Against a snapshot from an
 earlier version, which holds `<secret not exported>` where a password or key
 is, secrets are not compared, so two objects that differ only in a secret
-compare as equal.
+compare as equal. The same holds for the stored secrets of two different
+tenants: each tenant stores a secret in a form of its own, so the two forms
+differ also when the secrets are equal, and `diff` says on stderr that it
+did not compare them.
 
 `A` is an object only the second side has, `D` one only the first side has,
 and `M` one that differs, followed by a unified diff of its YAML. By default
