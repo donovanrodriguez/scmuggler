@@ -2286,3 +2286,7 @@ fn add_detail_page(
         None => Err("a page had another shape".to_string()),
     }
 }
+
+/// Review of the fixes of 2026-12-29.
+#[cfg(test)]
+mod revrel;
