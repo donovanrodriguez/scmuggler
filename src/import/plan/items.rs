@@ -16,8 +16,10 @@ use crate::import::{
 use crate::json::Value;
 use crate::snapshot::{self, IdLookup, ObjectKey};
 use crate::text::printable;
+use std::cell::RefCell;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Fields a snapshot keeps that the API's request schema does not have (see
@@ -74,6 +76,74 @@ struct ListingCache {
     other_rulebase: BTreeMap<Place, BTreeMap<ObjectKey, bool>>,
     /// Where the snapshot's listing of a place has each object.
     snapshot_order: BTreeMap<Place, BTreeMap<ObjectKey, usize>>,
+    /// Where the tenant's listing of a place holds each value the API
+    /// takes once along a folder's line. Behind a `RefCell`, because the
+    /// checks that ask it only read the planner.
+    holders: RefCell<BTreeMap<Place, Rc<Holders>>>,
+}
+
+/// The objects of one listing of the tenant by the values they hold under
+/// the keys of `Collection::unique_in_line`.
+struct Holders {
+    items: SharedItems,
+    /// By key and value, the indexes of the objects that hold the value,
+    /// in the order of the listing.
+    at: BTreeMap<&'static str, BTreeMap<String, Vec<usize>>>,
+}
+
+impl Holders {
+    fn of(c: &Collection, items: SharedItems) -> Holders {
+        #[cfg(test)]
+        HOLDERS_BUILT.with(|n| n.set(n.get() + 1));
+        let mut at: BTreeMap<&'static str, BTreeMap<String, Vec<usize>>> = BTreeMap::new();
+        for key in c.shape.unique_in_line {
+            let by_value = at.entry(*key).or_default();
+            for (i, v) in items.iter().enumerate() {
+                if let Some(value) = v.get(key).and_then(Value::as_str) {
+                    match by_value.get_mut(value) {
+                        Some(holders) => holders.push(i),
+                        None => {
+                            by_value.insert(value.to_string(), vec![i]);
+                        }
+                    }
+                }
+            }
+        }
+        Holders { items, at }
+    }
+
+    /// The first object of the listing that holds `wanted` under `key` and
+    /// is not the object called `name`.
+    fn other(&self, c: &Collection, key: &str, wanted: &str, name: &str) -> Option<&Value> {
+        let other = |v: &&Value| c.key_of(v).is_some_and(|other| other != name);
+        let holders = self.at.get(key).and_then(|by_value| by_value.get(wanted));
+        let mut holders = holders.into_iter().flatten().map(|i| &self.items[*i]);
+        let found = holders.find(other);
+        // Every test that plans checks the index against the walk of the
+        // listing it replaced.
+        #[cfg(test)]
+        {
+            let holds = |v: &&Value| v.get(key).and_then(Value::as_str) == Some(wanted);
+            let walked = self.items.iter().find(|v| holds(v) && other(v));
+            assert_eq!(
+                found.map(std::ptr::from_ref),
+                walked.map(std::ptr::from_ref)
+            );
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static HOLDERS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many indexes of held values the passes on this thread built since
+/// the last call.
+#[cfg(test)]
+pub(in crate::import) fn holder_indexes_built() -> usize {
+    HOLDERS_BUILT.with(std::cell::Cell::take)
 }
 
 /// Changes the item loop does not plan where it meets them.
@@ -389,9 +459,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // compared, and planned or noted, where the snippet holds it.
         if let Some(snippet) = object.snippet.as_deref().filter(|_| !in_snippet) {
             // A new folder lists what it inherits, which is no change.
-            if cx.is_new_folder(&place.folder)
-                && !cx.attached_final(&place.folder).contains(snippet)
-            {
+            if cx.is_new_folder(&place.folder) && !cx.has_attached_final(&place.folder, snippet) {
                 return true;
             }
             let at_snippet = holds_snippet(snap, snippet)
@@ -627,7 +695,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             // change, because it has no id before the folder is written.
             let arrives = kind == Kind::Create
                 && !cx.is_new_folder(&place.folder)
-                && !cx.attached_before(&place.folder).contains(name.as_str());
+                && !cx.has_attached_before(&place.folder, name.as_str());
             let own_rules = || -> Result<bool> {
                 let wanted = listing_of(snap, &place.folder, c.name)?.unwrap_or_default();
                 Ok(wanted.iter().any(|v| {
@@ -1130,17 +1198,33 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         Ok(true)
     }
 
+    /// The index of the values the tenant's listing of `container` holds
+    /// in the collection, built when a pass first asks for it.
+    fn holders(
+        &self,
+        container: &ContainerKey,
+        c: &'static Collection,
+        items: SharedItems,
+    ) -> Rc<Holders> {
+        let mut kept = self.cache.holders.borrow_mut();
+        let place = Place::new(container.clone(), c.name);
+        Rc::clone(
+            kept.entry(place)
+                .or_insert_with(|| Rc::new(Holders::of(c, items))),
+        )
+    }
+
     /// Gives what the tenant lists in the collection for the object's line,
     /// for a collection with a value the API takes once along a line. A
     /// folder this plan creates starts with what the first folder above it
     /// that the tenant has lists.
-    fn line_listing(&self, s: &Subject, st: &mut PassState) -> Result<SharedItems> {
+    fn line_listing(&self, s: &Subject, st: &mut PassState) -> Result<Option<Rc<Holders>>> {
         let folder_key = &s.loc.folder_key;
         let c = s.c;
         let live = self.pass.inp.live;
         let cx = self.pass.cx;
         Ok(match c.shape.unique_in_line.is_empty() {
-            true => SharedItems::default(),
+            true => None,
             false => {
                 let mut listed_in = folder_key.clone();
                 let mut steps = 0;
@@ -1172,7 +1256,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                         c.name
                     ));
                 }
-                listing.unwrap_or_default()
+                Some(self.holders(&listed_in, c, listing.unwrap_or_default()))
             }
         })
     }
@@ -1202,10 +1286,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         let mut holds = String::new();
         let taken = c.shape.unique_in_line.iter().find_map(|key| {
             let wanted = value.get(key).and_then(Value::as_str)?;
-            let holder = tenant_listing.iter().find(|v| {
-                v.get(key).and_then(Value::as_str) == Some(wanted)
-                    && c.key_of(v).is_some_and(|other| other != *name)
-            })?;
+            let holder = tenant_listing.as_ref()?.other(c, key, wanted, name)?;
             let place = match (holder.get("snippet"), holder.get("folder")) {
                 (Some(Value::String(snippet)), _) => {
                     format!("snippet {}", printable(snippet))
@@ -1450,15 +1531,13 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // taken to be refused as a create is (the create was seen).
         if !in_snippet && !c.shape.unique_in_line.is_empty() {
             let listing = listing_of(live, folder_key.as_str(), c.name)?.unwrap_or_default();
+            let listing = self.holders(folder_key, c, listing);
             let taken = c.shape.unique_in_line.iter().find_map(|key| {
                 let wanted = after.get(key).and_then(Value::as_str)?;
                 if before.get(key).and_then(Value::as_str) == Some(wanted) {
                     return None;
                 }
-                let holder = listing.iter().find(|v| {
-                    v.get(key).and_then(Value::as_str) == Some(wanted)
-                        && c.key_of(v).is_some_and(|other| other != *name)
-                })?;
+                let holder = listing.other(c, key, wanted, name)?;
                 let held_as = c.key_of(holder).unwrap_or_default();
                 let place = match holder.get("folder") {
                     Some(Value::String(folder)) => printable(folder),

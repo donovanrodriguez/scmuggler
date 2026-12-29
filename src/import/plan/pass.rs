@@ -89,7 +89,7 @@ pub(super) struct PassState {
     /// The creates of this pass that are not planned because another object
     /// holds their value or because they name such a create, each with the
     /// reason as a note says it. What names one of them is held back.
-    pub(super) not_created: BTreeMap<ObjectAt, String>,
+    pub(super) not_created: NotCreated,
     /// The objects whose update is left out because it names an object this
     /// plan does not create, each with the reason. Such an object keeps
     /// naming what it names in the tenant, which can block a delete.
@@ -103,11 +103,91 @@ pub(super) struct PassState {
     pub(super) rules_left: Vec<String>,
 }
 
+/// The creates a pass does not plan, each with its reason, and the same by
+/// the name of the object, because a check of a write asks by the name it
+/// holds.
+#[derive(Default)]
+pub(super) struct NotCreated {
+    reasons: BTreeMap<ObjectAt, String>,
+    by_name: BTreeMap<String, BTreeSet<ObjectAt>>,
+}
+
+impl NotCreated {
+    /// Records a create that is not planned. Returns the reason it had.
+    pub(super) fn insert(&mut self, at: ObjectAt, why: String) -> Option<String> {
+        let named = self.by_name.entry(at.name.clone()).or_default();
+        named.insert(at.clone());
+        self.reasons.insert(at, why)
+    }
+
+    /// The creates of objects called `name` with their reasons, in the
+    /// order of the objects.
+    pub(super) fn named<'s>(
+        &'s self,
+        name: &str,
+    ) -> impl Iterator<Item = (&'s ObjectAt, &'s String)> + 's {
+        let named = self.by_name.get(name).into_iter().flatten();
+        named.filter_map(|at| self.reasons.get_key_value(at))
+    }
+}
+
 impl PassState {
     /// Adds a note unless the same text was added through here before.
     pub(super) fn note_once(&mut self, text: String) {
         if self.noted.insert(text.clone()) {
             self.notes.push(text);
         }
+    }
+}
+
+#[cfg(test)]
+mod not_created {
+    use super::NotCreated;
+    use crate::import::{ContainerKey, ObjectAt};
+    use std::collections::BTreeMap;
+
+    /// The lookup by name gives what a scan of every create gave, in the
+    /// same order, and passes no create of another name.
+    #[test]
+    fn the_creates_of_a_name_are_the_ones_a_scan_of_all_finds_in_its_order() {
+        let folders = ["All", "Al", "\u{0}snippet\u{0}s", "Zed"];
+        let collections = ["zones", "addresses", "tunnel-interfaces"];
+        let names = ["a", "b", "ab", "", "A"];
+        let mut held = NotCreated::default();
+        let mut scan: BTreeMap<ObjectAt, String> = BTreeMap::new();
+        let mut n = 0;
+        // Inserted in an order that is not the order of the objects, some
+        // of them twice with another reason.
+        for round in 0..2 {
+            for name in names.iter().rev() {
+                for collection in collections {
+                    for folder in folders.iter().rev() {
+                        n += 1;
+                        if (n + round) % 3 == 0 {
+                            continue;
+                        }
+                        let at = ObjectAt::new(ContainerKey::folder(*folder), collection, *name);
+                        let why = format!("reason {n}");
+                        assert_eq!(held.insert(at.clone(), why.clone()), scan.insert(at, why));
+                    }
+                }
+            }
+        }
+        for name in names.iter().chain(&["missing"]) {
+            let found: Vec<(&ObjectAt, &String)> = held.named(name).collect();
+            let wanted: Vec<(&ObjectAt, &String)> =
+                scan.iter().filter(|(at, _)| at.name == *name).collect();
+            assert_eq!(found.len(), wanted.len());
+            assert!(found
+                .iter()
+                .zip(&wanted)
+                .all(|(a, b)| a.0 == b.0 && a.1 == b.1));
+            assert!(found.iter().all(|(at, _)| at.name == *name));
+        }
+        assert_eq!(
+            held.named("a").count(),
+            scan.keys().filter(|at| at.name == "a").count()
+        );
+        assert!(held.named("a").count() > 3);
     }
 }

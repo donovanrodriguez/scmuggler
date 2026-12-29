@@ -415,9 +415,8 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         // one of the collections the reference can name: the name is
         // the one of the object that was left out, and no listing that
         // was read resolves it.
-        let cause = st.not_created.iter().find(|(held, _)| {
-            held.name == name
-                && reference.to.contains(&held.collection)
+        let cause = st.not_created.named(name).find(|(held, _)| {
+            reference.to.contains(&held.collection)
                 && cx.can_name(at.container(), held.container.as_ref())
         });
         // A field that holds only object names and a few words: a

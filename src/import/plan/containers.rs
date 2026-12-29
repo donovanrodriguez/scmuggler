@@ -33,6 +33,12 @@ pub(super) struct Containers<'a> {
     pub(super) attached_after: BTreeMap<String, BTreeSet<String>>,
     /// The tenant's folder tree with the folders this plan creates.
     pub(super) tree: Tree,
+    /// The snippets each folder has attached itself, in the tenant now or
+    /// once the plan ran.
+    attached_ever: BTreeMap<String, BTreeSet<String>>,
+    /// The folders of the tenant and of this plan that list the objects of
+    /// each snippet, now or once the plan ran.
+    listed_by: BTreeMap<String, Vec<String>>,
     /// The snippet definitions the tenant listed, when it was read for them.
     live_definitions: Option<Vec<Value>>,
     /// The snippets whose objects this plan may write: the snapshot holds
@@ -72,10 +78,13 @@ impl<'a> Containers<'a> {
             new_folders,
             attached_after,
             tree,
+            attached_ever: BTreeMap::new(),
+            listed_by: BTreeMap::new(),
             live_definitions,
             snippet_names: Vec::new(),
             containers: Vec::new(),
         };
+        cx.index_attachments();
         // The snippets whose objects this plan may write: the snapshot holds
         // them, and the tenant holds them or gets them from this plan.
         cx.snippet_names = snap
@@ -141,8 +150,43 @@ impl<'a> Containers<'a> {
         self.snippet_names.iter().any(|n| n == name)
     }
 
+    /// Indexes the attachments: what each folder has attached before or
+    /// after the plan, and the folders that list each snippet. The tree and
+    /// the attachments do not change after this.
+    fn index_attachments(&mut self) {
+        let data = self.live.manifest().snippets.as_ref();
+        let mut ever: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (folder, names) in data.into_iter().flat_map(|s| &s.attached) {
+            let of_folder = ever.entry(folder.clone()).or_default();
+            of_folder.extend(names.iter().cloned());
+        }
+        for (folder, names) in &self.attached_after {
+            let of_folder = ever.entry(folder.clone()).or_default();
+            of_folder.extend(names.iter().cloned());
+        }
+        let live_folders = self.live.manifest().folders.iter();
+        let tenant_folders = live_folders
+            .map(|f| f.name.as_str())
+            .chain(self.new_folders.iter().map(|(name, _)| name.as_str()));
+        let mut listed_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for folder in tenant_folders {
+            for above in self.tree.up(folder) {
+                for snippet in ever.get(above).into_iter().flatten() {
+                    let folders = listed_by.entry(snippet.clone()).or_default();
+                    if folders.last().map(String::as_str) != Some(folder) {
+                        folders.push(folder.to_string());
+                    }
+                }
+            }
+        }
+        self.attached_ever = ever;
+        self.listed_by = listed_by;
+    }
+
     /// The snippets attached to the folder in the tenant now.
     pub(super) fn attached_before(&self, folder: &str) -> BTreeSet<&'a str> {
+        #[cfg(test)]
+        SETS_BUILT.with(|n| n.set(n.get() + 1));
         let data = self.live.manifest().snippets.as_ref();
         let names = data.and_then(|s| s.attached.get(folder));
         names.into_iter().flatten().map(String::as_str).collect()
@@ -153,24 +197,65 @@ impl<'a> Containers<'a> {
     /// every other folder keeps what it has.
     pub(super) fn attached_final(&self, folder: &str) -> BTreeSet<&str> {
         match self.attached_after.get(folder) {
-            Some(names) => names.iter().map(String::as_str).collect(),
+            Some(names) => {
+                #[cfg(test)]
+                SETS_BUILT.with(|n| n.set(n.get() + 1));
+                names.iter().map(String::as_str).collect()
+            }
             None => self.attached_before(folder),
+        }
+    }
+
+    /// True when the snippet is attached to the folder itself in the
+    /// tenant now (`attached_before` asked for one name).
+    pub(super) fn has_attached_before(&self, folder: &str, snippet: &str) -> bool {
+        let data = self.live.manifest().snippets.as_ref();
+        let names = data.and_then(|s| s.attached.get(folder));
+        names.is_some_and(|names| names.iter().any(|n| n == snippet))
+    }
+
+    /// True when the snippet is attached to the folder itself once the
+    /// plan ran (`attached_final` asked for one name).
+    pub(super) fn has_attached_final(&self, folder: &str, snippet: &str) -> bool {
+        match self.attached_after.get(folder) {
+            Some(names) => names.contains(snippet),
+            None => self.has_attached_before(folder, snippet),
         }
     }
 
     /// Whether a folder lists the objects of a snippet now: the snippet is
     /// attached to it or to a folder above it.
     pub(super) fn was_attached(&self, folder: &str, snippet: &str) -> bool {
+        let mut line = self.tree.up(folder);
+        let was = line.any(|f| self.has_attached_before(f, snippet));
+        #[cfg(test)]
+        assert_eq!(was, self.attached_by_sets(folder, snippet, false));
+        was
+    }
+
+    /// `was_attached` (or `will_be_attached` with `after`) as it was: a
+    /// set of the attached snippets for every folder of the line.
+    #[cfg(test)]
+    fn attached_by_sets(&self, folder: &str, snippet: &str, after: bool) -> bool {
+        let data = self.live.manifest().snippets.as_ref();
+        let attached = |f: &str| -> BTreeSet<&str> {
+            let before = data.and_then(|s| s.attached.get(f));
+            match self.attached_after.get(f).filter(|_| after) {
+                Some(names) => names.iter().map(String::as_str).collect(),
+                None => before.into_iter().flatten().map(String::as_str).collect(),
+            }
+        };
         let line = self.tree.lineage(folder);
-        line.iter()
-            .any(|f| self.attached_before(f).contains(snippet))
+        line.iter().any(|f| attached(f).contains(snippet))
     }
 
     /// Whether a folder lists the objects of a snippet once the plan ran.
     pub(super) fn will_be_attached(&self, folder: &str, snippet: &str) -> bool {
-        let line = self.tree.lineage(folder);
-        line.iter()
-            .any(|f| self.attached_final(f).contains(snippet))
+        let mut line = self.tree.up(folder);
+        let will = line.any(|f| self.has_attached_final(f, snippet));
+        #[cfg(test)]
+        assert_eq!(will, self.attached_by_sets(folder, snippet, true));
+        will
     }
 
     /// Whether the snapshot has the snippet attached to the folder or to a
@@ -186,9 +271,22 @@ impl<'a> Containers<'a> {
     /// True when `folder` lists the objects of `container`, a folder name or
     /// a snippet key, now or once the plan ran.
     pub(super) fn lists(&self, folder: &str, container: ContainerRef) -> bool {
+        let lists = self.lists_indexed(folder, container);
+        // Every test that plans checks the index against the walk it
+        // replaced.
+        #[cfg(test)]
+        assert_eq!(lists, self.lists_by_walk(folder, container));
+        lists
+    }
+
+    fn lists_indexed(&self, folder: &str, container: ContainerRef) -> bool {
         match container.snippet() {
             Some(snippet) => {
-                self.was_attached(folder, snippet) || self.will_be_attached(folder, snippet)
+                let attached = |f: &str| {
+                    let names = self.attached_ever.get(f);
+                    names.is_some_and(|names| names.contains(snippet))
+                };
+                self.tree.up(folder).any(attached)
             }
             None => self.tree.sees(folder, container.as_str()),
         }
@@ -199,17 +297,68 @@ impl<'a> Containers<'a> {
     /// that lists it, so it can name what such a folder lists, and what a
     /// folder below one defines.
     pub(super) fn can_name(&self, from: ContainerRef, to: ContainerRef) -> bool {
+        let can = self.can_name_indexed(from, to);
+        #[cfg(test)]
+        assert_eq!(can, self.can_name_by_walk(from, to));
+        can
+    }
+
+    /// `lists` as it was before the attachments were indexed: the sets of
+    /// every folder of the line, before and after the plan.
+    #[cfg(test)]
+    fn lists_by_walk(&self, folder: &str, container: ContainerRef) -> bool {
+        let data = self.live.manifest().snippets.as_ref();
+        let before = |f: &str| -> BTreeSet<&str> {
+            let names = data.and_then(|s| s.attached.get(f));
+            names.into_iter().flatten().map(String::as_str).collect()
+        };
+        let after = |f: &str| -> BTreeSet<&str> {
+            match self.attached_after.get(f) {
+                Some(names) => names.iter().map(String::as_str).collect(),
+                None => before(f),
+            }
+        };
+        match container.snippet() {
+            Some(snippet) => {
+                let line = self.tree.lineage(folder);
+                line.iter().any(|f| before(f).contains(snippet))
+                    || line.iter().any(|f| after(f).contains(snippet))
+            }
+            None => self.tree.sees(folder, container.as_str()),
+        }
+    }
+
+    /// `can_name` as it was: a walk over every folder of the tenant and of
+    /// this plan.
+    #[cfg(test)]
+    fn can_name_by_walk(&self, from: ContainerRef, to: ContainerRef) -> bool {
         let live_folders = self.live.manifest().folders.iter();
         let mut tenant_folders = live_folders
             .map(|f| f.name.as_str())
             .chain(self.new_folders.iter().map(|(name, _)| name.as_str()));
         match from.snippet() {
-            None => self.lists(from.as_str(), to),
+            None => self.lists_by_walk(from.as_str(), to),
             Some(_) if from == to => true,
             Some(_) => tenant_folders.any(|f| {
-                self.lists(f, from)
-                    && (self.lists(f, to) || (!to.is_snippet() && self.tree.sees(to.as_str(), f)))
+                self.lists_by_walk(f, from)
+                    && (self.lists_by_walk(f, to)
+                        || (!to.is_snippet() && self.tree.sees(to.as_str(), f)))
             }),
+        }
+    }
+
+    fn can_name_indexed(&self, from: ContainerRef, to: ContainerRef) -> bool {
+        match from.snippet() {
+            None => self.lists(from.as_str(), to),
+            Some(_) if from == to => true,
+            // The folders of the tenant and of this plan that list the
+            // snippet.
+            Some(snippet) => {
+                let mut folders = self.listed_by.get(snippet).into_iter().flatten();
+                folders.any(|f| {
+                    self.lists(f, to) || (!to.is_snippet() && self.tree.sees(to.as_str(), f))
+                })
+            }
         }
     }
 
@@ -253,6 +402,18 @@ impl<'a> Containers<'a> {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SETS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many sets of attached snippets the passes on this thread built
+/// since the last call.
+#[cfg(test)]
+pub(in crate::import) fn attachment_sets_built() -> usize {
+    SETS_BUILT.with(std::cell::Cell::take)
 }
 
 /// The targets of the setup creates of the tenant-level plan in one

@@ -34,6 +34,10 @@ pub(super) use state::Kind;
 
 // What only the tests of `import` call from outside the planner.
 #[cfg(test)]
+pub(super) use containers::attachment_sets_built;
+#[cfg(test)]
+pub(super) use items::holder_indexes_built;
+#[cfg(test)]
 pub(super) use items::{body, is_stub};
 #[cfg(test)]
 pub(super) use notes::{provided_notes, snapshot_lacks};

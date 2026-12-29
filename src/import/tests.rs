@@ -17917,6 +17917,41 @@ mod item_20 {
         );
     }
 
+    /// The efficiency stage: a pass asks whether a snippet is attached
+    /// along a folder's line for every copy of a snippet's object, and
+    /// answers from what it indexed once. The sets of attached snippets it
+    /// still builds are per folder, so their number does not grow with the
+    /// copies.
+    #[test]
+    fn planeff_the_attachment_sets_of_a_pass_do_not_grow_with_its_objects() {
+        let built_for = |copies: usize| {
+            let names: Vec<String> = (0..copies).map(|n| format!("t{n:02}")).collect();
+            let own = |name: &String| json!({"id": (id(1)), "name": (name.as_str()), "snippet": "best-practice", "color": "Red"});
+            let copy = |name: &String| {
+                json!({"id": (id(1)), "name": (name.as_str()), "snippet": "best-practice",
+                           "folder": "Leaf", "color": "Red"})
+            };
+            let mut live = base();
+            live.folders.push(("Leaf", "Shared"));
+            live.attached = Vec::new();
+            live.snippets = vec![(
+                "best-practice",
+                vec![("tags", names.iter().map(own).collect())],
+            )];
+            let mut snap = live.clone();
+            snap.attached = vec![("Leaf", vec!["best-practice"])];
+            snap.files = vec![("Leaf", "tags", names.iter().map(copy).collect())];
+            crate::import::plan::attachment_sets_built();
+            let plan = planned(&live, &snap);
+            assert!(plan.ops.is_empty(), "{:?}", lines(&plan));
+            assert_eq!(plan.notes.len(), 2, "{:?}", plan.notes);
+            crate::import::plan::attachment_sets_built()
+        };
+        let (few, many) = (built_for(2), built_for(40));
+        assert!(few > 0);
+        assert_eq!(few, many);
+    }
+
     /// A snippet the plan attaches brings its objects, so a folder
     /// object that names one of them is planned without a note.
     #[test]
@@ -33150,5 +33185,46 @@ mod planeff {
                 after_own: 4,
             }
         );
+    }
+
+    /// A value the API takes once along a folder's line is looked up in
+    /// one index of the tenant's listing per place, however many creates
+    /// ask, and the holder that is found is the one a walk of the listing
+    /// finds.
+    #[test]
+    fn the_held_values_of_a_listing_are_indexed_once_for_all_creates() {
+        let t = "tunnel-interfaces";
+        let unit = |n: u32, name: &str, value: u32| {
+            json!({"id": (id(n)), "name": name, "folder": "All",
+                   "default_value": (format!("tunnel.{value}"))})
+        };
+        let built_for = |creates: u32| {
+            // The tenant holds 30 units; the snapshot has them and new
+            // ones, the first of which wants the unit of a tenant object.
+            let held: Vec<Value> = (0..30)
+                .map(|n| unit(n, &format!("$held{n:02}"), n))
+                .collect();
+            let mut wanted = held.clone();
+            wanted.push(unit(900, "$taken", 7));
+            wanted.extend((1..creates).map(|n| unit(900 + n, &format!("$new{n:02}"), 100 + n)));
+            let live = live(&["All"], vec![("All", t, held)]);
+            let snap = snap(&["All"], vec![("All", t, wanted)]);
+            crate::import::plan::holder_indexes_built();
+            let plan = planned(&live, &snap);
+            assert_eq!(plan.ops.len(), creates as usize - 1, "{:?}", brief(&plan));
+            let note = plan
+                .notes
+                .iter()
+                .find(|n| n.starts_with("All/tunnel-interfaces/$taken: "));
+            let note = note.unwrap_or_else(|| panic!("{:?}", plan.notes));
+            assert!(
+                note.contains("the tenant's tunnel-interfaces/$held07 (folder All) holds the `default_value` `tunnel.7`"),
+                "{note}"
+            );
+            crate::import::plan::holder_indexes_built()
+        };
+        let (few, many) = (built_for(3), built_for(40));
+        assert!(few > 0);
+        assert_eq!(few, many);
     }
 }
