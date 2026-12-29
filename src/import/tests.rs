@@ -19599,7 +19599,7 @@ mod rev72_bug {
             kept.map(|l| format!("{l}\n")).collect()
         });
         edit("manifest.yaml", &|text| {
-            text.replace(env!("CARGO_PKG_VERSION"), "0.3.0")
+            text.replace(&crate::scratch::version_line(), "tool_version: \"0.3.0\"")
         });
         let tenant = vec![clear("cloud-storage")];
         let (importer, _) = with_region("browser", &tenant, "tsg-lab");
@@ -19703,7 +19703,7 @@ mod rev71_bug {
     fn older(snap: &Path) {
         let path = snap.join("manifest.yaml");
         let text = std::fs::read_to_string(&path).unwrap();
-        let now = format!("tool_version: \"{}\"", env!("CARGO_PKG_VERSION"));
+        let now = crate::scratch::version_line();
         assert!(text.contains(&now), "{text}");
         std::fs::write(&path, text.replace(&now, "tool_version: \"0.2.0\"")).unwrap();
     }
@@ -21516,7 +21516,7 @@ mod item_27 {
         fn rev71_sec_an_event_rule_of_an_older_snapshot_is_not_widened() {
             let base = Scratch::new("rev71-sec-event");
             let snap = exported_all(&base, "sdwan", &[]);
-            let now = format!("tool_version: \"{}\"", env!("CARGO_PKG_VERSION"));
+            let now = crate::scratch::version_line();
             retype(&snap, "manifest.yaml", &now, "tool_version: \"0.2.0\"");
             let file = "tenant/sdwan/eventcorrelationpolicyrules.yaml";
             retype(&snap, file, "  resource_ids:\n    - example-sites\n", "");

@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "scmuggler"
-version = "0.4.8"
+version = "1.0.0-rc1"
 dependencies = [
  "clap",
  "ctrlc",

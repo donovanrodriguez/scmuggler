@@ -8606,7 +8606,7 @@ mod certificates54 {
         export_to(&sim, &dir);
         let manifest = dir.join("manifest.yaml");
         let text = std::fs::read_to_string(&manifest).unwrap();
-        let version = format!("tool_version: \"{}\"", env!("CARGO_PKG_VERSION"));
+        let version = crate::scratch::version_line();
         std::fs::write(&manifest, text.replace(&version, "tool_version: \"0.3.0\"")).unwrap();
         sim.seed(
             "device-context-segments",
@@ -8638,7 +8638,7 @@ mod certificates54 {
         );
         let manifest = dir.join("manifest.yaml");
         let text = std::fs::read_to_string(&manifest).unwrap();
-        let version = format!("tool_version: \"{}\"", env!("CARGO_PKG_VERSION"));
+        let version = crate::scratch::version_line();
         assert!(text.contains(&version), "{text}");
         std::fs::write(&manifest, text.replace(&version, "tool_version: \"0.3.0\"")).unwrap();
         let old = import_into(&sim, &dir, false);
@@ -10296,7 +10296,7 @@ mod settings61 {
         export_to(&tenant(), &older);
         let manifest = older.join("manifest.yaml");
         let text = std::fs::read_to_string(&manifest).unwrap();
-        let now = format!("tool_version: \"{}\"\n", env!("CARGO_PKG_VERSION"));
+        let now = format!("{}\n", crate::scratch::version_line());
         assert!(text.contains(&now), "{text}");
         std::fs::write(&manifest, text.replace(&now, "tool_version: \"0.1.0\"\n")).unwrap();
         let target = tenant();
@@ -11194,7 +11194,7 @@ mod rev72_mut {
     fn older(dir: &std::path::Path) {
         let manifest = dir.join("manifest.yaml");
         let text = std::fs::read_to_string(&manifest).unwrap();
-        let version = format!("tool_version: \"{}\"", env!("CARGO_PKG_VERSION"));
+        let version = crate::scratch::version_line();
         assert!(text.contains(&version), "{text}");
         std::fs::write(&manifest, text.replace(&version, "tool_version: \"0.3.0\"")).unwrap();
     }

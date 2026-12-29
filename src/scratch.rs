@@ -37,6 +37,13 @@ impl Drop for Scratch {
     }
 }
 
+/// The `tool_version` line a manifest of this build holds, as the YAML
+/// emitter writes the version (quoted or plain).
+pub fn version_line() -> String {
+    let version = crate::json::Value::from(env!("CARGO_PKG_VERSION"));
+    format!("tool_version: {}", crate::yaml::emit(&version).trim_end())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
