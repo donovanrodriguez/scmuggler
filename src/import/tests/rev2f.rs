@@ -480,7 +480,6 @@ fn ldap_plan(values: &[(&str, &str)]) -> Plan {
 /// has. It must be planned (as a tenant-level update is since item 67),
 /// and no note may say that the snapshot's object holds no secret.
 #[test]
-#[ignore = "fixed by the secrets agent; un-ignore at merge"]
 fn rev2f_an_update_whose_secret_comes_from_the_file_is_planned() {
     let plan = ldap_plan(&[(
         "Shared/ldap-server-profiles/dir/bind_password",
