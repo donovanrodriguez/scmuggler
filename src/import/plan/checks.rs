@@ -437,6 +437,21 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         Ok((in_snapshot, tenant_read))
     }
 
+    /// True for a write in a snippet whose name a folder that lists the
+    /// snippet will hold after the plan, in a collection the reference can
+    /// name. The snippet's own listing does not show such an object.
+    fn held_where_listed(&self, at: &Target, reference: &'static Reference, name: &str) -> bool {
+        let after_names = &self.views.after_names;
+        let Some(snippet) = at.container().snippet() else {
+            return false;
+        };
+        self.pass.cx.listed_by(snippet).any(|folder| {
+            let folder = ContainerRef::of(folder);
+            let holds = |t: &&str| !named(after_names, folder, t, name).is_empty();
+            reference.to.iter().any(holds)
+        })
+    }
+
     /// Holds back a write whose name the snapshot lists and the tenant will
     /// not have after the plan, or notes it where the API does not check.
     fn missing(
@@ -471,7 +486,8 @@ impl<'p> WriteCheck<'_, '_, 'p> {
         let nowhere = !in_snapshot
             && reference.to.iter().any(|t| self.either_holds(t))
             && !reference.words.is_empty()
-            && !reference.words.contains(&name);
+            && !reference.words.contains(&name)
+            && !self.held_where_listed(at, reference, name);
         if (in_snapshot || nowhere) && (tenant_read || cause.is_some()) && !resolves {
             let leaves = self.swaps_rulebase(p);
             if leaves {

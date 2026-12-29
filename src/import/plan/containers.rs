@@ -362,6 +362,13 @@ impl<'a> Containers<'a> {
         }
     }
 
+    /// The folders of the tenant and of this plan that list the snippet,
+    /// before or after the plan.
+    pub(super) fn listed_by(&self, snippet: &str) -> impl Iterator<Item = &str> + '_ {
+        let folders = self.listed_by.get(snippet).into_iter().flatten();
+        folders.map(String::as_str)
+    }
+
     /// A folder or snippet this plan creates holds no rule yet. A created
     /// rule lands below the last item of its container (seen live), so the
     /// rules of such a container are created in the snapshot's order and
