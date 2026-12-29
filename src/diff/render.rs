@@ -111,6 +111,24 @@ pub fn shipped_on_one_side<'a>(item: &Item, shown: &dyn Fn(&Which) -> &'a str) -
             printable(parent),
             shown(&other_side(*side))
         ),
+        OneSided::ParentOnlyUnread { side, parent } => format!(
+            "{subject}: {} did not read this collection for `{}` (the API refused that listing \
+             while it answered for other objects, which may be a passing failure), and {} has \
+             no `{}`, so what belongs to it here is missing from {} and is neither compared \
+             nor created; export {} again",
+            shown(side),
+            printable(parent),
+            shown(&other_side(*side)),
+            printable(parent),
+            shown(side),
+            shown(side)
+        ),
+        OneSided::NamesUnread { side, collection } => format!(
+            "{subject}: names an object of `{collection}`, which {} did not read for every \
+             object it belongs to (the API refused a listing), so the sides differ there only \
+             in what was read; not compared",
+            shown(side)
+        ),
     })
 }
 

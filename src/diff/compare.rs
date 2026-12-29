@@ -796,6 +796,7 @@ fn split_unread(
     api: &TenantApi,
     c: &TenantCollection,
     items: [Vec<Value>; 2],
+    partly: Option<&PartlyRead>,
     report: &mut Vec<Item>,
 ) -> [Vec<Value>; 2] {
     let unread = [
@@ -818,11 +819,151 @@ fn split_unread(
                         count,
                     },
                 });
+                continue;
+            }
+            // The side holds the parent and nothing of what belongs to it
+            // here, and the other side has no such parent to compare with.
+            let holds = |i: usize| partly.is_some_and(|p| p.holds(i, within.parent, parent));
+            if holds(i) && !holds(1 - i) {
+                report.push(Item::ShippedOnOneSide {
+                    subject: tenant_subject(api.name, Some(c.name)),
+                    why: OneSided::ParentOnlyUnread {
+                        side,
+                        parent: parent.clone(),
+                    },
+                });
             }
         }
     }
     let unread = |v: &Value| unread.iter().any(|u| u.iter().any(|p| below(v, p)));
     items.map(|held| held.into_iter().filter(|v| !unread(v)).collect())
+}
+
+/// What the sides hold of an API of which a side did not read a collection
+/// for some parents (`Snapshot::unread_parents`).
+struct PartlyRead {
+    /// The collections each side read for some parents only.
+    partly: [BTreeSet<&'static str>; 2],
+    /// The keys of the objects each side holds, by collection.
+    keys: [BTreeMap<&'static str, BTreeSet<String>>; 2],
+    /// By the side that did not read: the objects the other side holds
+    /// below the parents it did not read, by collection and key.
+    hidden: [BTreeSet<(&'static str, String)>; 2],
+}
+
+impl PartlyRead {
+    /// `None` when both sides read every collection of `api` in whole.
+    fn of(
+        a: &Snapshot,
+        b: &Snapshot,
+        api: &TenantApi,
+        held: &[(&'static TenantCollection, TenantHave, TenantHave)],
+    ) -> Option<PartlyRead> {
+        let sides = [a, b];
+        let unread = |i: usize, c: &TenantCollection| sides[i].unread_parents(api.name, c.name);
+        let any = |c: &&TenantCollection| (0..2).any(|i| !unread(i, c).is_empty());
+        api.collections.iter().find(any)?;
+        let mut found = PartlyRead {
+            partly: Default::default(),
+            keys: Default::default(),
+            hidden: Default::default(),
+        };
+        for (c, have_a, have_b) in held {
+            let items = [have_a, have_b].map(|have| match have {
+                TenantHave::Items(items) => items.as_slice(),
+                _ => &[],
+            });
+            for i in 0..2 {
+                let keys = items[i].iter().filter_map(|v| c.key_of(v)).collect();
+                found.keys[i].insert(c.name, keys);
+                let parents = unread(i, c);
+                if parents.is_empty() {
+                    continue;
+                }
+                found.partly[i].insert(c.name);
+                let below = |v: &&Value| {
+                    c.parent_of(v)
+                        .is_some_and(|p| parents.iter().any(|u| u == p))
+                };
+                let hidden = items[1 - i].iter().filter(below);
+                found.hidden[i].extend(hidden.filter_map(|v| Some((c.name, c.key_of(v)?))));
+            }
+        }
+        Some(found)
+    }
+
+    /// True when side `i` holds the object `key` of `collection`.
+    fn holds(&self, i: usize, collection: &str, key: &str) -> bool {
+        self.keys[i]
+            .get(collection)
+            .is_some_and(|keys| keys.contains(key))
+    }
+
+    /// The collection that side `i` read in part and that explains a
+    /// difference between its object `mine` of `c` and the other side's
+    /// `theirs`: `mine` names an object of it that the side does not hold
+    /// (the id of an object whose listing was refused stays an id), or
+    /// `theirs` names one below a parent the side did not read.
+    fn names_unread(
+        &self,
+        i: usize,
+        c: &TenantCollection,
+        mine: &Value,
+        theirs: &Value,
+    ) -> Option<&'static str> {
+        let pointed = |v: &Value, hit: &dyn Fn(&'static str, &str) -> bool| {
+            let by_ref = c.referenced(v).into_iter().find_map(|(r, n)| {
+                let points = r.points(n);
+                let partly = points.iter().find(|(to, _)| self.partly[i].contains(to))?;
+                points.iter().all(|(to, n)| hit(to, n)).then_some(partly.0)
+            });
+            let by_name = || {
+                let named = c.named(v).into_iter();
+                let mut partly = named.filter(|(_, to, _)| self.partly[i].contains(to));
+                partly.find_map(|(_, to, n)| hit(to, n).then_some(to))
+            };
+            by_ref.or_else(by_name)
+        };
+        pointed(mine, &|to, n| !self.holds(i, to, n)).or_else(|| {
+            let hidden = &self.hidden[i];
+            let by_ref = c.referenced(theirs).into_iter().find_map(|(r, n)| {
+                let points = r.points(n);
+                let hit = points
+                    .iter()
+                    .find(|(to, n)| hidden.contains(&(*to, n.to_string())))?;
+                Some(hit.0)
+            });
+            let by_name = || {
+                let mut named = c.named(theirs).into_iter();
+                named.find_map(|(_, to, n)| hidden.contains(&(to, n.to_string())).then_some(to))
+            };
+            by_ref.or_else(by_name)
+        })
+    }
+
+    /// Turns a change that follows from what a side did not read into a
+    /// line that says so: such a difference is no change of the object.
+    fn not_a_change(&self, api: &TenantApi, c: &TenantCollection, item: Item) -> Item {
+        let Item::Modified { before, after, .. } = &item else {
+            return item;
+        };
+        let sides = [(0, Which::A, before, after), (1, Which::B, after, before)];
+        let found = sides.into_iter().find_map(|(i, side, mine, theirs)| {
+            Some((side, self.names_unread(i, c, mine, theirs)?))
+        });
+        let Some((side, collection)) = found else {
+            return item;
+        };
+        let key = c.key_of(before).unwrap_or_else(|| "?".to_string());
+        Item::ShippedOnOneSide {
+            subject: format!(
+                "{}/{}",
+                tenant_subject(api.name, Some(c.name)),
+                printable(&key)
+            ),
+            why: OneSided::NamesUnread { side, collection },
+        }
+    }
 }
 
 /// Compares the collections of every tenant-level API by object name. Data
@@ -871,6 +1012,7 @@ fn compare_tenant(
             }
             continue;
         }
+        let partly = PartlyRead::of(a, b, api, &held);
         for (c, have_a, have_b) in held {
             let lack = |have: &TenantHave| match have {
                 TenantHave::Not(no) => *no,
@@ -935,7 +1077,8 @@ fn compare_tenant(
                     (items_a, items_b)
                 }
             };
-            let [items_a, items_b] = split_unread(a, b, api, c, [items_a, items_b], items);
+            let [items_a, items_b] =
+                split_unread(a, b, api, c, [items_a, items_b], partly.as_ref(), items);
             let items_b = match a.manifest.tsg_id == b.manifest.tsg_id {
                 true => items_b,
                 false => same_but_files(c, &items_a, items_b),
@@ -944,6 +1087,10 @@ fn compare_tenant(
             let lb = b.load(items_b, &place, false, warnings)?;
             let first = items.len();
             diff_collection(&place, &la, &lb, (false, false), items);
+            if let Some(partly) = &partly {
+                let found = items.split_off(first);
+                items.extend(found.into_iter().map(|i| partly.not_a_change(api, c, i)));
+            }
             if c.plan.standing.is_some() {
                 let found = items.split_off(first);
                 items.extend(

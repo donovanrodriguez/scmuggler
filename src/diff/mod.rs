@@ -705,6 +705,17 @@ pub enum OneSided {
         parent: String,
         count: usize,
     },
+    /// `side` did not read the collection for the parent object `parent`,
+    /// which it holds and the other side does not, so what belongs to that
+    /// parent there is not in `side`.
+    ParentOnlyUnread { side: Which, parent: String },
+    /// The object differs between the sides in what it names of
+    /// `collection`, which `side` did not read for every parent, so the
+    /// difference says nothing about the object.
+    NamesUnread {
+        side: Which,
+        collection: &'static str,
+    },
 }
 
 /// The error for `--snippet` next to a `--collection` selection of which a
