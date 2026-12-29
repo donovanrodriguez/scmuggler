@@ -413,7 +413,10 @@ What differs from the products above:
 - When a tenant answers one of the files below a site, or one of the legacy
   and event policies, in a way scmuggler cannot read, that file is left out
   with a warning and the export goes on. A site that answers HTTP 400 or 404
-  for one kind of config is taken to hold none of it.
+  for one kind of config, while other sites answer, is recorded as not read
+  for it (`unread_parents` in the manifest): `diff` prints a `?` line for
+  what the other side holds there, and `import` plans nothing below that
+  site for that kind of config and does not delete the site.
 - A custom SD-WAN application definition is one whose `app_type` is
   `custom`. Its IP and UDP rules name prefix filters by name.
 - A snapshot from a version before 0.3 holds only a part of the SD-WAN

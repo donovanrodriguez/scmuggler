@@ -485,7 +485,7 @@ impl Manifest {
             .get("folders")
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|e| e.as_str().is_some()));
-        let (tenant, [marked, limited, without, listed, kept]) = tenant_from(v)?;
+        let (tenant, [marked, limited, without, listed, kept, unread]) = tenant_from(v)?;
         let (secrets_kept, tenant_secrets) = match v.get("secrets") {
             None => (false, false),
             Some(mode) if mode.as_str() == Some(SECRETS_KEPT) => (true, false),
@@ -650,6 +650,19 @@ impl Manifest {
             ),
             _ => {}
         }
+        match (v.get(UNREAD_PARENTS).is_some(), unread) {
+            (true, false) => bail!(
+                "the manifest has `{UNREAD_PARENTS}` and lacks the `tenant` entry \
+                 `{PARENTS_MARKER}` that comes with it; export again"
+            ),
+            (false, true) => bail!(
+                "the manifest has the `tenant` entry `{PARENTS_MARKER}` and lacks \
+                 `{UNREAD_PARENTS}`, so it cannot be told which objects the snapshot did not \
+                 read; export again"
+            ),
+            _ => {}
+        }
+        unread_parents_from(v)?;
         check_folders(&m.folders)?;
         check_snippets(&m)?;
         check_tenant(&m)?;
@@ -722,9 +735,9 @@ impl Manifest {
 /// with `--snippet` (`SNIPPET_MARKER`) and the one of an export without
 /// predefined content (`PREDEFINED_MARKER`) after it, in the order of
 /// `MARKERS`; a list that held only markers reads as no `tenant` key.
-fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, [bool; 5])> {
+fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, [bool; 6])> {
     let Some(list) = v.get("tenant") else {
-        return Ok((None, [false; 5]));
+        return Ok((None, [false; 6]));
     };
     let shape = "a mapping with a string \"api\", a list of strings \"collections\", and, when \
                  present, a list of strings \"unavailable\"";
@@ -745,7 +758,7 @@ fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, [bool; 5])> {
         })();
         found.push(entry.with_context(|| format!("tenant[{i}] is not {shape}"))?);
     }
-    let mut seen = [false; 5];
+    let mut seen = [false; 6];
     for (marker, seen) in MARKERS.into_iter().zip(&mut seen) {
         let marked = found.iter().filter(|e| e.api == marker).count();
         if marked > 1 {
@@ -768,13 +781,90 @@ fn tenant_from(v: &Value) -> Result<(Option<Vec<TenantEntry>>, [bool; 5])> {
 
 /// The `tenant` entries that are no API: each marks a manifest key that an
 /// older reader must not ignore.
-const MARKERS: [&str; 5] = [
+const MARKERS: [&str; 6] = [
     CONVERTED_MARKER,
     SNIPPET_MARKER,
     PREDEFINED_MARKER,
     FILES_MARKER,
     SECRETS_MARKER,
+    PARENTS_MARKER,
 ];
+
+/// The manifest key that lists, for a tenant-level collection whose
+/// objects belong to an object of another collection, the parents whose
+/// listing the API refused while other parents answered. The snapshot
+/// holds nothing of the collection for such a parent, which says nothing
+/// about the tenant. It is written only when there is such a parent, with
+/// the `tenant` entry `PARENTS_MARKER`.
+pub const UNREAD_PARENTS: &str = "unread_parents";
+
+/// The `api` of the `tenant` entry that comes with `UNREAD_PARENTS`. As
+/// the other markers, it is no plain name, so a scmuggler that does not
+/// know the key refuses the manifest and cannot plan deletes of what the
+/// snapshot did not read.
+pub const PARENTS_MARKER: &str = "Parents_Not_Read";
+
+/// The parents a side did not read a collection for, by API and
+/// collection, sorted.
+pub type UnreadParents = BTreeMap<(String, String), Vec<String>>;
+
+/// Reads `UNREAD_PARENTS`: a list of mappings with a string `api`, a
+/// string `collection`, and a list of strings `parents` that is not empty.
+pub(super) fn unread_parents_from(v: &Value) -> Result<UnreadParents> {
+    let mut found = UnreadParents::new();
+    let Some(list) = v.get(UNREAD_PARENTS) else {
+        return Ok(found);
+    };
+    let shape = "a mapping with a string \"api\", a string \"collection\", and a list of \
+                 strings \"parents\" that is not empty";
+    let entries = list
+        .as_array()
+        .filter(|entries| !entries.is_empty())
+        .with_context(|| {
+            format!("\"{UNREAD_PARENTS}\" is not a list of entries; each is {shape}")
+        })?;
+    for (i, e) in entries.iter().enumerate() {
+        let entry = (|| {
+            let api = e.get("api")?.as_str()?.to_string();
+            let collection = e.get("collection")?.as_str()?.to_string();
+            let parents = string_list(e.get("parents")?).filter(|p| !p.is_empty())?;
+            Some(((api, collection), parents))
+        })();
+        let (place, mut parents) =
+            entry.with_context(|| format!("{UNREAD_PARENTS}[{i}] is not {shape}"))?;
+        parents.sort();
+        parents.dedup();
+        if found.insert(place, parents).is_some() {
+            bail!("{UNREAD_PARENTS}[{i}] repeats the api and collection of an earlier entry");
+        }
+    }
+    Ok(found)
+}
+
+/// Puts `unread` into the manifest value `m` under `UNREAD_PARENTS`, with
+/// the marker entry. Nothing is written for an empty map.
+pub(super) fn put_unread_parents(m: &mut Value, unread: &UnreadParents) {
+    let Some(map) = m.as_object_mut().filter(|_| !unread.is_empty()) else {
+        return;
+    };
+    let entries = unread.iter().map(|((api, collection), parents)| {
+        let mut e = json::Map::new();
+        e.insert("api".into(), api.as_str().into());
+        e.insert("collection".into(), collection.as_str().into());
+        e.insert("parents".into(), strings(parents));
+        Value::Object(e)
+    });
+    map.insert(UNREAD_PARENTS.into(), Value::Array(entries.collect()));
+    let mut marker = json::Map::new();
+    marker.insert("api".into(), PARENTS_MARKER.into());
+    marker.insert("collections".into(), Value::Array(Vec::new()));
+    match map.get_mut("tenant") {
+        Some(Value::Array(tenant)) => tenant.push(Value::Object(marker)),
+        _ => {
+            map.insert("tenant".into(), Value::Array(vec![Value::Object(marker)]));
+        }
+    }
+}
 
 /// An API's name becomes a directory name under `tenant/`, so it may hold
 /// only lower-case ASCII letters, digits, and `-`, which is what every name

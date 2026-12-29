@@ -1,4 +1,7 @@
-use super::{check_folders, check_snippets, check_tenant, string_list, Manifest};
+use super::{
+    check_folders, check_snippets, check_tenant, put_unread_parents, string_list,
+    unread_parents_from, Manifest, UnreadParents,
+};
 use crate::error::{bail, Context, Result};
 use crate::json::{self, Value};
 use crate::text;
@@ -387,6 +390,17 @@ pub const FILTER_CHILDREN: &str = "filter_children";
 /// `write_manifest`, with `FILTER_CHILDREN` when `filter_children` is set
 /// and the manifest has a `filter`.
 pub fn write_manifest_marked(dir: &Path, m: &Manifest, filter_children: bool) -> Result<()> {
+    write_manifest_with(dir, m, filter_children, &UnreadParents::new())
+}
+
+/// `write_manifest_marked`, with the parents the export did not read a
+/// collection for (`UNREAD_PARENTS`) when there are any.
+pub fn write_manifest_with(
+    dir: &Path,
+    m: &Manifest,
+    filter_children: bool,
+    unread: &UnreadParents,
+) -> Result<()> {
     check_folders(&m.folders).context("write manifest.yaml")?;
     check_snippets(m).context("write manifest.yaml")?;
     check_tenant(m).context("write manifest.yaml")?;
@@ -394,6 +408,7 @@ pub fn write_manifest_marked(dir: &Path, m: &Manifest, filter_children: bool) ->
     if let (true, false, Value::Object(map)) = (filter_children, m.filter.is_empty(), &mut value) {
         map.insert(FILTER_CHILDREN.into(), Value::Bool(true));
     }
+    put_unread_parents(&mut value, unread);
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join(MANIFEST), yaml::emit(&value)).context("write manifest.yaml")
 }
@@ -405,6 +420,12 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest> {
 /// `read_manifest`, and whether the manifest has `FILTER_CHILDREN`. A value
 /// other than a boolean, and the key without a `filter`, fail to load.
 pub fn read_manifest_marked(dir: &Path) -> Result<(Manifest, bool)> {
+    read_manifest_with(dir).map(|(m, children, _)| (m, children))
+}
+
+/// `read_manifest_marked`, and the parents the snapshot did not read a
+/// collection for (`UNREAD_PARENTS`).
+pub fn read_manifest_with(dir: &Path) -> Result<(Manifest, bool, UnreadParents)> {
     let path = dir.join(MANIFEST);
     let raw = match read_file(&path)? {
         Some(raw) => raw,
@@ -434,7 +455,8 @@ pub fn read_manifest_marked(dir: &Path) -> Result<(Manifest, bool)> {
             parse_context()
         );
     }
-    Ok((m, children))
+    let unread = unread_parents_from(&v).with_context(parse_context)?;
+    Ok((m, children, unread))
 }
 
 /// Reads the manifest of a snapshot written before item 5 (`manifest.json`).

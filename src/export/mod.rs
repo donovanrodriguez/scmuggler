@@ -374,7 +374,12 @@ fn write_snapshot(
     }
     // The folders below the named ones came along, so the snapshot covers
     // those subtrees, also a folder that is added there later.
-    snapshot::write_manifest_marked(out, &pulled.manifest, !wanted.exact_folders)?;
+    snapshot::write_manifest_with(
+        out,
+        &pulled.manifest,
+        !wanted.exact_folders,
+        &unread_parents(&pulled.refused_parents),
+    )?;
     if let Some(w) = id_warning(pulled.ids.ambiguous()) {
         eprintln!("{w}");
     }
@@ -515,6 +520,21 @@ pub struct RefusedParents {
     pub collection: &'static str,
     pub key: &'static str,
     pub parents: Vec<String>,
+}
+
+/// `refused` by API and collection, as a snapshot records it and a
+/// comparison reads it.
+pub fn unread_parents(refused: &[RefusedParents]) -> snapshot::UnreadParents {
+    let mut unread = snapshot::UnreadParents::new();
+    let prefix = snapshot::tenant_dir("");
+    for r in refused {
+        let api = r.dir.strip_prefix(&prefix).unwrap_or(&r.dir).to_string();
+        let parents = unread.entry((api, r.collection.to_string())).or_default();
+        parents.extend(r.parents.iter().cloned());
+        parents.sort();
+        parents.dedup();
+    }
+    unread
 }
 
 /// Fails when the snapshot in `held_in` holds, for a collection of

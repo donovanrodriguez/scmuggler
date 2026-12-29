@@ -34172,3 +34172,6 @@ mod revhand {
 
 /// Review of the migration fixes of 2026-12-29.
 mod revmig;
+
+#[cfg(test)]
+mod rev2t;
