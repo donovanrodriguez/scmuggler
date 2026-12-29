@@ -316,6 +316,13 @@ fn is_plan_file(path: &Path, meta: &std::fs::Metadata) -> bool {
         && std::fs::read_to_string(path).is_ok_and(|text| opened(&text).is_ok())
 }
 
+/// True for a path with the name `consume` gives a plan file that is sent.
+fn was_sent(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".sent"))
+}
+
 /// Moves a plan file that is about to be sent to `<file>.sent`, so the same
 /// file cannot be sent a second time. A `.sent` file that is there is
 /// replaced.
@@ -652,6 +659,12 @@ pub fn decode(text: &str, key: &[u8]) -> Result<Saved> {
 pub fn read(path: &Path) -> Result<String> {
     let shown = printable(&path.display().to_string());
     let context = || format!("--apply-plan {shown}");
+    if was_sent(path) {
+        bail!(
+            "--apply-plan {shown}: the name ends in `.sent`, which is where a plan file is \
+             moved before it is sent, so this plan was sent already; make the plan again"
+        );
+    }
     let checked = std::fs::symlink_metadata(path).with_context(context)?;
     if checked.file_type().is_symlink() || !checked.is_file() {
         bail!(

@@ -933,8 +933,11 @@ and the command stops.
 
 A plan is sent once. After the confirmation and before the first request,
 `--apply-plan` moves the file to `<FILE>.sent`, so running the same command
-again finds no plan. This also holds for a run that stops part way: make a
-new plan for what is left. Keep a plan file as private as the tenant's
+again finds no plan, and a file whose name ends in `.sent` is refused. This
+also holds for a run that stops part way: make a new plan for what is left.
+A copy of the plan file that was made before the send is not known to be
+sent, because nothing outside the file records it; it is accepted until the
+plan is 24 hours old, so do not copy plan files. Keep a plan file as private as the tenant's
 config: it holds that config, and its signature lets someone who has the
 file test guesses of the client secret offline.
 

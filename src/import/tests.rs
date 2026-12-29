@@ -4810,6 +4810,9 @@ mod saved_plan {
     use super::*;
     use crate::planfile;
 
+    /// Second review of the saved plans (2c).
+    mod rev2c;
+
     fn limits(brief: bool) -> Limits<'static> {
         Limits {
             map_folders: &[],
