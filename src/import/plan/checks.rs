@@ -2,6 +2,7 @@
 //! tenant will not have, and a delete must not leave a referrer behind.
 
 use super::containers::Containers;
+use super::keyed::KeyCheck;
 use super::pass::{Pass, PassState};
 use super::state::{has_listing, named, Changes, Kind, Listing, Pending, Views};
 use super::{Dependent, DependentWhy, Inherited};
@@ -9,8 +10,8 @@ use crate::client::{self, Reference};
 use crate::diff::{self, Item, Snapshot};
 use crate::error::Result;
 use crate::import::{
-    at_of, collection_named, home_of, listing_of, references, snippet_key, target_label,
-    ContainerRef, ObjectAt, ObjectAtRef, Place, PlaceRef, Target, REFERRERS_SHOWN,
+    at_of, collection_named, home_of, listing_of, references, target_label, ContainerRef, ObjectAt,
+    ObjectAtRef, Place, PlaceRef, Target, REFERRERS_SHOWN,
 };
 use crate::json::Value;
 use crate::snapshot::ObjectKey;
@@ -127,11 +128,25 @@ impl<'r> InheritedNames<'r> {
     }
 }
 
+/// The folder and snippet objects the pass creates or updates.
+pub(super) fn planned_writes(pending: &[Pending]) -> BTreeSet<ObjectAt> {
+    pending
+        .iter()
+        .filter(|p| p.kind != Kind::Delete)
+        .map(|p| at_of(&p.op))
+        .filter(|at| at.tenant.is_none())
+        .map(ObjectAt::of)
+        .collect()
+}
+
 /// What the check of the planned writes reads.
 pub(super) struct WriteCheck<'c, 'a, 'p> {
     pub(super) pass: Pass<'c, 'a>,
     pub(super) views: &'c Views<'c>,
     pub(super) rule_deletes: &'c RuleDeletes<'p>,
+    /// The creates and updates of folder and snippet objects this pass
+    /// plans.
+    pub(super) writes: &'c BTreeSet<ObjectAt>,
 }
 
 impl<'p> WriteCheck<'_, '_, 'p> {
@@ -258,9 +273,6 @@ impl<'p> WriteCheck<'_, '_, 'p> {
     /// True when the field uses a certificate with its private key and the
     /// certificate of that name will be in the tenant without one.
     fn lacks_key(&self, at: &Target, reference: &'static Reference, name: &str) -> Result<bool> {
-        let (live, snap) = (self.pass.inp.live, self.pass.inp.snap);
-        let keys_from_files = &self.pass.inp.keys_from_files;
-        let (scope, cx) = (self.pass.scope, self.pass.cx);
         // A field that uses a certificate with its private key, and a
         // certificate the tenant will hold without one: the API
         // refuses that write (seen live for an inbound inspection
@@ -276,119 +288,15 @@ impl<'p> WriteCheck<'_, '_, 'p> {
             let Some(keyed) = collection_named(t).1.secret.keyed else {
                 continue;
             };
-            let of = |side: &Snapshot| -> Result<Option<Value>> {
-                // The folder's own certificate of the name is the
-                // one a name resolves to there, before a copy from
-                // a folder above or a snippet.
-                let own = |v: &Value| {
-                    v.get("snippet").is_none()
-                        && v.get("folder").and_then(Value::as_str) == Some(&at.folder)
-                };
-                Ok(listing_of(side, &at.folder, t)?.and_then(|items| {
-                    let named = |v: &&Value| v.get("name").and_then(Value::as_str) == Some(name);
-                    items
-                        .iter()
-                        .filter(named)
-                        .find(|v| own(v))
-                        .or_else(|| items.iter().find(named))
-                        .cloned()
-                }))
+            let check = KeyCheck {
+                pass: self.pass,
+                folder: &at.folder,
+                collection: t,
+                keyed,
+                name,
+                writes: self.writes,
             };
-            // The tenant did not list this collection for the
-            // folder (a folder the plan creates, a refusal): only a
-            // certificate the snapshot holds as the folder's own is
-            // known, because the plan creates it as the snapshot has it.
-            let unlisted = listing_of(live, &at.folder, t)?.is_none();
-            // The key export never gives the key of a CA (seen
-            // live), so a CA the tenant holds may have one.
-            let ca = |v: &Value| {
-                matches!(v.get("ca"), Some(Value::Bool(true)))
-                    || v.get("ca").and_then(Value::as_str) == Some("true")
-            };
-            // A key the user gave from a file in this run counts
-            // like a key of the snapshot.
-            let home = |v: &Value| match v.get("snippet").and_then(Value::as_str) {
-                Some(snippet) => snippet_key(snippet),
-                None => v
-                    .get("folder")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&at.folder)
-                    .to_string(),
-            };
-            let from_file = |v: &Value| keys_from_files.contains(&(home(v), name.to_string()));
-            // A key counts only when the tenant will keep it: the API
-            // drops the key of a certificate whose issuing CA it lacks.
-            // A key of the snapshot counts only when this plan writes the
-            // certificate: its collection and its folder or snippet are
-            // compared. Only a key block is a key (a placeholder is none).
-            let written = |v: &Value| {
-                let home = home(v);
-                let home = ContainerRef::of(&home);
-                let compared = match home.is_snippet() {
-                    true => &scope.of_snippets,
-                    false => &scope.in_scope,
-                };
-                compared.iter().any(|c| c.name == *t) && cx.compared(home)
-            };
-            let has_key = |v: &Value| {
-                (v.get(keyed.key)
-                    .is_some_and(|k| crate::snapshot::is_key_block(k) && written(v))
-                    || from_file(v))
-                    && !crate::import::keys_files::issuer_absent(
-                        v,
-                        (t, &at.folder),
-                        (live, snap),
-                        keys_from_files,
-                    )
-                    .unwrap_or(false)
-            };
-            if unlisted {
-                let Some(ours) = of(snap)? else { continue };
-                let above = home(&ours);
-                if above == at.folder {
-                    keyless |= !has_key(&ours);
-                    continue;
-                }
-                // A copy from a folder above: what the tenant's read
-                // says of the certificate where it is defined.
-                let named = |v: &&Value| {
-                    v.get("name").and_then(Value::as_str) == Some(name) && home(v) == above
-                };
-                if let Some(items) = listing_of(live, &above, t)? {
-                    keyless |= items.iter().find(named).is_some_and(|theirs| {
-                        theirs.get(keyed.key) == Some(&Value::Null)
-                            && !ca(theirs)
-                            && !has_key(&ours)
-                    });
-                }
-                continue;
-            }
-            keyless |= match (of(live)?, of(snap)?) {
-                // The snapshot's certificate of the name is another
-                // object than the one the tenant lists there (an
-                // override of a copy from above): the plan creates
-                // it, with the key the snapshot or a file gives.
-                (Some(theirs), Some(ours)) if home(&theirs) != home(&ours) && written(&ours) => {
-                    !has_key(&ours)
-                }
-                // The tenant's read says that a certificate has no
-                // key only when it asked for the keys.
-                (Some(theirs), ours) => {
-                    // A key of the snapshot is added by this plan.
-                    // The name resolves to the snapshot's
-                    // certificate once the plan is applied, and
-                    // to the tenant's where the snapshot has none.
-                    let given = match &ours {
-                        Some(ours) if home(ours) == home(&theirs) => has_key(ours),
-                        _ => from_file(&theirs),
-                    };
-                    theirs.get(keyed.key) == Some(&Value::Null) && !ca(&theirs) && !given
-                }
-                // The plan creates it from the snapshot, without a
-                // key when the snapshot holds none.
-                (None, Some(ours)) => !has_key(&ours),
-                (None, None) => false,
-            };
+            keyless |= check.keyless()?;
         }
         Ok(keyless)
     }

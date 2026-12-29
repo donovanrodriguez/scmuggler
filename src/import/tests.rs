@@ -18515,6 +18515,9 @@ mod item_20 {
     /// plan creates.
     mod revmig_new;
 
+    /// Review of the fixes of 2026-12-29, for folders the plan creates.
+    mod revrel_new;
+
     /// `--snippet`, and a snapshot that `export --snippet` wrote.
     mod snippet_selection {
         use super::*;
@@ -24758,9 +24761,17 @@ mod item_28_rest {
                 let (tenant, ids) = live(&[f], vec![(f, "certificates", theirs)]);
                 let tenant = (tenant.secrets_as(true), ids);
                 let mut plan = planned(&tenant, &snap);
+                let writes = keyed_writes(&plan);
                 note_keys(&mut plan, &|at, body| {
                     let place = (at.collection, at.folder.as_str());
-                    issuer_absent(body, place, (&tenant.0, &snap), &BTreeSet::new()).unwrap()
+                    let arrivals = Arrivals {
+                        sides: (&tenant.0, &snap),
+                        written: &|home, name| {
+                            writes.contains(&(at.collection, home.to_string(), name.to_string()))
+                        },
+                        keys: &BTreeSet::new(),
+                    };
+                    issuer_absent(body, place, &arrivals).unwrap()
                 });
                 plan
             };
@@ -34229,3 +34240,6 @@ mod rev2t;
 
 /// Review of the fix pass (release review 2).
 mod revrel;
+
+/// Review of the fixes of 2026-12-29 (release review 1).
+mod revrel1;

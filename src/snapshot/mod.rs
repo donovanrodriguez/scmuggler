@@ -500,3 +500,7 @@ mod rev59_mut;
 /// Mutation review of item 66 (`each_secret_mut`).
 #[cfg(test)]
 mod rev66_mut;
+
+/// Review of the fixes of 2026-12-29.
+#[cfg(test)]
+mod revrel;

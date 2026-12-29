@@ -6,7 +6,7 @@ use super::write::{CollectionWrites, Draft, Step, Stop, Writing};
 use crate::client;
 use crate::import::keys_files::{without_null_files, NO_FILE};
 use crate::import::secrets::fresh_password;
-use crate::import::tenant_text::{frozen_note, hosts_at};
+use crate::import::tenant_text::{frozen_note, hosts_at, NO_HOST};
 use crate::import::Kind;
 use crate::json::{self, Value};
 use crate::scope;
@@ -229,10 +229,13 @@ pub(super) fn finish(
     // Where the tenant sends something is hidden like a secret, so
     // the plan names the host.
     for host in hosts_at(c, wanted_given) {
+        let to = match host.as_str() {
+            NO_HOST => "the host of a URL that names no host without doubt".to_string(),
+            host => format!("the host `{}`", printable(host)),
+        };
         st.notes.push(format!(
-            "{label}: this {verb} sends to the host `{}` (its URL can hold a credential \
-             and is not shown); check it before applying (the {verb} stays planned)",
-            printable(&host)
+            "{label}: this {verb} sends to {to} (its URL can hold a credential \
+             and is not shown); check it before applying (the {verb} stays planned)"
         ));
     }
     if let Err(why) = c.write_body(wanted, &|_, _| Some((String::new(), None))) {

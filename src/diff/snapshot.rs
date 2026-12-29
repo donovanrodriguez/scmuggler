@@ -431,6 +431,41 @@ impl Snapshot {
         items
     }
 
+    /// The place a secret of `item` is filed under in the file of missing
+    /// secrets, and whether this side holds the object as its own. Only
+    /// what a side holds as its own takes a value of the file and is
+    /// recorded: a copy of an object of a folder the snapshot does not hold
+    /// is not written from it. An object that names no place (a service
+    /// connection) is the one of the listed place.
+    fn secret_place(&self, listed: &str, item: &Value) -> (String, bool) {
+        let text = |key: &str| item.get(key).and_then(Value::as_str);
+        match (text("snippet"), text("folder")) {
+            (Some(snippet), _) => {
+                let held = self
+                    .manifest
+                    .snippets
+                    .as_ref()
+                    .is_some_and(|s| s.entry(snippet).is_some());
+                (format!("snippet {snippet}"), held)
+            }
+            (None, Some(folder)) => (folder.to_string(), self.manifest.folder(folder).is_some()),
+            (None, None) => (listed.to_string(), true),
+        }
+    }
+
+    /// True when the secret at `path` of `item`, an object of the
+    /// collection `name` listed in `listed`, got its value from the file
+    /// of missing secrets in this run.
+    pub fn secret_from_file(&self, name: &str, listed: &str, item: &Value, path: &str) -> bool {
+        let (Some(missing), Some((_, c))) = (&self.missing, client::collection_named(name)) else {
+            return false;
+        };
+        let (place, _) = self.secret_place(listed, item);
+        let object = c.key_of(item).unwrap_or_default();
+        let filled = missing.filled.lock().unwrap_or_else(|e| e.into_inner());
+        filled.contains_key(&format!("{place}/{name}/{object}/{path}"))
+    }
+
     /// Hands out the secrets of `item` that no request can carry as they
     /// are: the value of the file for the place, in the plain form, or
     /// the placeholder. The secrets a create makes anew and the key of a
@@ -446,24 +481,7 @@ impl Snapshot {
         let Some((_, c)) = client::collection_named(name) else {
             return;
         };
-        let text = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_string);
-        let (snippet, folder) = (text("snippet"), text("folder"));
-        // Only what this side holds as its own takes a value of the file
-        // and is recorded: a copy of an object of a folder the snapshot
-        // does not hold is not written from it. An object that names no
-        // place (a service connection) is the one of the listed place.
-        let (place, own) = match (&snippet, &folder) {
-            (Some(snippet), _) => {
-                let held = self
-                    .manifest
-                    .snippets
-                    .as_ref()
-                    .is_some_and(|s| s.entry(snippet).is_some());
-                (format!("snippet {snippet}"), held)
-            }
-            (None, Some(folder)) => (folder.clone(), self.manifest.folder(folder).is_some()),
-            (None, None) => (listed.to_string(), true),
-        };
+        let (place, own) = self.secret_place(listed, item);
         let records = missing.records && own;
         let object = c.key_of(item).unwrap_or_default();
         let mut skip: Vec<&str> = c.secret.new_secret.into_iter().collect();

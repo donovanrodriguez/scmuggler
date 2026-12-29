@@ -13,6 +13,7 @@ mod checks;
 mod containers;
 mod finish;
 mod items;
+mod keyed;
 mod notes;
 mod order;
 mod pass;
@@ -20,7 +21,7 @@ mod rewrite;
 mod sequence;
 mod state;
 
-use checks::{check_deletes, rule_deletes, WriteCheck};
+use checks::{check_deletes, planned_writes, rule_deletes, WriteCheck};
 use containers::Containers;
 use finish::{note_effects, note_left_entries};
 use items::{classify, Classified, ItemPlan, ItemPlanner, ReportIndex};
@@ -317,10 +318,12 @@ fn plan_pass(
     notes::stub_rules(live, &pending, after, &cx, &mut st.notes)?;
 
     let rule_deletes = rule_deletes(&pending);
+    let writes = planned_writes(&pending);
     let check = WriteCheck {
         pass,
         views: &views,
         rule_deletes: &rule_deletes,
+        writes: &writes,
     };
     let snapshot_names = check.check_writes(&report, &pending, &mut st)?;
     check.held_back_chain(&pending, &snapshot_names, &mut st)?;

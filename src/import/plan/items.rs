@@ -1512,9 +1512,20 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // An update that carries a secret for every secret place of
         // the tenant's object (from the file of missing secrets)
         // removes none of them.
+        // Only a secret the user gave in the file counts. A text the
+        // snapshot itself holds at a secret place never replaces a
+        // secret the tenant keeps to itself (the password of a user).
         let carried = |old: &Value| {
+            let snap = self.pass.inp.snap;
+            let listed = &s.loc.place.folder;
+            let mut given = new.clone();
+            snapshot::each_secret_mut(&mut given, c.secret.paths, &[], &mut |path, value| {
+                let from_file = snap.secret_from_file(c.name, listed, after, path);
+                (snapshot::is_sendable_secret(value) && !from_file)
+                    .then(|| Value::from(snapshot::SECRET_PLACEHOLDER))
+            });
             let blocked = |v: &Value| c.holds_unsendable_secret(v);
-            snapshot::carries_secrets_of(old, &new, c.secret.paths, &blocked)
+            snapshot::carries_secrets_of(old, &given, c.secret.paths, &blocked)
         };
         if c.secret.keyed.is_none() && c.holds_unsendable_secret(&old) && !carried(&old) {
             st.note_once(format!(
@@ -1843,18 +1854,30 @@ impl Subject<'_> {
     fn note_hosts(&self, verb: &str, old: Option<&Value>, body: &Value, st: &mut PassState) {
         let secrets = self.c.secret.paths;
         let theirs = old.map(|old| snapshot::hidden_urls(old, secrets));
-        let mut hosts = BTreeSet::new();
+        // What the note says of each URL: its host, both readings of a
+        // host, or that no host can be named. Nothing of the user info.
+        let mut targets = BTreeSet::new();
         for (place, url) in snapshot::hidden_urls(body, secrets) {
-            if theirs.as_ref().and_then(|t| t.get(&place)) != Some(&url) {
-                hosts.insert(crate::scope::url_host(&url).to_string());
+            if theirs.as_ref().and_then(|t| t.get(&place)) == Some(&url) {
+                continue;
             }
+            let shown = |host: &&str| format!("`{}`", printable(host));
+            targets.insert(match crate::scope::url_hosts(&url).as_slice() {
+                [] => "of a URL that names no host without doubt (read the URL in the \
+                       snapshot)"
+                    .to_string(),
+                [host] => shown(host),
+                hosts => format!(
+                    "{} (a backslash in the URL is read in more than one way)",
+                    hosts.iter().map(shown).collect::<Vec<_>>().join(" or ")
+                ),
+            });
         }
-        for host in hosts {
+        for target in targets {
             st.note_once(format!(
-                "{}: this {verb} sends to the host `{}` (its URL can hold a credential \
+                "{}: this {verb} sends to the host {target} (its URL can hold a credential \
                  and is not shown); check it before applying (the {verb} stays planned)",
-                self.label,
-                printable(&host)
+                self.label
             ));
         }
     }
