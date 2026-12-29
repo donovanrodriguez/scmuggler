@@ -14515,6 +14515,22 @@ mod other_rulebases {
         }
     }
 
+    /// The place of a rule in the listing after the plan is the first
+    /// place of its token: a rule named like the marker above it counts
+    /// as being where the marker is, so the rules after it are in order
+    /// and none is deleted for its place.
+    #[test]
+    fn revpeff_a_rule_named_like_a_marker_is_placed_by_the_first_of_the_two() {
+        let m = || marker(500, "s1", F);
+        let (tenant, wanted) = marked_sides(
+            vec![(F, "nat-rules", vec![m(), nat("a"), nat("s1")])],
+            vec![(F, "nat-rules", vec![m(), nat("s1"), nat("a")])],
+        );
+        let plan = planned(&tenant, &wanted);
+        assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+        assert!(left_as_it_is(&plan, "nat-rules"), "{:?}", plan.notes);
+    }
+
     /// A listing that holds a snippet's object under the name of the
     /// folder's own rule (no tenant was seen to list a snippet's rule
     /// in a folder): the own rule is the one that is created again.
@@ -18960,6 +18976,82 @@ mod item_20 {
                 plan.notes
             );
         }
+    }
+    fn revpeff_unit(n: u32, name: &str, value: &str) -> Value {
+        json!({"id": (id(n)), "name": name, "snippet": "mine", "default_value": value})
+    }
+
+    /// A folder that gets a snippet attached by this plan lists the
+    /// snippet's objects once the plan ran: a folder object that names an
+    /// object of that snippet which the plan leaves out is left out too.
+    #[test]
+    fn revpeff_a_snippet_this_plan_attaches_counts_for_what_a_folder_can_name() {
+        let t = "tunnel-interfaces";
+        let mut live = base();
+        live.attached = Vec::new();
+        live.folders.push(("Leaf", "Shared"));
+        live.snippets = vec![("mine", vec![(t, vec![revpeff_unit(1, "$h", "tunnel.1")])])];
+        let mut snap = live.clone();
+        snap.attached = vec![("Leaf", vec!["mine"])];
+        let both = vec![
+            revpeff_unit(1, "$h", "tunnel.1"),
+            revpeff_unit(2, "$n", "tunnel.1"),
+        ];
+        let copies: Vec<Value> = both
+            .iter()
+            .map(|v| with(v.clone(), json!({"folder": "Leaf"})))
+            .collect();
+        snap.snippets = vec![("mine", vec![(t, both)])];
+        let zone = json!({"id": (id(9)), "name": "z", "folder": "Leaf",
+                          "network": {"layer3": ["$n"]}});
+        snap.files = vec![("Leaf", t, copies), ("Leaf", "zones", vec![zone])];
+        let plan = planned(&live, &snap);
+        assert_eq!(lines(&plan), ["update tenant setup/folders/Leaf"]);
+        let note = plan.notes.iter().find(|n| n.starts_with("Leaf/zones/z: "));
+        let note = note.unwrap_or_else(|| panic!("{:?}", plan.notes));
+        assert!(
+            note.contains("names `$n`, which this plan does not create"),
+            "{note}"
+        );
+    }
+
+    /// A snippet that only a folder this plan creates has attached can
+    /// name what that folder lists: an object of the snippet that names an
+    /// object of a folder above which the plan leaves out is left out too.
+    #[test]
+    fn revpeff_a_snippet_of_a_new_folder_can_name_what_the_folder_lists() {
+        let t = "tunnel-interfaces";
+        let unit = |n: u32, name: &str| json!({"id": (id(n)), "name": name, "folder": "All", "default_value": "tunnel.1"});
+        let mut live = base();
+        live.attached = Vec::new();
+        live.snippets = vec![("mine", Vec::new())];
+        live.files = vec![
+            ("All", t, vec![unit(1, "$h")]),
+            ("Shared", t, vec![unit(1, "$h")]),
+        ];
+        let mut snap = live.clone();
+        snap.folders.push(("New", "Shared"));
+        snap.attached = vec![("New", vec!["mine"])];
+        let both = vec![unit(1, "$h"), unit(2, "$n")];
+        let zone = json!({"id": (id(9)), "name": "z", "snippet": "mine",
+                          "network": {"layer3": ["$n"]}});
+        snap.snippets = vec![("mine", vec![("zones", vec![zone.clone()])])];
+        snap.files = vec![
+            ("All", t, both.clone()),
+            ("Shared", t, both.clone()),
+            ("New", t, both),
+            ("New", "zones", vec![with(zone, json!({"folder": "New"}))]),
+        ];
+        let plan = planned(&live, &snap);
+        assert_eq!(
+            lines(&plan),
+            [
+                "create tenant setup/folders/New",
+                "create snippet mine/zones/z"
+            ]
+        );
+        assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+        assert!(plan.notes[0].starts_with("All/tunnel-interfaces/$n: "));
     }
 }
 
@@ -33226,5 +33318,133 @@ mod planeff {
         let (few, many) = (built_for(3), built_for(40));
         assert!(few > 0);
         assert_eq!(few, many);
+    }
+
+    fn revpeff_unit(n: u32, name: &str, folder: &str, value: &str) -> Value {
+        json!({"id": (id(n)), "name": name, "folder": folder, "default_value": value})
+    }
+
+    /// The index of held values is kept per collection: a value an
+    /// ethernet interface does not hold can be held by a tunnel interface
+    /// of the same folder, and the reverse.
+    #[test]
+    fn revpeff_the_held_values_of_one_collection_are_not_asked_for_another() {
+        let (e, t) = ("ethernet-interfaces", "tunnel-interfaces");
+        let tenant: Files = vec![
+            ("All", e, vec![revpeff_unit(1, "$e0", "All", "tunnel.5")]),
+            ("All", t, vec![revpeff_unit(2, "$t0", "All", "tunnel.1")]),
+        ];
+        let wanted: Files = vec![
+            (
+                "All",
+                e,
+                vec![
+                    revpeff_unit(1, "$e0", "All", "tunnel.5"),
+                    revpeff_unit(3, "$e1", "All", "tunnel.1"),
+                ],
+            ),
+            (
+                "All",
+                t,
+                vec![
+                    revpeff_unit(2, "$t0", "All", "tunnel.1"),
+                    revpeff_unit(4, "$t1", "All", "tunnel.1"),
+                    revpeff_unit(5, "$t2", "All", "tunnel.5"),
+                ],
+            ),
+        ];
+        let plan = planned(&live(&["All"], tenant), &snap(&["All"], wanted));
+        assert_eq!(
+            brief(&plan),
+            [
+                "create All/ethernet-interfaces/$e1",
+                "create All/tunnel-interfaces/$t2"
+            ]
+        );
+        assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+        assert!(
+            plan.notes[0].starts_with("All/tunnel-interfaces/$t1: ")
+                && plan.notes[0].contains("tunnel-interfaces/$t0 (folder All) holds"),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    /// The index of held values is kept per folder: a value that is free
+    /// in the listing of the folder above can be taken in the listing of
+    /// the folder below, and the reverse.
+    #[test]
+    fn revpeff_the_held_values_of_one_folder_are_not_asked_for_another() {
+        let t = "tunnel-interfaces";
+        let above = revpeff_unit(1, "$a", "All", "tunnel.1");
+        let own = revpeff_unit(2, "$b", "Branch", "tunnel.2");
+        let new_above = revpeff_unit(3, "$n1", "All", "tunnel.2");
+        let tenant: Files = vec![
+            ("All", t, vec![above.clone()]),
+            ("Branch", t, vec![above.clone(), own.clone()]),
+        ];
+        let wanted: Files = vec![
+            ("All", t, vec![above.clone(), new_above.clone()]),
+            (
+                "Branch",
+                t,
+                vec![
+                    above,
+                    new_above,
+                    own,
+                    revpeff_unit(4, "$n2", "Branch", "tunnel.2"),
+                    revpeff_unit(5, "$n3", "Branch", "tunnel.3"),
+                ],
+            ),
+        ];
+        let plan = planned(
+            &live(&["All", "Branch"], tenant),
+            &snap(&["All", "Branch"], wanted),
+        );
+        assert_eq!(
+            brief(&plan),
+            [
+                "create All/tunnel-interfaces/$n1",
+                "create Branch/tunnel-interfaces/$n3"
+            ]
+        );
+        let note = plan
+            .notes
+            .iter()
+            .find(|n| n.starts_with("Branch/tunnel-interfaces/$n2: "));
+        let note = note.unwrap_or_else(|| panic!("{:?}", plan.notes));
+        assert!(
+            note.contains("tunnel-interfaces/$b (folder Branch) holds"),
+            "{note}"
+        );
+    }
+
+    /// Of two objects that hold a value, the note names the first of the
+    /// tenant's listing, and an object never counts as the holder of its
+    /// own value.
+    #[test]
+    fn revpeff_the_first_holder_of_the_listing_is_the_one_a_note_names() {
+        let t = "tunnel-interfaces";
+        let held = vec![
+            revpeff_unit(1, "$taken", "All", "tunnel.9"),
+            revpeff_unit(2, "$zz", "All", "tunnel.7"),
+            revpeff_unit(3, "$aa", "All", "tunnel.7"),
+        ];
+        let mut wanted = held.clone();
+        wanted.push(revpeff_unit(4, "$new", "All", "tunnel.7"));
+        let plan = planned(
+            &live(&["All"], vec![("All", t, held)]),
+            &snap(&["All"], vec![("All", t, wanted)]),
+        );
+        assert!(plan.ops.is_empty(), "{:?}", brief(&plan));
+        let note = plan
+            .notes
+            .iter()
+            .find(|n| n.starts_with("All/tunnel-interfaces/$new: "));
+        let note = note.unwrap_or_else(|| panic!("{:?}", plan.notes));
+        assert!(
+            note.contains("tunnel-interfaces/$aa (folder All) holds"),
+            "{note}"
+        );
     }
 }

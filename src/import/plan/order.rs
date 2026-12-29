@@ -719,6 +719,9 @@ struct Line {
 
 impl Line {
     fn new(list: Vec<RuleToken>, gap: u128) -> Line {
+        // A gap of 1 leaves no label between two rules, and an insert
+        // would space the labels out for ever.
+        assert!(gap >= 2, "a line needs a gap of at least 2");
         let mut line = Line {
             gap,
             rules: BTreeMap::new(),
