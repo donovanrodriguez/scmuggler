@@ -1,6 +1,6 @@
 use super::pull::{PullCx, PullOut, Working};
 use super::{first_names, warn, RefusedParents};
-use crate::client::{ClientError, ScmClient};
+use crate::client::{self, ClientError, ScmClient};
 use crate::error::{bail, Context, Error, Result};
 use crate::json::Value;
 use crate::scope;
@@ -182,6 +182,10 @@ struct ApiRead {
     again: BTreeMap<&'static str, Vec<Value>>,
     /// The names a later listing asks for, as the API gave them.
     told: BTreeMap<&'static str, BTreeSet<String>>,
+    /// The index behind the last collection whose first page was handed
+    /// to the workers, and the URLs that were asked for.
+    ahead_until: usize,
+    ahead: Vec<String>,
 }
 
 /// What a failed read of the API's config is called in an error.
@@ -318,12 +322,65 @@ fn read_api(
         answered: false,
         again: BTreeMap::new(),
         told: BTreeMap::new(),
+        ahead_until: 0,
+        ahead: Vec::new(),
     };
-    for (at, c) in api.collections.iter().enumerate() {
-        read_tenant_collection(client, cx, out, work, &mut st, at, c)?;
-    }
+    let read = api.collections.iter().enumerate().try_for_each(|(at, c)| {
+        fetch_first_pages_ahead(client, work, &mut st, at)?;
+        read_tenant_collection(client, cx, out, work, &mut st, at, c)
+    });
+    // What was fetched ahead and not taken does not stay for the run.
+    client.forget_ahead(&st.ahead);
+    read?;
     warn_unavailable(&mut out.tenant_warnings, api, &st.entry);
     Ok(Some(st.entry))
+}
+
+/// Hands the first page of the next collections of the API to the worker
+/// threads, at most `client::AHEAD_AT_ONCE` at a time, so that their
+/// listings do not wait for one another.
+///
+/// Nothing is sent ahead before a listing of the API answered: until then
+/// the tenant may not have the product, or the token may be refused, and
+/// such a tenant costs the one request that says so. After that every
+/// collection from `at` on is asked, with these exceptions, which are left
+/// to be read in order: a collection below a parent, one that asks for the
+/// names of another, one that uses the listing of another or is a second
+/// view of one, and one that was listed before the folders.
+fn fetch_first_pages_ahead(
+    client: &mut ScmClient,
+    work: &Working,
+    st: &mut ApiRead,
+    at: usize,
+) -> Result<()> {
+    let api = st.api;
+    if !st.answered || st.absent || at < st.ahead_until {
+        return Ok(());
+    }
+    let next: Vec<(usize, &scope::TenantCollection)> = api
+        .collections
+        .iter()
+        .enumerate()
+        .skip(at)
+        .filter(|(_, c)| {
+            c.within.is_none()
+                && c.links.view_of.is_none()
+                && c.list.reuse.is_none()
+                && c.list.asks_for.is_none()
+                && !work.listed_ahead.contains_key(&(api.name, c.name))
+        })
+        .take(client::AHEAD_AT_ONCE)
+        .collect();
+    st.ahead_until = match next.len() < client::AHEAD_AT_ONCE {
+        true => api.collections.len(),
+        false => next.last().map_or(api.collections.len(), |(i, _)| i + 1),
+    };
+    let collections: Vec<&scope::TenantCollection> = next.into_iter().map(|(_, c)| c).collect();
+    let asked = client
+        .prefetch_tenant(api, &collections)
+        .with_context(|| what(api))?;
+    st.ahead.extend(asked);
+    Ok(())
 }
 
 /// Warns once about the collections of an API that the tenant does not

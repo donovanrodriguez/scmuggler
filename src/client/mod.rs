@@ -313,6 +313,12 @@ pub const REFUSALS_IN_A_ROW: usize = 3;
 
 pub const DEFAULT_JOBS: usize = 4;
 
+/// How many answers are fetched ahead in one call beyond the first pages
+/// of a folder or snippet (`ScmClient::prefetch_more`): the later pages of
+/// one listing, and the first pages of the collections of a tenant-level
+/// API. It bounds the answers that wait in memory.
+pub const AHEAD_AT_ONCE: usize = 16;
+
 /// Upper bound of `--jobs`. The API's rate limit is not documented.
 pub const MAX_JOBS: usize = 8;
 

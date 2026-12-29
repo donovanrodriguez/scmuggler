@@ -146,7 +146,7 @@ impl ScmClient {
 
     /// Drops the kept answers of `urls` that nothing took, so that what a
     /// listing fetched ahead and did not need does not stay for the run.
-    pub(super) fn forget_ahead(&mut self, urls: &[String]) {
+    pub fn forget_ahead(&mut self, urls: &[String]) {
         for url in urls {
             self.prefetched.remove(url);
         }
@@ -659,9 +659,6 @@ impl ScmClient {
             .collect())
     }
 }
-
-/// How many answers `ScmClient::prefetch_more` fetches ahead in one call.
-pub(super) const AHEAD_AT_ONCE: usize = 16;
 
 /// The query of one page of a listing with `limit` and `offset`: `base`
 /// and the two paging parameters. The listing and the pages it fetches

@@ -757,3 +757,87 @@ mod guard {
         assert!(!may(&mut c));
     }
 }
+
+mod first_pages {
+    use super::*;
+    use crate::scope::{self, fixtures};
+
+    /// The first request `list_tenant` sends for a collection has the URL
+    /// that is fetched ahead for it, for every collection of every product
+    /// API that is listed without a parent. With another URL the kept
+    /// answer would never be found.
+    #[test]
+    fn the_first_request_of_every_tenant_listing_has_the_url_that_is_fetched_ahead() {
+        let t = FakeTransport::default();
+        fixtures::queue_all(&t);
+        t.respond(200, &token_body("tok-1", 900));
+        let mut c = client(&t, 200).with_region(Some("americas".to_string()));
+        c.tenant_page_size = Some(100);
+        let mut checked = 0;
+        for (name, found, _) in fixtures::listings() {
+            let api = scope::api(name).unwrap();
+            let coll = api.collection(found).unwrap();
+            if coll.within.is_some() {
+                c.list_tenant_in(api, coll, Some("7")).unwrap();
+                continue;
+            }
+            let before = t.all_requests().len();
+            c.list_tenant(api, coll).unwrap();
+            let sent = t.all_requests();
+            let first = sent[before..]
+                .iter()
+                .find(|r| {
+                    r.method == Method::Get && api.session_path.is_none_or(|s| !r.url.ends_with(s))
+                })
+                .unwrap_or_else(|| panic!("{name}/{found} sent no request"));
+            assert_eq!(first.url, c.first_page_url(api, coll), "{name}/{found}");
+            checked += 1;
+        }
+        assert!(checked > 100, "{checked}");
+    }
+
+    /// The setup listings have the list shape of the config API and go to
+    /// its host.
+    #[test]
+    fn a_setup_listing_is_fetched_ahead_on_the_config_api() {
+        let t = FakeTransport::default();
+        let c = client(&t, 2);
+        let labels = scope::SETUP.collection("labels").unwrap();
+        assert_eq!(
+            c.first_page_url(&scope::SETUP, labels),
+            format!("{API}/config/setup/v1/labels?limit=200&offset=0")
+        );
+    }
+
+    /// Of the collections it is given, the client sends ahead the ones a
+    /// worker may ask: none below a parent, none with headers of its own,
+    /// none of an API with a region header, and no single one.
+    #[test]
+    fn only_requests_a_worker_may_send_are_fetched_ahead() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let (c, by_url) = with_workers(client(&t, 2), 3);
+        let mut c = c.with_region(Some("americas".to_string()));
+        let browser = scope::api("browser").unwrap();
+        let all: Vec<&TenantCollection> = browser.collections.iter().collect();
+        let asked = c.prefetch_tenant(browser, &all[..3]).unwrap();
+        let wanted: Vec<String> = all[..3]
+            .iter()
+            .filter(|coll| coll.within.is_none() && coll.list.headers.is_empty())
+            .map(|coll| c.first_page_url(browser, coll))
+            .collect();
+        assert!(wanted.len() >= 2 && wanted.len() < 3, "{wanted:?}");
+        assert_eq!(asked, wanted);
+        assert!(by_url.other_headers.lock().unwrap().is_empty());
+        c.forget_ahead(&asked);
+        assert!(c.prefetched.is_empty());
+
+        let ztna = scope::api("ztna-connector").unwrap();
+        let all: Vec<&TenantCollection> = ztna.collections.iter().collect();
+        assert!(c.prefetch_tenant(ztna, &all).unwrap().is_empty());
+        let dlp = &scope::DLP;
+        let one: Vec<&TenantCollection> = dlp.collections.iter().take(1).collect();
+        assert!(c.prefetch_tenant(dlp, &one).unwrap().is_empty());
+        assert_eq!(by_url.seen().len(), wanted.len());
+    }
+}

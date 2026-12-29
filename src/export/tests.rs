@@ -10550,3 +10550,271 @@ mod rev76 {
         );
     }
 }
+
+/// The first pages of the collections of a tenant-level API are fetched
+/// ahead once a listing of the API answered.
+mod tenant_first_pages {
+    use super::*;
+    use crate::http::{HttpError, Request, Response, Transport};
+    use crate::scope::{fixtures, TENANT_APIS};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    type Log = Arc<Mutex<Vec<(String, Response)>>>;
+
+    /// A main transport that keeps every request with its answer.
+    struct Recording {
+        inner: FakeTransport,
+        log: Log,
+    }
+
+    impl Transport for Recording {
+        fn send(&self, req: &Request) -> std::result::Result<Response, HttpError> {
+            let answer = self.inner.send(req)?;
+            let key = format!("{} {}", req.method, req.url);
+            self.log.lock().unwrap().push((key, answer.clone()));
+            Ok(answer)
+        }
+    }
+
+    /// A transport that gives each request the answer a recorded run gave
+    /// that method and URL, in the order of that run. The main transport
+    /// and the workers share the answers, and each keeps what it saw.
+    #[derive(Clone)]
+    struct Replay {
+        answers: Arc<Mutex<BTreeMap<String, VecDeque<Response>>>>,
+        seen: Arc<Mutex<Vec<String>>>,
+        other_headers: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Replay {
+        fn of(log: &Log) -> Self {
+            let mut answers: BTreeMap<String, VecDeque<Response>> = BTreeMap::new();
+            for (key, answer) in log.lock().unwrap().iter() {
+                answers
+                    .entry(key.clone())
+                    .or_default()
+                    .push_back(answer.clone());
+            }
+            Self {
+                answers: Arc::new(Mutex::new(answers)),
+                seen: Arc::default(),
+                other_headers: Arc::default(),
+            }
+        }
+
+        /// The same answers for another sender.
+        fn sharing(&self) -> Self {
+            Self {
+                answers: self.answers.clone(),
+                seen: Arc::default(),
+                other_headers: Arc::default(),
+            }
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl Transport for Replay {
+        fn send(&self, req: &Request) -> std::result::Result<Response, HttpError> {
+            let key = format!("{} {}", req.method, req.url);
+            self.seen.lock().unwrap().push(key.clone());
+            for (name, _) in &req.headers {
+                if !name.eq_ignore_ascii_case("authorization") {
+                    self.other_headers.lock().unwrap().push(name.clone());
+                }
+            }
+            let answer = self
+                .answers
+                .lock()
+                .unwrap()
+                .get_mut(&key)
+                .and_then(VecDeque::pop_front);
+            Ok(answer.unwrap_or(Response {
+                status: 500,
+                headers: Vec::new(),
+                body: b"a request the recorded run did not make".to_vec(),
+            }))
+        }
+    }
+
+    /// A pull of the whole tenant in order, with the fixture of every
+    /// product API, and what it asked and got.
+    fn recorded(prepare: &dyn Fn(&FakeTransport)) -> (Pulled, Log) {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.respond(200, &folder_listing(&[("Shared", "")]));
+        for c in EXPORT_PATHS {
+            t.respond(200, &one_rule_or_object(c, "a"));
+        }
+        prepare(&t);
+        let log = Log::default();
+        let main = Recording {
+            inner: t,
+            log: log.clone(),
+        };
+        let mut client = ScmClient::new(Box::new(main), authenticator(&FakeClock::new()))
+            .with_region(Some("americas".to_string()));
+        let pulled = pull(
+            &mut client,
+            "0",
+            &[],
+            &DEFAULT,
+            Purpose::Export { previous: None },
+        )
+        .unwrap();
+        (pulled, log)
+    }
+
+    /// The same pull with workers, from the answers of the recorded one.
+    fn replayed(log: &Log, jobs: usize) -> (Pulled, Replay, Replay) {
+        let main = Replay::of(log);
+        let workers = main.sharing();
+        let shared = workers.clone();
+        let factory: client::TransportFactory =
+            Box::new(move || Ok(Box::new(shared.clone()) as Box<dyn Transport>));
+        let mut client = ScmClient::new(Box::new(main.clone()), authenticator(&FakeClock::new()))
+            .with_region(Some("americas".to_string()))
+            .with_workers(factory, jobs);
+        let pulled = pull(
+            &mut client,
+            "0",
+            &[],
+            &DEFAULT,
+            Purpose::Export { previous: None },
+        )
+        .unwrap();
+        (pulled, main, workers)
+    }
+
+    fn of_api(api: &scope::TenantApi, key: &str) -> bool {
+        key.starts_with(&format!("GET {}{}/", api.base_url, api.prefix))
+    }
+
+    fn same(a: &Pulled, b: &Pulled, why: &str) {
+        assert_eq!(files_text(a), files_text(b), "{why}");
+        assert_eq!(a.manifest.tenant, b.manifest.tenant, "{why}");
+        assert_eq!(a.manifest.folders, b.manifest.folders, "{why}");
+        assert_eq!(a.tenant_warnings, b.tenant_warnings, "{why}");
+        assert_eq!(a.ids.len(), b.ids.len(), "{why}");
+    }
+
+    /// Fetching the first pages ahead changes nothing but the order and
+    /// the time: the same snapshot, the same warnings, and the same set
+    /// of requests, with one or four workers.
+    #[test]
+    fn a_pull_with_workers_asks_the_tenant_level_for_the_same_and_gives_the_same() {
+        let (expected, log) = recorded(&|t| fixtures::queue_all(t));
+        let mut in_order: Vec<String> =
+            log.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+        for jobs in [1, 4] {
+            let (pulled, main, workers) = replayed(&log, jobs);
+            same(&pulled, &expected, &format!("jobs {jobs}"));
+            let mut asked = main.seen();
+            asked.extend(workers.seen());
+            asked.sort();
+            in_order.sort();
+            assert_eq!(asked, in_order, "jobs {jobs}");
+            assert!(workers.other_headers.lock().unwrap().is_empty());
+
+            let ahead = workers.seen();
+            let fetched: Vec<&str> = TENANT_APIS
+                .iter()
+                .filter(|api| ahead.iter().any(|k| of_api(api, k)))
+                .map(|a| a.name)
+                .collect();
+            for name in ["dlp", "iot", "sdwan", "browser", "adns", "agentless-access"] {
+                assert!(fetched.contains(&name), "{name}: {fetched:?}");
+            }
+            // An API whose requests carry the region is never fetched ahead.
+            for name in ["ztna-connector", "compliance"] {
+                assert!(!fetched.contains(&name), "{name}");
+            }
+            let tenant_level = ahead
+                .iter()
+                .filter(|k| TENANT_APIS[2..].iter().any(|api| of_api(api, k)))
+                .count();
+            assert!(tenant_level > 60, "{tenant_level}");
+            // The first request of every API goes out in order: until it
+            // answered, nothing says that the tenant has the product.
+            for api in &TENANT_APIS[2..] {
+                let first = in_order_first(&log, api);
+                if let Some(first) = first {
+                    assert_eq!(
+                        main.seen().iter().filter(|k| **k == first).count()
+                            + workers.seen().iter().filter(|k| **k == first).count(),
+                        log.lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(k, _)| *k == first)
+                            .count(),
+                        "{}",
+                        api.name
+                    );
+                    assert!(main.seen().contains(&first), "{}: {first}", api.name);
+                }
+            }
+        }
+    }
+
+    /// The first request the recorded run sent to `api`.
+    fn in_order_first(log: &Log, api: &scope::TenantApi) -> Option<String> {
+        let session = api.session_path.unwrap_or("\n");
+        log.lock()
+            .unwrap()
+            .iter()
+            .map(|(k, _)| k.clone())
+            .find(|k| of_api(api, k) && !k.ends_with(session))
+    }
+
+    /// A tenant without a product still costs the one request that says
+    /// so, with workers too: for an API whose first collection answers for
+    /// the product, and for one whose every collection is asked.
+    #[test]
+    fn a_product_the_tenant_lacks_is_never_fetched_ahead() {
+        let (expected, log) = recorded(&|t| {
+            for api in &TENANT_APIS[2..] {
+                match api.name {
+                    "adns" | "sdwan" | "browser" => {
+                        t.respond_api(api.name, 403, "no license");
+                    }
+                    // Every collection of a seen API that is not asked
+                    // once is asked, and each says no.
+                    "dlp" => {
+                        for _ in api.collections {
+                            t.respond_api(api.name, 403, "no license");
+                        }
+                    }
+                    name => fixtures::queue(t, name),
+                }
+            }
+        });
+        let count = |api: &str| {
+            let api = scope::api(api).unwrap();
+            let log = log.lock().unwrap();
+            log.iter().filter(|(k, _)| of_api(api, k)).count()
+        };
+        assert_eq!(count("adns"), 1);
+        assert_eq!(count("browser"), 1);
+        let (pulled, main, workers) = replayed(&log, 3);
+        same(&pulled, &expected, "absent products");
+        let mut asked = main.seen();
+        asked.extend(workers.seen());
+        asked.sort();
+        let mut in_order: Vec<String> =
+            log.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+        in_order.sort();
+        assert_eq!(asked, in_order);
+        for name in ["adns", "sdwan", "browser", "dlp"] {
+            let api = scope::api(name).unwrap();
+            assert!(
+                !workers.seen().iter().any(|k| of_api(api, k)),
+                "{name}: {:?}",
+                workers.seen()
+            );
+        }
+        assert!(workers.seen().iter().any(|k| of_api(&scope::IOT, k)));
+    }
+}

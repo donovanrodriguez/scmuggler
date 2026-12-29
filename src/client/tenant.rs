@@ -172,6 +172,56 @@ impl ScmClient {
         self.keep_ahead(urls)
     }
 
+    /// The URL of the first request `list_tenant` sends for `c`, a
+    /// collection without a parent: the first page of its list shape. The
+    /// list shape of the config API is asked on the config API's host.
+    pub(super) fn first_page_url(&self, api: &TenantApi, c: &TenantCollection) -> String {
+        let paging = c.paging.unwrap_or(api.paging);
+        let size = self.tenant_page_size.unwrap_or(api.page_size).to_string();
+        let sort = format!("{},asc", c.id_key);
+        let base = match paging {
+            Paging::OffsetWithTotal => BASE_URL,
+            _ => api.base_url,
+        };
+        let query = tenant_page_query(c, paging, &size, "0", &sort);
+        request_url(base, c.list_path, &query)
+    }
+
+    /// Sends the first request of the listing of each of `collections` of
+    /// `api` on the worker threads (at most `AHEAD_AT_ONCE` of them) and
+    /// keeps the answers for the `list_tenant` calls that follow, which
+    /// handle a kept answer like one they just received: a status that
+    /// says the tenant lacks the product, a 401 (a new token, the request
+    /// again in order, the other kept answers dropped), and every paging
+    /// check. A collection below a parent is left out, and so is one whose
+    /// request a worker may not send (`may_go_ahead`). The result is the
+    /// URLs that were asked for; the caller drops what is left of them
+    /// with `forget_ahead` once the collections were read.
+    ///
+    /// The caller decides which collections will be asked at all: a
+    /// request sent here for a collection that is then not listed is one
+    /// the run would not have made.
+    pub fn prefetch_tenant(
+        &mut self,
+        api: &TenantApi,
+        collections: &[&TenantCollection],
+    ) -> Result<Vec<String>, ClientError> {
+        if self.workers.is_none() || collections.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let mut urls = Vec::new();
+        for c in collections.iter().filter(|c| c.within.is_none()) {
+            let base = match c.paging.unwrap_or(api.paging) {
+                Paging::OffsetWithTotal => BASE_URL,
+                _ => api.base_url,
+            };
+            if self.may_go_ahead(Some((api, c)), base, c.list_path)? {
+                urls.push(self.first_page_url(api, c));
+            }
+        }
+        self.prefetch_more(urls)
+    }
+
     /// The path a list request of `c` goes to.
     fn list_path_of(&self, c: &TenantCollection) -> String {
         self.list_parent
