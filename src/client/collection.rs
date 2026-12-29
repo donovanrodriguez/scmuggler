@@ -317,6 +317,12 @@ pub struct WriteRules {
     /// not take it away again (seen live for the two forward trust
     /// objects of decryption settings), so the two are the same.
     pub unsent_empty_objects: &'static [&'static str],
+    /// Paths (keys joined with `.`) and the text the server stores there
+    /// for an object created without that key (seen live for
+    /// `protocol.version` of an IKE gateway). A write leaves the key out
+    /// when it holds that text, so an object with the default written out
+    /// and one without the key are the same.
+    pub unsent_defaults: &'static [(&'static str, &'static str)],
     /// Top-level keys that a write leaves out when their value is a list
     /// of exactly this one word: the API lists the word and refuses it in
     /// a write (seen live on 2026-12-25 for `os: [any]` of an agent
@@ -411,6 +417,14 @@ impl Collection {
         self
     }
 
+    pub(super) const fn unsent_defaults(
+        mut self,
+        defaults: &'static [(&'static str, &'static str)],
+    ) -> Self {
+        self.write.unsent_defaults = defaults;
+        self
+    }
+
     /// Removes from a write body the keys the API refuses with an empty
     /// array (`unsent_when_empty`).
     pub fn drop_refused_empties(&self, body: &mut Value) {
@@ -445,6 +459,20 @@ impl Collection {
             }
             if let Some(fields) = at.and_then(|v| v.as_object_mut()) {
                 if matches!(fields.get(key), Some(Value::Object(o)) if o.is_empty()) {
+                    fields.remove(key);
+                }
+            }
+        }
+        for (path, default) in self.write.unsent_defaults {
+            let (above, key) = path.rsplit_once('.').unwrap_or(("", path));
+            let mut at = Some(&mut *body);
+            for part in above.split('.').filter(|p| !p.is_empty()) {
+                at = at
+                    .and_then(|v| v.as_object_mut())
+                    .and_then(|o| o.get_mut(part));
+            }
+            if let Some(fields) = at.and_then(|v| v.as_object_mut()) {
+                if fields.get(key).and_then(Value::as_str) == Some(default) {
                     fields.remove(key);
                 }
             }

@@ -432,16 +432,17 @@ fn ldap(n: u32, base: &str, secret: &str) -> Value {
 /// of its own, and a snapshot of another tenant that holds it with another
 /// base, with the values of the file of missing secrets.
 fn ldap_plan(values: &[(&str, &str)]) -> Plan {
+    ldap_plan_over(ldap(1, "dc=old", STORED_B), values)
+}
+
+/// As `ldap_plan`, over the object the tenant holds.
+fn ldap_plan_over(theirs: Value, values: &[(&str, &str)]) -> Plan {
     let mut m = manifest("tsg-lab", &["Shared"]);
     m.secrets_kept = true;
     let (tenant, ids) = side_with(
         "tenant:lab",
         m,
-        vec![(
-            "Shared",
-            "ldap-server-profiles",
-            vec![ldap(1, "dc=old", STORED_B)],
-        )],
+        vec![("Shared", "ldap-server-profiles", vec![theirs])],
     );
     let tenant = tenant
         .secrets_as(true)
@@ -509,4 +510,30 @@ fn rev2f_ok_an_update_without_its_secret_is_not_planned() {
     let plan = ldap_plan(&[]);
     assert_eq!(brief(&plan), Vec::<String>::new());
     assert_eq!(plan.notes.len(), 1, "{:#?}", plan.notes);
+}
+
+/// Seen live on 2026-12-29: after an apply that sent a secret of the file,
+/// the next run planned the same update again, because the tenant's
+/// hidden secret never equals the text of the file. Where nothing else a
+/// write sends differs, no update is planned.
+#[test]
+fn a_secret_from_the_file_alone_plans_no_update() {
+    let theirs = json!({"id": (id(1)), "name": "dir", "folder": "Shared", "base": "dc=new",
+                        "bind_password": STORED_B, "override": true});
+    let plan = ldap_plan_over(
+        theirs,
+        &[(
+            "Shared/ldap-server-profiles/dir/bind_password",
+            "hunter2hunter2",
+        )],
+    );
+    assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
+    assert!(
+        plan.notes
+            .iter()
+            .any(|n| n.contains("whether the secret changed cannot be seen")),
+        "{:#?}",
+        plan.notes
+    );
+    assert!(!render(&plan).contains("hunter2"));
 }

@@ -490,6 +490,7 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
             unsent_when_empty: &[],
             unsent_when_false: &[],
             unsent_empty_objects: &[],
+            unsent_defaults: &[],
             unsent_words: &[],
             sent_entries: None,
         },
@@ -928,7 +929,8 @@ pub const EXPORT_PATHS: &[Collection] = &[
             ),
             to("local_address.interface", ANY_INTERFACE),
         ])
-        .unsent_when_false(&["ipv6"]),
+        .unsent_when_false(&["ipv6"])
+        .unsent_defaults(&[("protocol.version", "ikev2-preferred")]),
     collection("ipsec-tunnels", "/config/network/v1/ipsec-tunnels")
         .refs(&[
             to("auto_key.ike_gateway.name", &["ike-gateways"]),

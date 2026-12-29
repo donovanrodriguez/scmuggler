@@ -11446,6 +11446,14 @@ mod rev72_mut {
             c.drop_refused_empties(&mut body);
             assert_eq!(body, json!({"name": "t", "ipv6": true}), "{name}");
         }
+        let c = of("ike-gateways");
+        let mut body =
+            json!({"name": "g", "protocol": {"version": "ikev2-preferred", "ikev2": {}}});
+        c.drop_refused_empties(&mut body);
+        assert_eq!(body, json!({"name": "g", "protocol": {"ikev2": {}}}));
+        let mut body = json!({"name": "g", "protocol": {"version": "ikev1"}});
+        c.drop_refused_empties(&mut body);
+        assert_eq!(body, json!({"name": "g", "protocol": {"version": "ikev1"}}));
         let mut body = json!({"name": "t", "ipv6": false});
         of("addresses").drop_refused_empties(&mut body);
         assert_eq!(body, json!({"name": "t", "ipv6": false}));
