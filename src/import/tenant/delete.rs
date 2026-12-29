@@ -277,11 +277,20 @@ fn delete_steps<'r>(
         return Err(Stop::Skip);
     }
     let stored = ids.revisions(api.name, c.name, change.name);
-    // Without revisions, two entries are copies of one object (a
-    // subnet listed once per segment), and one delete removes it.
-    let stored = match c.identity.every_revision_listed {
-        true => stored,
-        false => &stored[stored.len().saturating_sub(1)..],
+    // Without revisions, two entries are two objects of one name and
+    // content when a delete names its object by id, and each gets its
+    // request. Otherwise they are copies of one object (a subnet listed
+    // once per segment), and one delete removes it.
+    let last = &stored[stored.len().saturating_sub(1)..];
+    let mut seen = BTreeSet::new();
+    let each: Vec<&scope::Listed> = stored
+        .iter()
+        .filter(|l| seen.insert(l.id.as_str()))
+        .collect();
+    let stored: Vec<&scope::Listed> = match c.identity.every_revision_listed {
+        true => stored.iter().collect(),
+        false if c.delete_names_id() => each,
+        false => last.iter().collect(),
     };
     for stored in stored {
         let revision = match c.identity.every_revision_listed {
