@@ -742,8 +742,23 @@ fn shape_tenant_listing(
     // Copies are numbered once every id is a name, so that
     // equal config gets equal numbers in two tenants. An
     // object told by another it names (a prefix of a site)
-    // goes by that name now, and no more by its id.
-    c.number_copies(&mut raw);
+    // goes by that name now, and no more by its id. The ids of the
+    // collection's own objects are read as the plain names for the
+    // numbering, and become the names of the copies after it.
+    let names_own = c.refs.iter().any(|r| {
+        let mut homes = r.targets().map(|to| scope::home_of(api.name, to));
+        r.swaps() && homes.any(|(home, from)| own(home, from))
+    });
+    let seen = (renumbered && names_own && shaped.is_ok()).then(|| {
+        let mut seen = raw.clone();
+        let named = c.name_refs(
+            &mut seen,
+            &|from, id| named(ids, from, id, true),
+            &|from, name| holds_name(ids, from, name),
+        );
+        named.is_ok().then_some(seen)
+    });
+    c.number_copies_as(&mut raw, seen.flatten().as_deref());
     let mut shaped = shaped;
     if renumbered {
         ids.forget_tenant(api.name, c.name);

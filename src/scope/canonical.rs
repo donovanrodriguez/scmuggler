@@ -61,7 +61,17 @@ impl TenantCollection {
     /// each has a key of its own. Copies that are kept as they are (locked
     /// ones, and equal ones of a collection that may list an object twice)
     /// get none.
+    #[cfg(test)]
     pub fn number_copies(&self, raw: &mut [Value]) {
+        self.number_copies_as(raw, None);
+    }
+
+    /// `number_copies`, with the content of each object read from `seen`
+    /// (the same listing, item by item, in the form that holds no id of
+    /// this tenant where a name can stand), so that the same objects get
+    /// the same numbers in every tenant.
+    pub fn number_copies_as(&self, raw: &mut [Value], seen: Option<&[Value]>) {
+        let seen = seen.filter(|seen| seen.len() == raw.len());
         if self.identity.every_revision_listed || self.list.lookup {
             return;
         }
@@ -81,7 +91,8 @@ impl TenantCollection {
             let mut order: Vec<(String, Option<String>, usize)> = copies
                 .iter()
                 .map(|i| {
-                    let text = self.canonical_one(raw[*i].clone()).to_string();
+                    let shown = seen.map_or(&raw[*i], |seen| &seen[*i]);
+                    let text = self.canonical_one(shown.clone()).to_string();
                     (text, id(&raw[*i]), *i)
                 })
                 .collect();
