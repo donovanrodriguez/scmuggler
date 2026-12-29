@@ -476,9 +476,18 @@ pub fn run_saving(
     note_stored_secrets(&mut plan);
     let mut from_files = given.keys_from_files();
     from_files.extend(keys_in_plan(&plan));
+    let writes = keyed_writes(&plan);
     note_keys(&mut plan, &|at, body| {
         let place = (at.collection, at.folder.as_str());
-        issuer_absent(body, place, (&planning.live, &snap), &from_files).unwrap_or(false)
+        let written = |home: &str, name: &str| {
+            writes.contains(&(at.collection, home.to_string(), name.to_string()))
+        };
+        let arrivals = Arrivals {
+            sides: (&planning.live, &snap),
+            written: &written,
+            keys: &from_files,
+        };
+        issuer_absent(body, place, &arrivals).unwrap_or(false)
     });
     note_new_passwords(&mut plan);
     for w in &plan.warnings {

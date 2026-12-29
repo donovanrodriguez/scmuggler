@@ -4,8 +4,10 @@
 use super::pass::Pass;
 use crate::client::Keyed;
 use crate::error::Result;
-use crate::import::{listing_of, snippet_key, ContainerRef};
+use crate::import::keys_files::{issuer_absent, Arrivals};
+use crate::import::{listing_of, snippet_key, ContainerRef, ObjectAt, ObjectAtRef};
 use crate::json::Value;
+use std::collections::BTreeSet;
 
 /// The question for one name, as a write in `folder` resolves it in the
 /// collection `collection`.
@@ -15,6 +17,8 @@ pub(super) struct KeyCheck<'c, 'a> {
     pub(super) collection: &'static str,
     pub(super) keyed: Keyed,
     pub(super) name: &'c str,
+    /// The creates and updates this pass plans.
+    pub(super) writes: &'c BTreeSet<ObjectAt>,
 }
 
 /// The key export never gives the key of a CA (seen live), so a CA the
@@ -80,17 +84,17 @@ impl KeyCheck<'_, '_> {
         given.contains(&(self.home(v), self.name.to_string()))
     }
 
-    /// A key of the snapshot counts only when this plan writes the
-    /// object: its collection and its folder or snippet are compared.
+    /// A key of the snapshot counts only when this pass plans a create
+    /// or an update of the object. That the object is in scope is not
+    /// enough: a write the client would refuse, or one that is left out
+    /// for another reason, carries no key.
     fn written(&self, v: &Value) -> bool {
-        let (scope, cx) = (self.pass.scope, self.pass.cx);
-        let home = self.home(v);
-        let home = ContainerRef::of(&home);
-        let compared = match home.is_snippet() {
-            true => &scope.of_snippets,
-            false => &scope.in_scope,
-        };
-        compared.iter().any(|c| c.name == self.collection) && cx.compared(home)
+        self.writes_at(&self.home(v), self.name)
+    }
+
+    fn writes_at(&self, home: &str, name: &str) -> bool {
+        let at = ObjectAtRef::new(ContainerRef::of(home), self.collection, name);
+        self.writes.contains(at.key())
     }
 
     /// True when the tenant will hold the snapshot's object `v` with its
@@ -100,15 +104,14 @@ impl KeyCheck<'_, '_> {
     fn has_key(&self, v: &Value) -> bool {
         let inp = self.pass.inp;
         let block = v.get(self.keyed.key);
+        let arrivals = Arrivals {
+            sides: (inp.live, inp.snap),
+            written: &|home, name| self.writes_at(home, name),
+            keys: &inp.keys_from_files,
+        };
         (block.is_some_and(|k| crate::snapshot::is_key_block(k) && self.written(v))
             || self.given_by_file(v))
-            && !crate::import::keys_files::issuer_absent(
-                v,
-                (self.collection, self.folder),
-                (inp.live, inp.snap),
-                &inp.keys_from_files,
-            )
-            .unwrap_or(false)
+            && !issuer_absent(v, (self.collection, self.folder), &arrivals).unwrap_or(false)
     }
 
     /// The tenant's read says that an object has no key only when it
@@ -131,11 +134,16 @@ impl KeyCheck<'_, '_> {
         let named = |v: &&Value| {
             v.get("name").and_then(Value::as_str) == Some(self.name) && self.home(v) == above
         };
-        let listed = listing_of(inp.live, &above, self.collection)?;
-        Ok(listed.is_some_and(|items| {
-            let theirs = items.iter().find(named);
-            theirs.is_some_and(|theirs| self.read_keyless(theirs) && !self.has_key(&ours))
-        }))
+        match listing_of(inp.live, &above, self.collection)? {
+            Some(items) => {
+                let theirs = items.iter().find(named);
+                Ok(theirs.is_some_and(|t| self.read_keyless(t) && !self.has_key(&ours)))
+            }
+            // The folder above is one the plan creates too, however many
+            // new folders up: the object arrives as the snapshot has it.
+            None if self.pass.cx.is_new_folder(&above) => Ok(!self.has_key(&ours)),
+            None => Ok(false),
+        }
     }
 
     fn keyless_listed(&self) -> Result<bool> {

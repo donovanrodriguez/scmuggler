@@ -128,11 +128,25 @@ impl<'r> InheritedNames<'r> {
     }
 }
 
+/// The folder and snippet objects the pass creates or updates.
+pub(super) fn planned_writes(pending: &[Pending]) -> BTreeSet<ObjectAt> {
+    pending
+        .iter()
+        .filter(|p| p.kind != Kind::Delete)
+        .map(|p| at_of(&p.op))
+        .filter(|at| at.tenant.is_none())
+        .map(ObjectAt::of)
+        .collect()
+}
+
 /// What the check of the planned writes reads.
 pub(super) struct WriteCheck<'c, 'a, 'p> {
     pub(super) pass: Pass<'c, 'a>,
     pub(super) views: &'c Views<'c>,
     pub(super) rule_deletes: &'c RuleDeletes<'p>,
+    /// The creates and updates of folder and snippet objects this pass
+    /// plans.
+    pub(super) writes: &'c BTreeSet<ObjectAt>,
 }
 
 impl<'p> WriteCheck<'_, '_, 'p> {
@@ -280,6 +294,7 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                 collection: t,
                 keyed,
                 name,
+                writes: self.writes,
             };
             keyless |= check.keyless()?;
         }

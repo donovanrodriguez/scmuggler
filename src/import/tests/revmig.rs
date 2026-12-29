@@ -48,9 +48,17 @@ fn sides_of(theirs: Files, ours: Files) -> ((Snapshot, IdMap), Snapshot) {
 /// `note_keys` as the command calls it.
 fn noted(mut plan: Plan, tenant: &(Snapshot, IdMap), snap: &Snapshot) -> Plan {
     let with_key = keys_in_plan(&plan);
+    let writes = keyed_writes(&plan);
     note_keys(&mut plan, &|at, body| {
         let place = (at.collection, at.folder.as_str());
-        issuer_absent(body, place, (&tenant.0, snap), &with_key).unwrap()
+        let arrivals = Arrivals {
+            sides: (&tenant.0, snap),
+            written: &|home, name| {
+                writes.contains(&(at.collection, home.to_string(), name.to_string()))
+            },
+            keys: &with_key,
+        };
+        issuer_absent(body, place, &arrivals).unwrap()
     });
     plan
 }
@@ -72,8 +80,24 @@ fn names(plan: &Plan) -> Vec<String> {
         .collect()
 }
 
+/// `issuer_absent` for a plan that writes every certificate the snapshot
+/// holds, or none of them.
+fn absent_when(
+    cert: &Value,
+    place: (&str, &str),
+    (tenant, snap): (&(Snapshot, IdMap), &Snapshot),
+    writes: bool,
+) -> bool {
+    let arrivals = Arrivals {
+        sides: (&tenant.0, snap),
+        written: &|_, _| writes,
+        keys: &BTreeSet::new(),
+    };
+    issuer_absent(cert, place, &arrivals).unwrap()
+}
+
 fn absent(cert: &Value, folder: &str, tenant: &(Snapshot, IdMap), snap: &Snapshot) -> bool {
-    issuer_absent(cert, (C, folder), (&tenant.0, snap), &BTreeSet::new()).unwrap()
+    absent_when(cert, (C, folder), (tenant, snap), true)
 }
 
 // ---------------------------------------------------------------- findings
@@ -365,11 +389,13 @@ fn revmig_ok_the_issuer_is_judged_from_both_listings() {
     plain.as_object_mut().unwrap().remove("subject");
     let (tenant, snap) = sides(vec![plain], vec![src_ca(json!({})), wanted.clone()]);
     assert!(!absent(&wanted, F, &tenant, &snap));
-    // A CA the snapshot lists as a snippet's is taken to arrive.
+    // A CA the snapshot lists as a snippet's arrives when the plan writes
+    // it there.
     let of_snippet = with(src_ca(json!({})), json!({"snippet": "mine"}));
     let (tenant, snap) = sides(vec![held.clone()], vec![of_snippet, wanted.clone()]);
     assert!(!absent(&wanted, F, &tenant, &snap));
-    // So is a CA of a folder the tenant did not list.
+    assert!(absent_when(&wanted, (C, F), (&tenant, &snap), false));
+    // So does a CA of a folder the tenant did not list.
     let mut kept = manifest("tsg-src", &["All", F]);
     kept.secrets_kept = true;
     let elsewhere = cert(1, "ca", "Elsewhere", NEW, ca("/CN=Src CA"));
@@ -378,14 +404,14 @@ fn revmig_ok_the_issuer_is_judged_from_both_listings() {
         .secrets_as(true);
     let (tenant, _) = sides(vec![held], vec![]);
     assert!(!absent(&wanted, F, &tenant, &snap));
+    assert!(absent_when(&wanted, (C, F), (&tenant, &snap), false));
     // A collection without private keys is never judged.
-    assert!(!issuer_absent(
+    assert!(!absent_when(
         &wanted,
         ("addresses", F),
-        (&tenant.0, &snap),
-        &BTreeSet::new()
-    )
-    .unwrap());
+        (&tenant, &snap),
+        false
+    ));
 }
 
 /// A snapshot that holds no certificates for the folder cannot bring

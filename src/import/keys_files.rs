@@ -481,6 +481,18 @@ pub(super) fn with_keys_given(
     Ok(plan)
 }
 
+/// What `issuer_absent` asks about a plan.
+pub(super) struct Arrivals<'a> {
+    /// The tenant and the snapshot.
+    pub(super) sides: (&'a Snapshot, &'a Snapshot),
+    /// True when the plan creates or updates the certificate of that
+    /// container and name.
+    pub(super) written: &'a dyn Fn(&str, &str) -> bool,
+    /// The certificates that get a private key with the plan, by
+    /// container and name.
+    pub(super) keys: &'a BTreeSet<(String, String)>,
+}
+
 /// True when the certificate `cert`, written to `folder`, was issued by a
 /// CA that the tenant will not list there after the plan. The API then
 /// keeps the certificate and drops its private key without a word (seen
@@ -491,9 +503,9 @@ pub(super) fn with_keys_given(
 pub(super) fn issuer_absent(
     cert: &Value,
     (collection, folder): (&str, &str),
-    (live, snap): (&Snapshot, &Snapshot),
-    keys_from_files: &BTreeSet<(String, String)>,
+    plan: &Arrivals,
 ) -> Result<bool> {
+    let (live, snap) = plan.sides;
     let Some(keyed) = client::collection_named(collection).and_then(|(_, c)| c.secret.keyed) else {
         return Ok(false);
     };
@@ -513,34 +525,33 @@ pub(super) fn issuer_absent(
     let Some(ours) = listing_of(snap, folder, collection)? else {
         return Ok(true);
     };
+    let home_of = |v: &Value| match text(v, "snippet") {
+        Some(snippet) => snippet_key(&snippet),
+        None => text(v, "folder").unwrap_or_else(|| folder.to_string()),
+    };
     for ca in ours.iter().filter(|v| issued_by(v)) {
-        // A CA of a snippet, or of a folder the tenant did not list, is
-        // taken to arrive as the snapshot has it.
-        let (Some(home), None) = (text(ca, "folder"), text(ca, "snippet")) else {
-            return Ok(false);
-        };
-        let Some(theirs) = listing_of(live, &home, collection)? else {
-            return Ok(false);
-        };
-        let name = text(ca, "name");
-        let same_place = |v: &&Value| {
-            text(v, "name") == name
-                && text(v, "folder").as_deref() == Some(home.as_str())
-                && v.get("snippet").is_none()
-        };
-        // A CA the tenant lacks is created, one it holds with the same
-        // certificate stays, and another one under the name is replaced
-        // only when the snapshot has its key or a file gave it.
-        let given = || {
-            name.clone()
-                .is_some_and(|n| keys_from_files.contains(&(home.clone(), n)))
-        };
-        let arrives = match theirs.iter().find(same_place) {
-            None => true,
+        let (home, name) = (home_of(ca), text(ca, "name").unwrap_or_default());
+        let written = (plan.written)(&home, &name);
+        // What the tenant holds under the name where the CA is defined.
+        // A home the tenant did not list (a folder the plan creates, or
+        // one the import does not cover) holds nothing that is known.
+        let theirs = listing_of(live, &home, collection)?;
+        let held = theirs.as_ref().and_then(|items| {
+            let same_place =
+                |v: &&Value| text(v, "name").as_deref() == Some(&name) && home_of(v) == home;
+            items.iter().find(same_place)
+        });
+        // A CA the tenant lacks arrives when the plan creates it, one it
+        // holds with the same certificate stays, and another one under
+        // the name is replaced only when the plan writes it with the key
+        // of the snapshot or a file gave the key.
+        let arrives = match held {
+            None => written,
             Some(held) => {
+                let with_key = ca.get(keyed.key).is_some_and(snapshot::is_key_block);
                 held.get(keyed.public) == ca.get(keyed.public)
-                    || ca.get(keyed.key).is_some_and(|k| k.as_str().is_some())
-                    || given()
+                    || (with_key && written)
+                    || plan.keys.contains(&(home.clone(), name.clone()))
             }
         };
         if arrives {
@@ -561,6 +572,21 @@ pub(super) fn keys_in_plan(plan: &Plan) -> BTreeSet<(String, String)> {
                 body.get(keyed.key)
                     .and_then(Value::as_str)
                     .map(|_| (at.folder.clone(), at.name.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The objects with private keys that a plan creates or updates, by
+/// collection, container, and name.
+pub(super) fn keyed_writes(plan: &Plan) -> BTreeSet<(&'static str, String, String)> {
+    plan.ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Create { at, .. } | Op::Update { at, .. } if at.tenant.is_none() => {
+                client::collection_named(at.collection)?.1.secret.keyed?;
+                Some((at.collection, at.folder.clone(), at.name.clone()))
             }
             _ => None,
         })
