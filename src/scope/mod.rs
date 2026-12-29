@@ -282,3 +282,7 @@ mod rev53_sec;
 /// Security review of item 71 (tenant-level writes).
 #[cfg(test)]
 mod rev71_sec;
+
+/// Review of the fix pass (release review 2).
+#[cfg(test)]
+mod revrel;
