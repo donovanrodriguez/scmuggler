@@ -1509,10 +1509,13 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             return None;
         }
         if only_unseen_secrets_differ(&old, &new, c.secret.paths) {
-            st.note_once(format!(
+            let note = format!(
                 "{label}: differs at most in a secret the tenant does not give out, so \
-                 whether the secret changed cannot be seen; not planned"
-            ));
+                 whether the secret changed cannot be seen; not planned (to change the \
+                 secret, set it in the product)"
+            );
+            st.quiet.insert(note.clone(), Quiet::NotCompared);
+            st.note_once(note);
             return None;
         }
         if let Some(note) = unwritable(&new) {

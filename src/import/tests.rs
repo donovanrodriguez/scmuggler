@@ -34243,3 +34243,6 @@ mod revrel;
 
 /// Review of the fixes of 2026-12-29 (release review 1).
 mod revrel1;
+
+/// Review of the unseen-secret and server-default change (release review 3).
+mod revset;
