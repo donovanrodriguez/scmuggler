@@ -1512,9 +1512,20 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         // An update that carries a secret for every secret place of
         // the tenant's object (from the file of missing secrets)
         // removes none of them.
+        // Only a secret the user gave in the file counts. A text the
+        // snapshot itself holds at a secret place never replaces a
+        // secret the tenant keeps to itself (the password of a user).
         let carried = |old: &Value| {
+            let snap = self.pass.inp.snap;
+            let listed = &s.loc.place.folder;
+            let mut given = new.clone();
+            snapshot::each_secret_mut(&mut given, c.secret.paths, &[], &mut |path, value| {
+                let from_file = snap.secret_from_file(c.name, listed, after, path);
+                (snapshot::is_sendable_secret(value) && !from_file)
+                    .then(|| Value::from(snapshot::SECRET_PLACEHOLDER))
+            });
             let blocked = |v: &Value| c.holds_unsendable_secret(v);
-            snapshot::carries_secrets_of(old, &new, c.secret.paths, &blocked)
+            snapshot::carries_secrets_of(old, &given, c.secret.paths, &blocked)
         };
         if c.secret.keyed.is_none() && c.holds_unsendable_secret(&old) && !carried(&old) {
             st.note_once(format!(
