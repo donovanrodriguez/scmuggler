@@ -901,9 +901,12 @@ pub struct PlanNotes {
     /// What a plan with more than one delete of this collection is told,
     /// once (the vendor's guide asks for time between two deletes).
     pub many_deletes: &'static str,
-    /// What a create or a delete of an object of this collection sets off
-    /// elsewhere; a planned one gets a note with it.
+    /// What a create of an object of this collection sets off or leaves
+    /// to do elsewhere; a planned one gets a note with it.
     pub side_effect: &'static str,
+    /// The same for a delete, which gets a note only with a text of its
+    /// own.
+    pub delete_effect: &'static str,
     /// What a plan that both creates and deletes objects of this
     /// collection is told, once: an object under a new name is a delete
     /// and a create, and what that costs.
@@ -1189,6 +1192,7 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
         opens: "",
         many_deletes: "",
         side_effect: "",
+        delete_effect: "",
         no_rename: "",
         grants: &[],
         whole_since: (0, 0),

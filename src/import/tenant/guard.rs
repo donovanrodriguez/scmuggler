@@ -43,6 +43,35 @@ pub(super) fn writable(cx: &ApiCx, st: &mut ApiState, w: &Writing) -> Step {
     Ok(())
 }
 
+/// A create under a name the tenant holds: the object every place has one
+/// of and an ordinary object of its name are two objects
+/// (`diff::apart_by_standing`), and the new one is not written while the
+/// tenant's has the name. What names it finds no object of that name.
+pub(super) fn twin(cx: &ApiCx, st: &mut ApiState, col: &mut CollectionWrites, w: &Writing) -> Step {
+    let (c, change) = (w.c, w.change);
+    let clash = change.kind == Kind::Create
+        && c.plan.standing.is_some()
+        && cx.in_tenant(c.name, change.name);
+    if !clash {
+        return Ok(());
+    }
+    let (default, other) = match c.stands(w.wanted) {
+        true => ("the default one", "an ordinary one"),
+        false => ("an ordinary one", "the default one"),
+    };
+    st.notes.push(format!(
+        "{}: {} holds {} of this name that is {other} there, and the one of {} is {default}, \
+         so they are not the same object; a second one of that name is not created; not \
+         planned (once the tenant's has another name or is gone, run the import again)",
+        w.label,
+        cx.live.shown(),
+        a(c.noun),
+        cx.snap.shown()
+    ));
+    col.names.remove(change.name);
+    Err(Stop::Skip)
+}
+
 /// A new folder is not planned under a name that begins or ends with
 /// whitespace, and it is a problem when it names itself as its parent, sits
 /// on a loop of parents, or has the name of a folder the tenant or this plan

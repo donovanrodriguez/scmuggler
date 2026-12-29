@@ -99,6 +99,18 @@ pub fn shipped_on_one_side<'a>(item: &Item, shown: &dyn Fn(&Which) -> &'a str) -
             shown(holder),
             shown(&other_side(*holder))
         ),
+        OneSided::ParentUnread {
+            side,
+            parent,
+            count,
+        } => format!(
+            "{subject}: {} did not read this collection for `{}` (the API refused that listing \
+             while it answered for other objects, which may be a passing failure), so the \
+             {count} object(s) that {} holds there are not compared",
+            shown(side),
+            printable(parent),
+            shown(&other_side(*side))
+        ),
     })
 }
 

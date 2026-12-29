@@ -216,9 +216,8 @@ pub static ZTNA: TenantApi = TenantApi {
             refs: ZTNA_BY_GROUP,
             notes: PlanNotes {
                 opens: "what the connectors of its groups make reachable",
-                side_effect: "can set off a commit on the Prisma Access side (mobile users or \
-                          remote networks) that adds or removes DNS proxy forwarding rules; the \
-                          admin guide says so for the UI, and the API is taken to do the same",
+                side_effect: WILDCARD_COMMIT,
+                delete_effect: WILDCARD_COMMIT,
                 ..ZTNA_OBJECT.notes
             },
             sends: Some(ZTNA_WILDCARD_KEYS),
@@ -234,3 +233,9 @@ pub static ZTNA: TenantApi = TenantApi {
         },
     ],
 };
+
+/// What the admin guide says a wildcard target sets off when it is added
+/// or deleted.
+const WILDCARD_COMMIT: &str = "can set off a commit on the Prisma Access side (mobile users or \
+     remote networks) that adds or removes DNS proxy forwarding rules; the admin guide says so \
+     for the UI, and the API is taken to do the same";

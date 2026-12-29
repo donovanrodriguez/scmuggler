@@ -1,5 +1,16 @@
 use super::*;
 
+/// True when a request at `at` names its object by its id.
+fn by_id(at: At) -> bool {
+    match at {
+        At::IdInPath | At::IdInQuery(_) => true,
+        At::Body(parts) => parts
+            .iter()
+            .any(|(_, p)| matches!(p, Part::Id | Part::IdList)),
+        At::NameInPath | At::NameInQuery(_) | At::Path => false,
+    }
+}
+
 impl TenantCollection {
     /// The keys a write sends of `v`: `update_sends` for an update when it
     /// is set, and `sends` otherwise (see `sent`).
@@ -29,19 +40,21 @@ impl TenantCollection {
 
     /// True when a write names its object by the server id.
     pub fn uses_id(&self) -> bool {
-        let by_id = |at: At| match at {
-            At::IdInPath => true,
-            At::IdInQuery(_) => true,
-            At::Body(parts) => {
-                let by_id = |p| matches!(p, Part::Id | Part::IdList);
-                parts.iter().any(|(_, p)| by_id(*p))
-            }
-            At::NameInPath | At::NameInQuery(_) | At::Path => false,
-        };
-        (self.allow.changes && by_id(self.request.update_at))
-            || (self.allow.deletes && by_id(self.request.delete_at))
-            || (self.allow.changes
-                && (self.request.etag.is_some() || self.request.body_etag.is_some()))
+        (self.allow.changes && self.update_names_id())
+            || (self.allow.deletes && self.delete_names_id())
+    }
+
+    /// True when an update names its object by its id, so that two objects
+    /// of one name and content need a request each.
+    pub fn update_names_id(&self) -> bool {
+        by_id(self.request.update_at)
+            || self.request.etag.is_some()
+            || self.request.body_etag.is_some()
+    }
+
+    /// The same for a delete.
+    pub fn delete_names_id(&self) -> bool {
+        by_id(self.request.delete_at)
     }
 
     /// True when `id` can be sent for an object of this collection. A

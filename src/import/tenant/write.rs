@@ -195,6 +195,7 @@ fn write_steps<'c, 'r>(
 ) -> Step {
     let w = Writing::of(cx, col.c, change);
     guard::writable(cx, st, &w)?;
+    guard::twin(cx, st, col, &w)?;
     guard::folder_create(cx, st, col, &w)?;
     guard::snippet_create(cx, st, col, &w)?;
     guard::holder(cx, st, &w)?;
@@ -218,7 +219,11 @@ fn write_steps<'c, 'r>(
         col.hold(&w);
     }
     let op = operation(cx, st, &w, draft.body, before)?;
+    let twins = twins_of(cx, &w, &op);
     emit(st, &w, op);
+    for twin in twins {
+        emit(st, &w, twin);
+    }
     Ok(())
 }
 
@@ -270,6 +275,38 @@ fn operation(
         }
     };
     Ok(op)
+}
+
+/// The same update for every other object the tenant's entry stands for:
+/// two objects of one name and content are one entry of a listing, and an
+/// update that names its object by id changes one of them.
+fn twins_of(cx: &ApiCx, w: &Writing, op: &Op) -> Vec<Op> {
+    let c = w.c;
+    let Op::Update {
+        at,
+        id,
+        before,
+        body,
+    } = op
+    else {
+        return Vec::new();
+    };
+    if w.viewed.is_some() || c.identity.every_revision_listed || !c.update_names_id() {
+        return Vec::new();
+    }
+    let listed = cx.ids.revisions(cx.api.name, c.name, w.change.name);
+    let mut seen = BTreeSet::from([id.as_str()]);
+    let others = listed
+        .iter()
+        .filter(|l| c.usable_id(&l.id) && seen.insert(l.id.as_str()));
+    others
+        .map(|l| Op::Update {
+            at: at.clone(),
+            id: l.id.clone(),
+            before: before.clone(),
+            body: body.clone(),
+        })
+        .collect()
 }
 
 /// Says what the request holds besides the printed body, and puts the

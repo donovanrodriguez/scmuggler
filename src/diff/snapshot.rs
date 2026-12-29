@@ -45,6 +45,9 @@ pub struct Inputs {
     covered_below: BTreeSet<String>,
     /// The collections a tenant side was found not to serve at all.
     unserved: BTreeSet<&'static str>,
+    /// The parents this side did not read a tenant-level collection for,
+    /// because their listing was refused (`snapshot::UNREAD_PARENTS`).
+    unread_parents: snapshot::UnreadParents,
     /// For a tenant side read for an import, the items scoped to a device
     /// that the folder listings held (`Pulled::device_scoped`). No
     /// comparison sees them; the import's delete check does.
@@ -234,7 +237,7 @@ impl Snapshot {
     /// because none of the exported collections is served for it, needs
     /// none.
     pub fn open(root: &Path) -> Result<Self> {
-        let (manifest, filter_children) = snapshot::read_manifest_marked(root)?;
+        let (manifest, filter_children, unread_parents) = snapshot::read_manifest_with(root)?;
         let shown = printable(&root.display().to_string());
         for folder in &manifest.folders {
             // `real_dir` runs for every place, so a linked directory is
@@ -305,6 +308,7 @@ impl Snapshot {
             missing: None,
             root: None,
             filter_children,
+            unread_parents,
             unserved: BTreeSet::new(),
             covered_below: BTreeSet::new(),
             device_scoped: Vec::new(),
@@ -375,6 +379,14 @@ impl Snapshot {
     /// at all, so that it holds no object of it anywhere.
     pub fn does_not_serve(&self, collection: &str) -> bool {
         self.unserved.contains(collection)
+    }
+
+    /// The parents this side did not read the tenant-level `collection`
+    /// of `api` for: their listing was refused while other parents
+    /// answered, so what the side holds says nothing about them.
+    pub fn unread_parents(&self, api: &str, collection: &str) -> &[String] {
+        let place = (api.to_string(), collection.to_string());
+        self.unread_parents.get(&place).map_or(&[], Vec::as_slice)
     }
 
     /// How this side hands out the secrets no request can carry, when an
@@ -624,6 +636,7 @@ impl Snapshot {
             filter_children: false,
             covered_below: BTreeSet::new(),
             unserved: pulled.unserved,
+            unread_parents: crate::export::unread_parents(&pulled.refused_parents),
             manifest: pulled.manifest,
             source: Source::Memory(
                 pulled
@@ -1116,6 +1129,7 @@ impl Snapshot {
             filter_children: this.filter_children,
             covered_below: BTreeSet::new(),
             unserved: this.unserved,
+            unread_parents: this.unread_parents,
             device_scoped: this.device_scoped,
         };
         Ok(Snapshot::of(shown, inputs))

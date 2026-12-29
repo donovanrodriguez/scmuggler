@@ -99,6 +99,7 @@ fn staying<'r>(cx: &ApiCx, changes: &[TenantChange<'r>]) -> Result<(Named<'r>, B
                     .is_some_and(|v| ch.c.is_locked(v) || ch.c.stands(v))
                 || cx.held_back(ch.c, ch.name).is_some()
                 || !ch.c.name_ok(ch.name)
+                || !unread_below(cx, ch.c, ch.name).is_empty()
         })
         .map(|ch| (ch.c.name, ch.name))
         .collect();
@@ -160,7 +161,7 @@ fn delete_collection<'r>(
         for (parent, count) in &left_with {
             st.notes.push(format!(
                 "{subject}: {count} object(s) of {} are in the tenant and not in {}; that \
-                 object is not in the snapshot either and scmuggler never deletes it, so what \
+                 object is not in the snapshot either and the plan leaves it in place, so what \
                  belongs to it is left alone",
                 printable(&label_of(
                     api,
@@ -193,6 +194,20 @@ fn delete_collection<'r>(
         ));
     }
     Ok(())
+}
+
+/// The collections below the object `name` of `c` that the tenant side
+/// did not read for it, because the API refused that listing.
+fn unread_below(cx: &ApiCx, c: &TenantCollection, name: &str) -> Vec<&'static str> {
+    let below = cx.api.collections.iter().filter(|child| {
+        child.within.is_some_and(|w| w.parent == c.name)
+            && cx
+                .live
+                .unread_parents(cx.api.name, child.name)
+                .iter()
+                .any(|p| p == name)
+    });
+    below.map(|child| child.name).collect()
 }
 
 /// Plans the delete of one object, or says why it is left alone.
@@ -262,11 +277,20 @@ fn delete_steps<'r>(
         return Err(Stop::Skip);
     }
     let stored = ids.revisions(api.name, c.name, change.name);
-    // Without revisions, two entries are copies of one object (a
-    // subnet listed once per segment), and one delete removes it.
-    let stored = match c.identity.every_revision_listed {
-        true => stored,
-        false => &stored[stored.len().saturating_sub(1)..],
+    // Without revisions, two entries are two objects of one name and
+    // content when a delete names its object by id, and each gets its
+    // request. Otherwise they are copies of one object (a subnet listed
+    // once per segment), and one delete removes it.
+    let last = &stored[stored.len().saturating_sub(1)..];
+    let mut seen = BTreeSet::new();
+    let each: Vec<&scope::Listed> = stored
+        .iter()
+        .filter(|l| seen.insert(l.id.as_str()))
+        .collect();
+    let stored: Vec<&scope::Listed> = match c.identity.every_revision_listed {
+        true => stored.iter().collect(),
+        false if c.delete_names_id() => each,
+        false => last.iter().collect(),
     };
     for stored in stored {
         let revision = match c.identity.every_revision_listed {
@@ -278,10 +302,10 @@ fn delete_steps<'r>(
             id: stored.id.clone(),
         });
     }
-    if !c.notes.side_effect.is_empty() {
+    if !c.notes.delete_effect.is_empty() {
         st.notes.push(format!(
             "{label}: this delete {} (the delete stays planned)",
-            c.notes.side_effect
+            c.notes.delete_effect
         ));
     }
     Ok(())
@@ -308,6 +332,16 @@ fn left_alone<'r>(
     // A view goes with the object it is a view of, which has a
     // change of its own.
     if c.links.view_of.is_some() {
+        return Err(Stop::Skip);
+    }
+    let unread = unread_below(cx, c, change.name);
+    if !unread.is_empty() {
+        st.notes.push(format!(
+            "{label}: in the tenant and not in {}; the API refused to list {} for it, so what \
+             belongs to it is not known and it is left alone",
+            snap.shown(),
+            unread.join(", ")
+        ));
         return Err(Stop::Skip);
     }
     // What goes with the object it is told by needs no line.

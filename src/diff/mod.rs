@@ -697,6 +697,14 @@ pub enum OneSided {
     /// a custom snippet, and the other side counts it as predefined or
     /// read-only.
     Snippet { holder: Which },
+    /// `side` did not read the collection for the parent object `parent`,
+    /// whose listing was refused, so the `count` objects the other side
+    /// holds below that parent are not compared.
+    ParentUnread {
+        side: Which,
+        parent: String,
+        count: usize,
+    },
 }
 
 /// The error for `--snippet` next to a `--collection` selection of which a

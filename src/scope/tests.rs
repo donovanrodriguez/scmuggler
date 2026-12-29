@@ -2284,7 +2284,11 @@ mod item_27 {
         );
         assert!(c.is_locked(&profiles[0]) != c.is_locked(&profiles[1]));
         assert!(c.holds_ids(&json!({"edl_overrides": [{"custom_sinkhole_id": "x"}]})));
-        assert!(!c.holds_ids(custom));
+        // The category of an override is an id of the tenant's catalog.
+        assert!(c.holds_ids(custom));
+        let mut plain = custom.clone();
+        plain.as_object_mut().unwrap().remove("category_overrides");
+        assert!(!c.holds_ids(&plain));
     }
 
     /// A listing says that an object has a secret without giving it:

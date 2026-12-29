@@ -758,6 +758,73 @@ fn compare_definitions(
     Ok(())
 }
 
+/// The object every place has one of (`standing`) and an ordinary object
+/// are never one object, whatever their names: a change between the two
+/// is the delete of the one and the add of the other.
+fn apart_by_standing(c: &TenantCollection, item: Item) -> Vec<Item> {
+    match item {
+        Item::Modified {
+            place,
+            key,
+            before,
+            after,
+        } if c.stands(&before) != c.stands(&after) => vec![
+            Item::Deleted {
+                place: place.clone(),
+                key: key.clone(),
+                value: before,
+                position: None,
+            },
+            Item::Added {
+                place,
+                key,
+                value: after,
+                position: None,
+            },
+        ],
+        other => vec![other],
+    }
+}
+
+/// Takes out of both sides the objects below a parent that a side did not
+/// read `c` for (`Snapshot::unread_parents`), so that they are never an
+/// add, a delete, or a change, and reports one line per parent for what
+/// the other side holds there.
+fn split_unread(
+    a: &Snapshot,
+    b: &Snapshot,
+    api: &TenantApi,
+    c: &TenantCollection,
+    items: [Vec<Value>; 2],
+    report: &mut Vec<Item>,
+) -> [Vec<Value>; 2] {
+    let unread = [
+        a.unread_parents(api.name, c.name),
+        b.unread_parents(api.name, c.name),
+    ];
+    let Some(within) = c.within.filter(|_| unread.iter().any(|u| !u.is_empty())) else {
+        return items;
+    };
+    let below = |v: &Value, parent: &str| v.get(within.key).and_then(Value::as_str) == Some(parent);
+    for (i, side) in [Which::A, Which::B].into_iter().enumerate() {
+        for parent in unread[i] {
+            let count = items[1 - i].iter().filter(|v| below(v, parent)).count();
+            if count > 0 {
+                report.push(Item::ShippedOnOneSide {
+                    subject: tenant_subject(api.name, Some(c.name)),
+                    why: OneSided::ParentUnread {
+                        side,
+                        parent: parent.clone(),
+                        count,
+                    },
+                });
+            }
+        }
+    }
+    let unread = |v: &Value| unread.iter().any(|u| u.iter().any(|p| below(v, p)));
+    items.map(|held| held.into_iter().filter(|v| !unread(v)).collect())
+}
+
 /// Compares the collections of every tenant-level API by object name. Data
 /// a side does not hold is never reported as added or deleted: a side
 /// without any tenant-level data, or without this API, gets one
@@ -868,13 +935,23 @@ fn compare_tenant(
                     (items_a, items_b)
                 }
             };
+            let [items_a, items_b] = split_unread(a, b, api, c, [items_a, items_b], items);
             let items_b = match a.manifest.tsg_id == b.manifest.tsg_id {
                 true => items_b,
                 false => same_but_files(c, &items_a, items_b),
             };
             let la = a.load(items_a, &place, false, warnings)?;
             let lb = b.load(items_b, &place, false, warnings)?;
+            let first = items.len();
             diff_collection(&place, &la, &lb, (false, false), items);
+            if c.plan.standing.is_some() {
+                let found = items.split_off(first);
+                items.extend(
+                    found
+                        .into_iter()
+                        .flat_map(|item| apart_by_standing(c, item)),
+                );
+            }
         }
     }
     // Files of an API this version does not know are not read, and that

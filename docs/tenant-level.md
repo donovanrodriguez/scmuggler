@@ -243,6 +243,10 @@ What differs from the products above:
   with the assignment of a custom rule. Properties of red teaming prompts and
   their values are only created, because the API has no other request for
   them.
+- A resolver profile with a category override names the category by an id
+  of the tenant's catalog. Nothing shows that the ids are the same in every
+  tenant, so such a profile is written only into the tenant it was exported
+  from; in another tenant the plan has a `?` line for it.
 - A resolver subnet is created under its connection source. It is used only
   after someone opened its verification address, which the resolver shows,
   from that network, and the plan says so. A subnet larger than /28 needs a
@@ -296,7 +300,10 @@ What differs from the products above:
   Users (by email address), user groups, device groups, applications,
   application groups, and DLP profiles are names, and an import puts the ids
   of the target tenant back. A baseline rule is changed and never created or
-  deleted. A rule can name an uploaded file by its id: a company logo, a browser
+  deleted, and it is the tenant's baseline under whatever name it has there:
+  a baseline and an ordinary rule of one name are two rules, `diff` shows
+  them as a `D` and an `A` line, and the ordinary one is created by a later
+  import, once the baseline has its new name. A rule can name an uploaded file by its id: a company logo, a browser
   icon, a background image, a PAC file, a license text, or a web app icon.
   The API takes such a file and never gives it back, so for another tenant
   you name the file: `import --apply` asks for its path at a terminal, and a
@@ -413,7 +420,10 @@ What differs from the products above:
 - When a tenant answers one of the files below a site, or one of the legacy
   and event policies, in a way scmuggler cannot read, that file is left out
   with a warning and the export goes on. A site that answers HTTP 400 or 404
-  for one kind of config is taken to hold none of it.
+  for one kind of config, while other sites answer, is recorded as not read
+  for it (`unread_parents` in the manifest): `diff` prints a `?` line for
+  what the other side holds there, and `import` plans nothing below that
+  site for that kind of config and does not delete the site.
 - A custom SD-WAN application definition is one whose `app_type` is
   `custom`. Its IP and UDP rules name prefix filters by name.
 - A snapshot from a version before 0.3 holds only a part of the SD-WAN

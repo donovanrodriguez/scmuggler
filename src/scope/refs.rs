@@ -219,6 +219,18 @@ impl TenantCollection {
         if let Some(change) = self.content.from_listing {
             raw.iter_mut().for_each(change);
         }
+        self.name_refs(raw, name_of, has_name)
+    }
+
+    /// The part of `localize_with` that turns the ids of the references
+    /// into names. An id `name_of` does not know stays, so a second call
+    /// with the names of one more collection changes only those.
+    pub fn name_refs(
+        &self,
+        raw: &mut [Value],
+        name_of: &dyn Fn(&str, &str) -> Option<String>,
+        has_name: &dyn Fn(&str, &str) -> bool,
+    ) -> Result<(), String> {
         for reference in self.refs.iter().filter(|r| r.swaps()) {
             for item in raw.iter_mut() {
                 each_mut(item, &parts(reference.path), &mut |holder| {

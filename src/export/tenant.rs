@@ -712,29 +712,53 @@ fn shape_tenant_listing(
     for listed in raw.iter().filter_map(|item| c.listed(item)) {
         ids.record_tenant(api.name, c.name, listed);
     }
-    let name_of = |from: &str, id: &str| {
+    let own = |home: &str, from: &str| home == api.name && from == c.name;
+    let named = |ids: &IdMap, from: &str, id: &str, mine: bool| {
         let (home, from) = scope::home_of(api.name, from);
-        ids.tenant_objects(home, from)
-            .find(|(_, revisions)| revisions.iter().any(|l| l.id == id))
+        let found = ids
+            .tenant_objects(home, from)
+            .find(|(_, revisions)| revisions.iter().any(|l| l.id == id));
+        found
+            .filter(|_| own(home, from) == mine)
             .map(|(name, _)| name.to_string())
     };
-    let has_name = |from: &str, name: &str| {
+    let holds_name = |ids: &IdMap, from: &str, name: &str| {
         let (home, from) = scope::home_of(api.name, from);
         !ids.revisions(home, from, name).is_empty()
     };
+    // An id of the collection's own objects waits until the copies have
+    // their numbers, so that it becomes the name of the copy it means.
+    let renumbered = !c.identity.every_revision_listed;
     let shaped = c
-        .localize_with(&mut raw, &name_of, &has_name)
+        .localize_with(
+            &mut raw,
+            &|from, id| {
+                let own = || named(ids, from, id, true).filter(|_| !renumbered);
+                named(ids, from, id, false).or_else(own)
+            },
+            &|from, name| holds_name(ids, from, name),
+        )
         .map_err(|msg| format!("the listing of tenant {}/{}: {msg}", api.name, c.name));
     // Copies are numbered once every id is a name, so that
     // equal config gets equal numbers in two tenants. An
     // object told by another it names (a prefix of a site)
     // goes by that name now, and no more by its id.
     c.number_copies(&mut raw);
-    if !c.identity.every_revision_listed {
+    let mut shaped = shaped;
+    if renumbered {
         ids.forget_tenant(api.name, c.name);
         for listed in raw.iter().filter_map(|item| c.listed(item)) {
             ids.record_tenant(api.name, c.name, listed);
         }
+        let ids = &*ids;
+        let own_names = c
+            .name_refs(
+                &mut raw,
+                &|from, id| named(ids, from, id, true),
+                &|from, name| holds_name(ids, from, name),
+            )
+            .map_err(|msg| format!("the listing of tenant {}/{}: {msg}", api.name, c.name));
+        shaped = shaped.and(own_names);
     }
     // A name that two collections of a reference hold says
     // nothing, so the listed id stays in the snapshot.
