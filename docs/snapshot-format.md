@@ -128,6 +128,26 @@ snapshot cannot answer.
 JSON snapshots from the first versions are not read. Export again in both
 cases.
 
+## Compatibility
+
+From version 1.0 on the snapshot format is stable within a major version:
+
+- A snapshot that version 1.0 or a later 1.x wrote is read by every later
+  1.x version, by `diff`, `import`, and `export` (as the snapshot in
+  `--out`).
+- A snapshot from a 0.x version since YAML snapshots began is still read.
+  Where it holds less than a newer one (a collection it did not export,
+  objects it holds in part, settings it stored differently), `diff` prints
+  a `?` line and `import` plans no delete or create from the difference.
+  `tool_version` in the manifest is what decides this.
+- A new kind of content that an older scmuggler would misread comes with a
+  marker entry under `tenant` in the manifest, which makes the older
+  version refuse the snapshot instead of comparing it wrongly.
+- A manifest key that a version does not know is ignored.
+
+A saved plan (`import --plan-out`) is not part of this promise. It is
+accepted only by the exact version that wrote it, within 24 hours.
+
 ## Collection files
 
 Each file is a YAML list of objects with sorted keys:

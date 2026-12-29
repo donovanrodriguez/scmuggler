@@ -212,6 +212,10 @@ complete.
   `missing-secrets.yaml`.
 - The API gives out the private key of a leaf certificate but never the
   key of a CA certificate, so that key has to come from a file.
+- The API keeps the private key of an imported certificate only when a CA
+  with the name of its issuer is in the tenant. Where the target keeps its
+  own CA, a certificate that another CA issued is not replaced, and the
+  plan says so.
 - A DLP document type needs its training files, and a browser rule that
   uses an uploaded file needs that file again in another tenant, because
   the API never gives such files back. The icon of a browser shortcut or
@@ -227,6 +231,9 @@ complete.
   line in the plan.
 - Panorama secrets and private keys under a master key other than the
   default cannot be read.
+- Support for the ZTNA Connector, TLS Protect Cloud, AIRS model security,
+  and Secure Agentless Access is experimental: it was built from the API
+  specs and never ran against a tenant that has the product.
 
 [Limitations](docs/limitations.md) has the full list.
 

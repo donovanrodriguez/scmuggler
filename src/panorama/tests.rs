@@ -4385,9 +4385,21 @@ mod item_29 {
             assert_eq!(kept.map(|o| &o.value), Some(&old.value), "{old:?}");
         }
         assert!(after.len() > before.len() + 50);
-        // A second run finds nothing left to create.
+        // A second run finds nothing left to create but what waits for
+        // the private key of the fixture's CA, which the conversion could
+        // not read: the first run holds those two back, in a new folder
+        // as in one the tenant has, and the model does not say that the
+        // certificate it now holds has no key.
         let again = import_into(&sim, &dir, Mode::DryRun);
-        assert!(!again.contains("\ncreate "), "{again}");
+        let left: Vec<&str> = again.lines().filter(|l| l.starts_with("create ")).collect();
+        assert_eq!(
+            left,
+            [
+                "create DG-BRANCH/tls-service-profiles/TLS-MGMT",
+                "create DG-BRANCH/ssl-decryption-settings/settings",
+            ],
+            "{again}"
+        );
     }
 
     /// An ethernet or aggregate interface is a variable in an SCM

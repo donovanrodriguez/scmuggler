@@ -1717,7 +1717,7 @@ fn fields_the_api_does_not_take_are_left_out_of_a_body() {
         plan.notes,
         [
             "Shared/tags/prod: differs only in fields a write does not send (override_loc, \
-                 override_type, id, override_id); not planned"
+                 override_type, override, id, override_id); not planned"
         ]
     );
 }
@@ -6343,9 +6343,9 @@ fn what_a_newer_export_strips_or_sorts_is_not_an_update() {
         plan.notes,
         [
             "Shared/tags/t: differs only in fields a write does not send (override_loc, \
-                 override_type, id, override_id); not planned",
+                 override_type, override, id, override_id); not planned",
             "Shared/security-rules/r: differs only in fields a write does not send \
-                 (override_loc, override_type, id, override_id, position) or in the order of \
+                 (override_loc, override_type, override, id, override_id, position) or in the order of \
                  set members; not planned",
         ]
     );
@@ -18463,6 +18463,50 @@ mod item_20 {
         );
     }
 
+    /// Seen live on 2026-12-29: a folder the plan creates gets its own
+    /// certificate without a key, and the API refused the inbound
+    /// inspection rule of that folder that names it, which stopped the
+    /// apply. Such a rule is held back like one of a folder the tenant has.
+    #[test]
+    fn what_needs_the_key_of_a_keyless_certificate_of_a_new_folder_is_held_back() {
+        let c = "certificates";
+        let cert = json!({"id": (id(1)), "name": "site", "folder": "New",
+                "public_key": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"});
+        let live = base();
+        let mut snap = live.clone();
+        snap.folders.push(("New", "Shared"));
+        snap.files.push(("New", c, vec![cert]));
+        snap.files.push((
+            "New",
+            "decryption-rules",
+            vec![json!({"id": (id(3)), "name": "inbound", "folder": "New",
+                "action": "decrypt",
+                "type": {"ssl_inbound_inspection": {"certificates": ["site"]}}})],
+        ));
+        let plan = planned(&live, &snap);
+        assert_eq!(
+            lines(&plan),
+            [
+                "create tenant setup/folders/New",
+                "create New/certificates/site",
+            ],
+            "{:?}",
+            plan.notes
+        );
+        assert!(
+            plan.notes.iter().any(|n| {
+                n.starts_with("New/decryption-rules/inbound: ")
+                    && n.contains("without its private key")
+            }),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    /// Review of the migration fixes of 2026-12-29, for a folder the
+    /// plan creates.
+    mod revmig_new;
+
     /// `--snippet`, and a snapshot that `export --snippet` wrote.
     mod snippet_selection {
         use super::*;
@@ -24651,12 +24695,78 @@ mod item_28_rest {
                 vec![(f, "certificates", vec![with(cert(PEM), theirs)])],
             );
             let mut plan = planned(&(tenant.secrets_as(true), ids), &snap);
-            note_keys(&mut plan);
+            note_keys(&mut plan, &|_, _| false);
             plan
         }
 
         fn key() -> Value {
             json!({"private_key": KEY, "passphrase": "scmk1-0123456789abcdef01234567"})
+        }
+
+        /// Seen live on 2026-12-29: the API keeps a certificate whose
+        /// issuing CA the tenant lacks and drops its private key. A
+        /// leaf of another tenant's CA, which stays out because the
+        /// tenant keeps its own CA of that name, would replace the
+        /// tenant's leaf and lose its key, so it is not planned. With
+        /// the CA arriving, the leaf is replaced.
+        #[test]
+        fn a_leaf_whose_issuing_ca_stays_out_does_not_replace_the_tenants() {
+            let f = "Shared";
+            let cert = |n: u32, name: &str, pem: &str, more: Value| {
+                with(with(named(n, name, f), json!({"public_key": pem})), more)
+            };
+            let ca = |dn: &str| json!({"ca": "true", "subject": dn, "issuer": dn});
+            let leaf = |dn: &str| json!({"ca": "false", "subject": "/CN=cookie", "issuer": dn});
+            let run = |theirs: Vec<Value>| {
+                let mut kept = manifest("tsg-src", &[f]);
+                kept.secrets_kept = true;
+                let wanted: Files = vec![(
+                    f,
+                    "certificates",
+                    vec![
+                        cert(1, "cookie-ca", NEW, ca("/CN=Src CA")),
+                        cert(2, "cookie", NEW, with(leaf("/CN=Src CA"), key())),
+                    ],
+                )];
+                let snap = side_with("snap", kept, wanted).0.secrets_as(true);
+                let (tenant, ids) = live(&[f], vec![(f, "certificates", theirs)]);
+                let tenant = (tenant.secrets_as(true), ids);
+                let mut plan = planned(&tenant, &snap);
+                note_keys(&mut plan, &|at, body| {
+                    let place = (at.collection, at.folder.as_str());
+                    issuer_absent(body, place, (&tenant.0, &snap), &BTreeSet::new()).unwrap()
+                });
+                plan
+            };
+            let plan = run(vec![
+                cert(1, "cookie-ca", PEM, ca("/CN=Dst CA")),
+                cert(2, "cookie", PEM, leaf("/CN=Dst CA")),
+            ]);
+            assert!(plan.ops.is_empty(), "{}", render_brief(&plan));
+            assert!(
+                plan.notes.iter().any(|n| {
+                    n.starts_with("Shared/certificates/cookie: ")
+                        && n.contains("drops the private key")
+                }),
+                "{:?}",
+                plan.notes
+            );
+            // The tenant lacks the CA, so it is created and the leaf follows.
+            let plan = run(vec![cert(2, "cookie", PEM, leaf("/CN=Dst CA"))]);
+            let left: Vec<_> = plan.ops.iter().map(|op| at_of(op).name.as_str()).collect();
+            assert_eq!(left, ["cookie-ca", "cookie"], "{}", render_brief(&plan));
+            // A new leaf of a CA that stays out is created, and the plan
+            // says that its key will be dropped.
+            let plan = run(vec![cert(1, "cookie-ca", PEM, ca("/CN=Dst CA"))]);
+            let left: Vec<_> = plan.ops.iter().map(|op| at_of(op).name.as_str()).collect();
+            assert_eq!(left, ["cookie"], "{}", render_brief(&plan));
+            assert!(
+                plan.info
+                    .iter()
+                    .any(|n| n.contains("without their private key")),
+                "{:?}",
+                plan.info
+            );
         }
 
         /// The tenant holds a certificate with its key (its forward
@@ -24720,7 +24830,7 @@ mod item_28_rest {
             let snap = side_with("snap", kept, wanted).0.secrets_as(true);
             let (tenant, ids) = live(&[f], vec![(f, "certificates", all(PEM, json!({})))]);
             let mut plan = planned(&(tenant.secrets_as(true), ids), &snap);
-            note_keys(&mut plan);
+            note_keys(&mut plan, &|_, _| false);
             let left: Vec<_> = plan.ops.iter().map(|op| at_of(op).name.as_str()).collect();
             assert_eq!(left, ["cookie", "server"], "{}", render_brief(&plan));
             let said = |name: &str, text: &str| {
@@ -24749,7 +24859,7 @@ mod item_28_rest {
             let cert = |n: u32, name: &str, pem: &str, more: Value| {
                 with(with(named(n, name, f), json!({"public_key": pem})), more)
             };
-            let ca = json!({"ca": "true", "common_name": "Site CA"});
+            let ca = json!({"ca": "true", "common_name": "Site CA", "subject": "/CN=Site CA"});
             let leaf = json!({"ca": "false", "issuer": "/CN=Site CA"});
             let rule = with(
                 named(9, "inbound", f),
@@ -24796,7 +24906,7 @@ mod item_28_rest {
             // because the update of `site` brings the key.
             assert!(render(&plan).contains(create), "{}", render(&plan));
             assert!(render(&plan).contains(update), "{}", render(&plan));
-            note_keys(&mut plan);
+            note_keys(&mut plan, &|_, _| false);
             assert!(
                 render(&plan).contains(update) || !render(&plan).contains(create),
                 "the rule is sent although the certificate keeps no key:\n{}",
@@ -24829,7 +24939,7 @@ mod item_28_rest {
             let snap = side_with("snap", kept, wanted).0.secrets_as(true);
             let (tenant, ids) = live(&[f], vec![(f, "certificates", all(PEM, json!({})))]);
             let mut plan = planned(&(tenant.secrets_as(true), ids), &snap);
-            note_keys(&mut plan);
+            note_keys(&mut plan, &|_, _| false);
             let left: Vec<_> = plan.ops.iter().map(|op| at_of(op).name.as_str()).collect();
             assert_eq!(left, ["root"], "{}\n{:?}", render_brief(&plan), plan.notes);
         }
@@ -31675,7 +31785,7 @@ mod rev72_mut {
         update_of(&plan, "spare");
         for mut plan in [plan, keyless(renewal().0)] {
             plan.info.clear();
-            note_keys(&mut plan);
+            note_keys(&mut plan, &|_, _| false);
             assert!(
                 plan.info
                     .iter()
@@ -31691,7 +31801,7 @@ mod rev72_mut {
         let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices).unwrap();
         assert_eq!(got, 1, "{}", String::from_utf8_lossy(&notices));
         assert_eq!(update_of(&plan, "trust")["private_key"], KEY);
-        note_keys(&mut plan);
+        note_keys(&mut plan, &|_, _| false);
         assert!(
             !plan.info.iter().any(|l| l.contains("holds no private key")),
             "{:?}",
@@ -31772,7 +31882,7 @@ mod rev72_mut {
         let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices).unwrap();
         assert_eq!(got, 0);
         assert!(notices.is_empty(), "{}", String::from_utf8_lossy(&notices));
-        note_keys(&mut plan);
+        note_keys(&mut plan, &|_, _| false);
         assert!(plan.ops.is_empty(), "{}", render(&plan));
         let note = plan
             .notes
@@ -31805,7 +31915,7 @@ mod rev72_mut {
                 vec![(f, "certificates", vec![cert(NEW, json!({"ca": "false"}))])],
             );
             let mut plan = planned(&held, &wanted);
-            note_keys(&mut plan);
+            note_keys(&mut plan, &|_, _| false);
             assert!(plan.ops.is_empty(), "ca {theirs:?}:\n{}", render(&plan));
         }
     }
@@ -34059,3 +34169,6 @@ mod revhand {
         }
     }
 }
+
+/// Review of the migration fixes of 2026-12-29.
+mod revmig;

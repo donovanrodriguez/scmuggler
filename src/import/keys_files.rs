@@ -481,13 +481,147 @@ pub(super) fn with_keys_given(
     Ok(plan)
 }
 
+/// True when the certificate `cert`, written to `folder`, was issued by a
+/// CA that the tenant will not list there after the plan. The API then
+/// keeps the certificate and drops its private key without a word (seen
+/// live on 2026-12-29: the same certificate and key were stored with the
+/// key once a CA of the issuer's subject was in the folder, also one with
+/// another key, so the API goes by the name). A certificate that names
+/// no issuer, or itself, is never judged.
+pub(super) fn issuer_absent(
+    cert: &Value,
+    (collection, folder): (&str, &str),
+    (live, snap): (&Snapshot, &Snapshot),
+    keys_from_files: &BTreeSet<(String, String)>,
+) -> Result<bool> {
+    let Some(keyed) = client::collection_named(collection).and_then(|(_, c)| c.secret.keyed) else {
+        return Ok(false);
+    };
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
+    let Some(issuer) = text(cert, "issuer") else {
+        return Ok(false);
+    };
+    if text(cert, "subject").as_deref() == Some(issuer.as_str()) {
+        return Ok(false);
+    }
+    let issued_by = |v: &Value| text(v, "subject").as_deref() == Some(issuer.as_str());
+    if let Some(theirs) = listing_of(live, folder, collection)? {
+        if theirs.iter().any(issued_by) {
+            return Ok(false);
+        }
+    }
+    let Some(ours) = listing_of(snap, folder, collection)? else {
+        return Ok(true);
+    };
+    for ca in ours.iter().filter(|v| issued_by(v)) {
+        // A CA of a snippet, or of a folder the tenant did not list, is
+        // taken to arrive as the snapshot has it.
+        let (Some(home), None) = (text(ca, "folder"), text(ca, "snippet")) else {
+            return Ok(false);
+        };
+        let Some(theirs) = listing_of(live, &home, collection)? else {
+            return Ok(false);
+        };
+        let name = text(ca, "name");
+        let same_place = |v: &&Value| {
+            text(v, "name") == name
+                && text(v, "folder").as_deref() == Some(home.as_str())
+                && v.get("snippet").is_none()
+        };
+        // A CA the tenant lacks is created, one it holds with the same
+        // certificate stays, and another one under the name is replaced
+        // only when the snapshot has its key or a file gave it.
+        let given = || {
+            name.clone()
+                .is_some_and(|n| keys_from_files.contains(&(home.clone(), n)))
+        };
+        let arrives = match theirs.iter().find(same_place) {
+            None => true,
+            Some(held) => {
+                held.get(keyed.public) == ca.get(keyed.public)
+                    || ca.get(keyed.key).is_some_and(|k| k.as_str().is_some())
+                    || given()
+            }
+        };
+        if arrives {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The certificates a plan writes with a private key, by container and
+/// name: the key of the snapshot, or one a file gave in this run.
+pub(super) fn keys_in_plan(plan: &Plan) -> BTreeSet<(String, String)> {
+    plan.ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Create { at, body } | Op::Update { at, body, .. } if at.tenant.is_none() => {
+                let keyed = client::collection_named(at.collection)?.1.secret.keyed?;
+                body.get(keyed.key)
+                    .and_then(Value::as_str)
+                    .map(|_| (at.folder.clone(), at.name.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Puts the create or replacement of a CA certificate in front of the
+/// first certificate of the plan that it issued. The API drops the
+/// private key of a certificate whose issuing CA it does not hold yet
+/// (seen live), and
+/// certificates are otherwise written in the order of their names. A
+/// certificate names nothing, so its create can move up freely.
+fn issuers_first(plan: &mut Plan) {
+    let keyed = |at: &Target| match at.tenant {
+        Some(_) => false,
+        None => {
+            client::collection_named(at.collection).is_some_and(|(_, c)| c.secret.keyed.is_some())
+        }
+    };
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
+    // Two certificates that issued each other would trade places for
+    // ever, so the moves are counted.
+    let (mut i, mut moves) = (0, plan.ops.len());
+    while i < plan.ops.len() {
+        let issuer = match &plan.ops[i] {
+            Op::Create { at, body } | Op::Update { at, body, .. } if keyed(at) => {
+                text(body, "issuer").filter(|dn| text(body, "subject").as_ref() != Some(dn))
+            }
+            _ => None,
+        };
+        let later = issuer.and_then(|dn| {
+            plan.ops[i + 1..].iter().position(|op| match op {
+                Op::Create { at, body } | Op::Update { at, body, .. } => {
+                    keyed(at) && text(body, "subject").as_ref() == Some(&dn)
+                }
+                _ => false,
+            })
+        });
+        match later {
+            // The moved CA is looked at next, for a CA above it.
+            Some(offset) if moves > 0 => {
+                moves -= 1;
+                let ca = plan.ops.remove(i + 1 + offset);
+                plan.ops.insert(i, ca);
+            }
+            _ => i += 1,
+        }
+    }
+}
+
 /// Says in the plan which objects of a collection with private keys
 /// (certificates) are created without one, because the snapshot holds
 /// none for them, and how many are deleted with their key. A snapshot
 /// cannot tell an object without a key from one whose key it never got
 /// (an export that kept no secrets, a key the API refused, a converted
 /// Panorama config), and a created object is never updated.
-pub(super) fn note_keys(plan: &mut Plan) {
+/// It also takes out the replacement of a certificate that the tenant
+/// would keep without its key (`issuer_absent`), and writes a CA before
+/// what it issued.
+pub(super) fn note_keys(plan: &mut Plan, issuer_absent: &dyn Fn(&Target, &Value) -> bool) {
+    issuers_first(plan);
     let keyed = |at: &Target| match at.tenant {
         Some(_) => None,
         None => client::collection_named(at.collection).and_then(|(_, c)| c.secret.keyed),
@@ -505,7 +639,7 @@ pub(super) fn note_keys(plan: &mut Plan) {
         Some(Value::String(word)) => !word.trim().eq_ignore_ascii_case("false") && !word.is_empty(),
         Some(_) => true,
     };
-    let (mut held, mut held_cas) = (Vec::new(), Vec::new());
+    let (mut held, mut held_cas, mut unissued) = (Vec::new(), Vec::new(), Vec::new());
     plan.ops.retain(|op| {
         let Op::Update {
             at, before, body, ..
@@ -523,8 +657,23 @@ pub(super) fn note_keys(plan: &mut Plan) {
             held_cas.push(target_label(at));
             return false;
         }
+        // The tenant would keep the certificate and drop the key (seen
+        // live), so the update could never settle, and a key the
+        // tenant holds for its own certificate would be gone.
+        if text(body.get(k.key)) && issuer_absent(at, body) {
+            unissued.push(target_label(at));
+            return false;
+        }
         true
     });
+    for label in unissued {
+        plan.notes.push(format!(
+            "{label}: the snapshot's certificate was issued by a CA that the tenant will not \
+             hold after this plan, and the API drops the private key of such a certificate \
+             without a word, so the tenant keeps the certificate it has. Import the issuing CA \
+             first (with its key where it signs) and run the import again; not planned"
+        ));
+    }
     for label in held {
         plan.notes.push(format!(
             "{label}: the snapshot holds another certificate without its private key, and the \
@@ -544,6 +693,32 @@ pub(super) fn note_keys(plan: &mut Plan) {
     }
     let (mut bare, mut renewed, mut replaced, mut deleted) =
         (Vec::new(), Vec::new(), Vec::new(), 0);
+    let dropped: Vec<String> = plan
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Create { at, body }
+                if keyed(at).is_some_and(|k| text(body.get(k.key))) && issuer_absent(at, body) =>
+            {
+                Some(printable(&at.name))
+            }
+            _ => None,
+        })
+        .collect();
+    if !dropped.is_empty() {
+        let more = dropped.len().saturating_sub(5);
+        let mut names = dropped[..dropped.len().min(5)].join(", ");
+        if more > 0 {
+            names.push_str(&format!(", and {more} more"));
+        }
+        plan.info.push(format!(
+            "{} certificate(s) are created without their private key although the snapshot \
+             holds it, because the CA that issued them will not be in the tenant and the API \
+             drops the key of such a certificate ({names}); import the issuing CA and run the \
+             import again to add the key",
+            dropped.len()
+        ));
+    }
     for op in &plan.ops {
         match op {
             Op::Create { at, body } => {

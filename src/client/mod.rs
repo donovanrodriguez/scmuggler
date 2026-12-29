@@ -142,6 +142,9 @@ pub enum ClientError {
     KeyRefused(Box<ClientError>),
     /// The settings were deleted to be created again, and the create failed.
     NotReplaced(Box<ClientError>),
+    /// Settings were created with the server's own content, and the request
+    /// that stores the sent content failed.
+    HalfCreated(Box<ClientError>),
     /// A read request that was not sent, because the run was asked to
     /// stop (`interrupt::Interrupt`).
     Interrupted {
@@ -200,6 +203,11 @@ impl fmt::Display for ClientError {
                  header, and the config file has no `region` for this tenant"
             )?,
             ClientError::BadArgument(msg) => write!(f, "request not sent: {msg}")?,
+            ClientError::HalfCreated(inner) => write!(
+                f,
+                "{inner}; the settings were created before that, with the server's own \
+                 content (run the import again to send the rest)"
+            )?,
             ClientError::NotReplaced(inner) => write!(
                 f,
                 "{inner}; the old settings were deleted first, so the tenant has none now (run \
@@ -259,7 +267,9 @@ impl ClientError {
             ClientError::InvalidJson { method, .. } if *method != Method::Get => {
                 WriteOutcome::Applied
             }
-            ClientError::KeyRefused(_) | ClientError::NotReplaced(_) => WriteOutcome::Unknown,
+            ClientError::KeyRefused(_)
+            | ClientError::NotReplaced(_)
+            | ClientError::HalfCreated(_) => WriteOutcome::Unknown,
             _ => WriteOutcome::NotApplied,
         }
     }
@@ -675,3 +685,7 @@ mod pages;
 /// Review of the answers fetched ahead beyond first pages.
 #[cfg(test)]
 mod revpages;
+
+/// Review of the migration fixes of 2026-12-29.
+#[cfg(test)]
+mod revmig;

@@ -156,12 +156,23 @@ impl ScmClient {
             query.push(container.pair());
         }
         let resp = self.send(Method::Post, collection.path, &query, Some(&body))?;
-        parse_stored(
+        let stored = parse_stored(
             collection,
             Method::Post,
             &resp,
             body.get("name").and_then(Value::as_str),
-        )
+        )?;
+        // Settings that their folder names can come into being with the
+        // server's content and not the request's (seen live on 2026-12-29
+        // for the forward trust certificates of decryption settings: the
+        // `POST` answered 201 without them, and a `PUT` of the same body
+        // stored them). What the answer does not hold as sent is sent
+        // again as a replace.
+        if collection.write.address == Address::Folder && !holds_sent(&stored, &body) {
+            self.send(Method::Put, collection.path, &[], Some(&body))
+                .map_err(|e| ClientError::HalfCreated(Box::new(e)))?;
+        }
+        Ok(stored)
     }
 
     /// Replaces the object `id` with `object` and returns the stored object.
@@ -369,12 +380,20 @@ impl ScmClient {
             // object to edit and changes nothing, and a `POST` of the same
             // body creates them.
             Err(ClientError::Status { status: 404, .. }) => {
-                self.send(
+                let resp = self.send(
                     Method::Post,
                     collection.path,
                     collection.list.query,
                     Some(&body),
                 )?;
+                // Such a create can store the server's own content (see
+                // `create_in`), so what it did not keep is sent again.
+                let kept = crate::json::parse_bytes(&resp.body)
+                    .is_ok_and(|stored| holds_sent(&stored, &body));
+                if !kept {
+                    self.send(Method::Put, collection.path, &[], Some(&body))
+                        .map_err(|e| ClientError::HalfCreated(Box::new(e)))?;
+                }
             }
             other => {
                 other?;
@@ -715,5 +734,26 @@ pub fn write_refusal_in(
     match write_body_in(collection, container, object) {
         Err(ClientError::BadArgument(msg)) => Some(msg),
         _ => None,
+    }
+}
+
+/// True when the stored object `stored` holds every key of the request
+/// body `sent` as it was sent, the `folder` aside.
+fn holds_sent(stored: &Value, sent: &Value) -> bool {
+    sent.as_object().is_some_and(|o| {
+        o.iter()
+            .all(|(key, v)| key == "folder" || stored.get(key).is_some_and(|got| holds(got, v)))
+    })
+}
+
+/// True when `got` holds everything `sent` holds: every key of an object
+/// with a value that holds the sent one, and any other value as it was
+/// sent. The server may add keys of its own.
+fn holds(got: &Value, sent: &Value) -> bool {
+    match (got, sent) {
+        (Value::Object(got), Value::Object(sent)) => sent
+            .iter()
+            .all(|(k, v)| got.get(k).is_some_and(|g| holds(g, v))),
+        _ => got == sent,
     }
 }

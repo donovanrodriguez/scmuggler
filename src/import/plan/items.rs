@@ -1454,7 +1454,14 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                 .write
                 .unsent_when_empty
                 .iter()
-                .map(|k| format!("{k} (when empty)"));
+                .chain(c.write.unsent_empty_objects)
+                .map(|k| format!("{k} (when empty)"))
+                .chain(
+                    c.write
+                        .unsent_when_false
+                        .iter()
+                        .map(|k| format!("{k} (when false)")),
+                );
             let left_out: Vec<String> = NOT_WRITTEN
                 .iter()
                 .chain(snapshot::STRIP_KEYS)

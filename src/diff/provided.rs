@@ -891,7 +891,7 @@ fn snippet_rule(
 }
 
 /// The keys an import leaves out of every write body.
-pub const NOT_WRITTEN: &[&str] = &["override_loc", "override_type"];
+pub const NOT_WRITTEN: &[&str] = &["override_loc", "override_type", "override"];
 
 /// An object as a write sends it, without the container it names: the
 /// canonical form without `folder`, `snippet`, and the keys no write

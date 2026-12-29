@@ -479,6 +479,8 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
             server_kept: &[],
             only_sends: &[],
             unsent_when_empty: &[],
+            unsent_when_false: &[],
+            unsent_empty_objects: &[],
             unsent_words: &[],
             sent_entries: None,
         },
@@ -914,12 +916,15 @@ pub const EXPORT_PATHS: &[Collection] = &[
                 &["certificates"],
             ),
             to("local_address.interface", ANY_INTERFACE),
-        ]),
-    collection("ipsec-tunnels", "/config/network/v1/ipsec-tunnels").refs(&[
-        to("auto_key.ike_gateway.name", &["ike-gateways"]),
-        to("auto_key.ipsec_crypto_profile", &["ipsec-crypto-profiles"]),
-        to("tunnel_interface", &["tunnel-interfaces"]),
-    ]),
+        ])
+        .unsent_when_false(&["ipv6"]),
+    collection("ipsec-tunnels", "/config/network/v1/ipsec-tunnels")
+        .refs(&[
+            to("auto_key.ike_gateway.name", &["ike-gateways"]),
+            to("auto_key.ipsec_crypto_profile", &["ipsec-crypto-profiles"]),
+            to("tunnel_interface", &["tunnel-interfaces"]),
+        ])
+        .unsent_when_false(&["ipv6"]),
     collection("gre-tunnels", "/config/network/v1/gre-tunnels")
         .refs(&[
             to("tunnel_interface", &["tunnel-interfaces"]),
@@ -1258,6 +1263,10 @@ pub const SHAPED_PATHS: &[Collection] = &[
     // (item 72), and a create that carried it made the tenant list
     // exclusions in that folder that no later plan settles (item 70).
     .strip(&["ssl_decrypt.ssl_exclude_cert"])
+    .unsent_empty_objects(&[
+        "ssl_decrypt.forward_trust_certificate",
+        "ssl_decrypt.forward_untrust_certificate",
+    ])
     .refs(&[
         to(
             "ssl_decrypt.forward_trust_certificate.rsa",

@@ -11428,4 +11428,43 @@ mod rev72_mut {
             }
         }
     }
+
+    /// Seen live on 2026-12-29, each as an update that every run planned
+    /// again: the server adds `ipv6: false` to a tunnel or gateway created
+    /// without it, and decryption settings that were ever written list their
+    /// two forward trust objects empty. A body and a comparison leave both
+    /// out, and a real value stays.
+    #[test]
+    fn what_the_server_adds_on_its_own_is_left_out_of_a_body() {
+        let of = |name: &str| crate::client::collection_named(name).unwrap().1;
+        for name in ["ipsec-tunnels", "ike-gateways"] {
+            let c = of(name);
+            let mut body = json!({"name": "t", "ipv6": false});
+            c.drop_refused_empties(&mut body);
+            assert_eq!(body, json!({"name": "t"}), "{name}");
+            let mut body = json!({"name": "t", "ipv6": true});
+            c.drop_refused_empties(&mut body);
+            assert_eq!(body, json!({"name": "t", "ipv6": true}), "{name}");
+        }
+        let mut body = json!({"name": "t", "ipv6": false});
+        of("addresses").drop_refused_empties(&mut body);
+        assert_eq!(body, json!({"name": "t", "ipv6": false}));
+        let c = of("ssl-decryption-settings");
+        let mut body = json!({"ssl_decrypt": {
+            "forward_trust_certificate": {},
+            "forward_untrust_certificate": {"rsa": "ca"},
+            "trusted_root_CA": [],
+        }});
+        c.drop_refused_empties(&mut body);
+        assert_eq!(
+            body,
+            json!({"ssl_decrypt": {
+                "forward_untrust_certificate": {"rsa": "ca"},
+                "trusted_root_CA": [],
+            }})
+        );
+        let mut body = json!({"folder": "f"});
+        c.drop_refused_empties(&mut body);
+        assert_eq!(body, json!({"folder": "f"}));
+    }
 }

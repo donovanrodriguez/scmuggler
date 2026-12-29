@@ -294,11 +294,10 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                 }))
             };
             // The tenant did not list this collection for the
-            // folder (a folder the plan creates, a refusal):
-            // nothing is known about the certificate there.
-            if listing_of(live, &at.folder, t)?.is_none() {
-                continue;
-            }
+            // folder (a folder the plan creates, a refusal): only a
+            // certificate the snapshot holds as the folder's own is
+            // known, because the plan creates it as the snapshot has it.
+            let unlisted = listing_of(live, &at.folder, t)?.is_none();
             // The key export never gives the key of a CA (seen
             // live), so a CA the tenant holds may have one.
             let ca = |v: &Value| {
@@ -316,8 +315,39 @@ impl<'p> WriteCheck<'_, '_, 'p> {
                     .to_string(),
             };
             let from_file = |v: &Value| keys_from_files.contains(&(home(v), name.to_string()));
-            let has_key =
-                |v: &Value| v.get(keyed.key).is_some_and(|k| k.as_str().is_some()) || from_file(v);
+            // A key counts only when the tenant will keep it: the API
+            // drops the key of a certificate whose issuing CA it lacks.
+            let has_key = |v: &Value| {
+                (v.get(keyed.key).is_some_and(|k| k.as_str().is_some()) || from_file(v))
+                    && !crate::import::keys_files::issuer_absent(
+                        v,
+                        (t, &at.folder),
+                        (live, snap),
+                        keys_from_files,
+                    )
+                    .unwrap_or(false)
+            };
+            if unlisted {
+                let Some(ours) = of(snap)? else { continue };
+                let above = home(&ours);
+                if above == at.folder {
+                    keyless |= !has_key(&ours);
+                    continue;
+                }
+                // A copy from a folder above: what the tenant's read
+                // says of the certificate where it is defined.
+                let named = |v: &&Value| {
+                    v.get("name").and_then(Value::as_str) == Some(name) && home(v) == above
+                };
+                if let Some(items) = listing_of(live, &above, t)? {
+                    keyless |= items.iter().find(named).is_some_and(|theirs| {
+                        theirs.get(keyed.key) == Some(&Value::Null)
+                            && !ca(theirs)
+                            && !has_key(&ours)
+                    });
+                }
+                continue;
+            }
             keyless |= match (of(live)?, of(snap)?) {
                 // The snapshot's certificate of the name is another
                 // object than the one the tenant lists there (an

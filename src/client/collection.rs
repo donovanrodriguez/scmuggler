@@ -300,6 +300,18 @@ pub struct WriteRules {
     /// (seen live for `outbound_routes_for_services` of the BGP routing
     /// settings). A write without the key stores the empty array.
     pub unsent_when_empty: &'static [&'static str],
+    /// Top-level flags that a write leaves out when they are `false`: the
+    /// server adds the flag with that value to an object created without
+    /// it (seen live for `ipv6` of an IPsec tunnel and an IKE gateway), and
+    /// an object made before the flag existed is listed without it, so the
+    /// two are the same object.
+    pub unsent_when_false: &'static [&'static str],
+    /// Paths (keys joined with `.`) of objects that a write leaves out
+    /// when they are empty: the tenant lists such an object empty once it
+    /// was ever written and not at all before, and a write without it does
+    /// not take it away again (seen live for the two forward trust
+    /// objects of decryption settings), so the two are the same.
+    pub unsent_empty_objects: &'static [&'static str],
     /// Top-level keys that a write leaves out when their value is a list
     /// of exactly this one word: the API lists the word and refuses it in
     /// a write (seen live on 2026-12-25 for `os: [any]` of an agent
@@ -384,12 +396,27 @@ impl Collection {
         self
     }
 
+    pub(super) const fn unsent_when_false(mut self, keys: &'static [&'static str]) -> Self {
+        self.write.unsent_when_false = keys;
+        self
+    }
+
+    pub(super) const fn unsent_empty_objects(mut self, paths: &'static [&'static str]) -> Self {
+        self.write.unsent_empty_objects = paths;
+        self
+    }
+
     /// Removes from a write body the keys the API refuses with an empty
     /// array (`unsent_when_empty`).
     pub fn drop_refused_empties(&self, body: &mut Value) {
         if let Some(fields) = body.as_object_mut() {
             for key in self.write.unsent_when_empty {
                 if matches!(fields.get(*key), Some(Value::Array(items)) if items.is_empty()) {
+                    fields.remove(*key);
+                }
+            }
+            for key in self.write.unsent_when_false {
+                if fields.get(*key) == Some(&Value::Bool(false)) {
                     fields.remove(*key);
                 }
             }
@@ -400,6 +427,20 @@ impl Collection {
                 );
                 if only_the_word {
                     fields.remove(*key);
+                }
+            }
+        }
+        for path in self.write.unsent_empty_objects {
+            let (above, key) = path.rsplit_once('.').unwrap_or(("", path));
+            let mut at = Some(&mut *body);
+            for part in above.split('.').filter(|p| !p.is_empty()) {
+                at = at
+                    .and_then(|v| v.as_object_mut())
+                    .and_then(|o| o.get_mut(part));
+            }
+            if let Some(fields) = at.and_then(|v| v.as_object_mut()) {
+                if matches!(fields.get(key), Some(Value::Object(o)) if o.is_empty()) {
+                    fields.remove(key);
                 }
             }
         }
