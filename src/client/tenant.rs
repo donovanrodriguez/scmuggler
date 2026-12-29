@@ -68,6 +68,22 @@ impl ScmClient {
         c: &TenantCollection,
         parents: &[(String, String)],
     ) -> Result<(Vec<Value>, Vec<String>), ClientError> {
+        let mut ahead = Vec::new();
+        let listed = self.list_within_ahead(api, c, parents, &mut ahead);
+        // What was fetched ahead and not taken (a listing that failed or
+        // ended at the first refusals) does not stay for the run.
+        self.forget_ahead(&ahead);
+        listed
+    }
+
+    /// `list_within`, which drops what is left of `ahead` afterwards.
+    fn list_within_ahead(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        parents: &[(String, String)],
+        ahead: &mut Vec<String>,
+    ) -> Result<(Vec<Value>, Vec<String>), ClientError> {
         let Some(within) = c.within else {
             return Err(ClientError::BadArgument(format!(
                 "a {} of tenant {} belongs to no other object",
@@ -79,10 +95,10 @@ impl ScmClient {
         let mut refused: Vec<String> = Vec::new();
         let mut answered = false;
         let probe = parents.len().min(REFUSALS_IN_A_ROW);
-        self.prefetch_within(api, c, &parents[..probe])?;
+        ahead.extend(self.prefetch_within(api, c, &parents[..probe])?);
         for (at, (id, name)) in parents.iter().enumerate() {
             if at == probe {
-                self.prefetch_within(api, c, &parents[probe..])?;
+                ahead.extend(self.prefetch_within(api, c, &parents[probe..])?);
             }
             let listed = self.list_tenant_in(api, c, Some(id));
             let mut items = match listed {
@@ -127,12 +143,12 @@ impl ScmClient {
         api: &TenantApi,
         c: &TenantCollection,
         parents: &[(String, String)],
-    ) -> Result<(), ClientError> {
+    ) -> Result<Vec<String>, ClientError> {
         if self.workers.is_none() || parents.len() < 2 {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if api.region_header.is_some() || !c.list.headers.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let size = self.tenant_page_size.unwrap_or(api.page_size).to_string();
         let mut query = c.list.query.to_vec();
@@ -143,7 +159,7 @@ impl ScmClient {
             } => query.push((param, size.as_str())),
             Paging::Skip => query.extend([("skip", "0"), ("limit", size.as_str())]),
             Paging::Offset { limit } => query.extend([("offset", "0"), (limit, size.as_str())]),
-            _ => return Ok(()),
+            _ => return Ok(Vec::new()),
         }
         let mut urls = Vec::new();
         for (id, _) in parents {
@@ -151,7 +167,7 @@ impl ScmClient {
             if let Some((name, _)) = session_of(api.base_url, &path) {
                 let token = self.auth.token(self.transport.as_ref())?;
                 if self.sessions.get(name) != Some(&token) {
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
             }
             urls.push(match query.is_empty() {
@@ -159,7 +175,7 @@ impl ScmClient {
                 false => format!("{}{path}?{}", api.base_url, http::encode_pairs(&query)),
             });
         }
-        self.prefetch_urls(urls)
+        self.keep_ahead(urls)
     }
 
     /// The path a list request of `c` goes to.
@@ -814,6 +830,20 @@ impl ScmClient {
         c: &TenantCollection,
         items: &mut [Value],
     ) -> Result<Vec<String>, ClientError> {
+        let mut ahead = Vec::new();
+        let read = self.tenant_details_ahead(api, c, items, &mut ahead);
+        self.forget_ahead(&ahead);
+        read
+    }
+
+    /// `tenant_details`, which drops what is left of `ahead` afterwards.
+    fn tenant_details_ahead(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        items: &mut [Value],
+        ahead: &mut Vec<String>,
+    ) -> Result<Vec<String>, ClientError> {
         if let Some((segment, key)) = c.detail.download {
             for item in items.iter_mut() {
                 let id = item.get(c.id_key).and_then(Value::as_str);
@@ -883,7 +913,7 @@ impl ScmClient {
             .flatten()
             .map(|path| format!("{}{path}{}", api.base_url, query_text(&first_query)))
             .collect();
-        self.prefetch_urls(urls)?;
+        ahead.extend(self.keep_ahead(urls)?);
         let mut partial = Vec::new();
         for (item, path) in items.iter_mut().zip(&paths) {
             let Some(path) = path else { continue };

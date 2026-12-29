@@ -1671,7 +1671,7 @@ fn of(name: &str) -> &'static Collection {
 // `client_with_workers` and `of`, after
 // `prefetched_first_pages_are_used_once_and_everything_else_is_sent_in_order`.
 /// Review of item 51: once a stop was asked for, a prefetch of
-/// listings sends nothing, not even a token request, as `prefetch_urls`
+/// listings sends nothing, not even a token request, as `keep_ahead`
 /// and a read in order do.
 #[test]
 fn rev51_bug_a_prefetch_after_a_stop_sends_no_token_request() {

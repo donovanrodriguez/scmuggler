@@ -658,3 +658,7 @@ mod rev71_sec;
 /// Review of item 76: the HTTP 404 of a path a tenant does not serve.
 #[cfg(test)]
 mod rev76;
+
+/// Answers fetched ahead beyond the first pages of folder listings.
+#[cfg(test)]
+mod pages;

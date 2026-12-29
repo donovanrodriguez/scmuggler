@@ -102,24 +102,42 @@ impl ScmClient {
         Ok(())
     }
 
-    /// Sends a GET for each of `urls` on the worker threads and keeps the
-    /// answers, as `prefetch` does for list requests.
-    pub(super) fn prefetch_urls(&mut self, urls: Vec<String>) -> Result<(), ClientError> {
+    /// Sends a GET for each of `urls` on the worker threads and adds the
+    /// answers to the ones that are kept, where `prefetch` replaces them.
+    /// A URL whose answer is kept already is not asked again. Nothing is
+    /// sent for fewer than two new URLs, by a client without workers, or
+    /// once a stop was requested. The result is the URLs that were asked
+    /// for, so the caller can drop what it did not use (`forget_ahead`).
+    pub(super) fn keep_ahead(&mut self, urls: Vec<String>) -> Result<Vec<String>, ClientError> {
         let Some(factory) = &self.workers else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         // Nothing is fetched ahead for a run that was asked to stop.
         if self.interrupt.requested() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        if urls.len() < 2 {
-            return Ok(());
+        let mut wanted: Vec<String> = Vec::new();
+        let mut taken = std::collections::HashSet::new();
+        for url in urls {
+            if !self.prefetched.contains_key(&url) && taken.insert(url.clone()) {
+                wanted.push(url);
+            }
+        }
+        if wanted.len() < 2 {
+            return Ok(Vec::new());
         }
         let token = self.auth.token(self.transport.as_ref())?;
-        let answers = fetch_ahead(factory, self.jobs, &token, &urls, &self.interrupt);
-        self.prefetched.clear();
+        let answers = fetch_ahead(factory, self.jobs, &token, &wanted, &self.interrupt);
         self.prefetched.extend(answers);
-        Ok(())
+        Ok(wanted)
+    }
+
+    /// Drops the kept answers of `urls` that nothing took, so that what a
+    /// listing fetched ahead and did not need does not stay for the run.
+    pub(super) fn forget_ahead(&mut self, urls: &[String]) {
+        for url in urls {
+            self.prefetched.remove(url);
+        }
     }
 
     /// Lists `collection` for a folder, with the collection's fixed query
