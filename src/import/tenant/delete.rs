@@ -302,10 +302,10 @@ fn delete_steps<'r>(
             id: stored.id.clone(),
         });
     }
-    if !c.notes.side_effect.is_empty() {
+    if !c.notes.delete_effect.is_empty() {
         st.notes.push(format!(
             "{label}: this delete {} (the delete stays planned)",
-            c.notes.side_effect
+            c.notes.delete_effect
         ));
     }
     Ok(())
