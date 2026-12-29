@@ -127,14 +127,17 @@ mislead.
   only catalog applications, also one you made. A browser rule that uses an
   uploaded logo, icon, background image, PAC file, license text, or web app
   icon is written into another tenant only with that file, which you name
-  (see [Prisma Access Browser](tenant-level.md)); the icon of a shortcut has
-  no upload request, so another tenant gets the rule without that icon, with a
-  `note:` line, and an application is created without its custom icon. Where the rule of the target tenant already has a file in the
+  (see [Prisma Access Browser](tenant-level.md)). The icon of a shortcut has
+  no upload request, so another tenant gets the rule without that icon, and
+  an application is created without its custom icon. The plan mentions
+  neither. Where the rule of the target tenant already has a file in the
   same place, that file stays, and scmuggler cannot tell whether it is the
   same one. The members of a browser user group were never
   written on a lab tenant, because neither has browser users.
 - A DLP document type cannot be copied without its training files, and a DLP
-  EDM dataset cannot be created through the API at all. The credentials of a
+  EDM dataset cannot be created through the API at all; the plan lists it
+  under "To do by hand in the product", as it lists an agent profile that
+  differs, with the change to make. The credentials of a
   red teaming target and the secret variables of an adapter are masked by the
   API and come from `missing-secrets.yaml`; writes to red teaming were never
   sent, because the license of the lab tenant had expired. Device Security

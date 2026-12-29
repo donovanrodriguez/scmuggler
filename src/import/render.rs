@@ -344,6 +344,7 @@ pub fn render_brief(plan: &Plan) -> String {
             }
         }
     }
+    out.push_str(&by_hand(plan));
     let count = |kind: Quiet| {
         plan.notes
             .iter()
@@ -416,4 +417,26 @@ pub(super) fn describe(op: &Op) -> String {
         },
         Op::Delete { .. } => format!("delete {label}"),
     }
+}
+
+/// The work a plan leaves for a person, each note whole: what the API has
+/// no request for, with what to do in the product. Empty without any.
+pub(super) fn by_hand(plan: &Plan) -> String {
+    let notes: Vec<&String> = plan
+        .notes
+        .iter()
+        .filter(|n| plan.quiet.get(*n) == Some(&Quiet::ByHand))
+        .collect();
+    if notes.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("\nTo do by hand in the product ({}):\n", notes.len());
+    for note in notes {
+        let mut lines = note.lines();
+        out.push_str(&format!("  - {}\n", lines.next().unwrap_or_default()));
+        for line in lines {
+            out.push_str(&format!("    {line}\n"));
+        }
+    }
+    out
 }

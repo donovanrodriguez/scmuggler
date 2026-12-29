@@ -911,6 +911,10 @@ pub struct PlanNotes {
     /// whole. An older snapshot lacks a part of them (or holds ids in place
     /// of names), so it is neither compared nor imported.
     pub whole_since: (u32, u32),
+    /// What to do in the product for an object of this collection that
+    /// the API cannot create: the plan lists such an object under the work
+    /// to do by hand. Empty for none.
+    pub by_hand: &'static str,
 }
 
 /// One tenant-level collection.
@@ -1183,6 +1187,7 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
         no_rename: "",
         grants: &[],
         whole_since: (0, 0),
+        by_hand: "",
     },
 };
 

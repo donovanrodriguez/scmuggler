@@ -308,7 +308,7 @@ What differs from the products above:
   stays, and `diff` between two tenants takes a file in the same place on
   both sides for no difference, because each tenant gives the file an id of
   its own. The icon of a shortcut has no upload request, so another tenant gets
-  the rule without that icon, and a `note:` line of the plan says so.
+  the rule without that icon. The plan does not mention it.
 - The value of a custom HTTP header, the extra user agent text, the
   configuration of a forced extension, the value of an enterprise browser
   policy, and the two preference texts of a browser rule are secret fields:

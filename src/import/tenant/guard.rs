@@ -264,7 +264,7 @@ pub(super) fn allowed(st: &mut ApiState, w: &Writing) -> Step {
         _ => c.allow.changes,
     };
     if !allowed {
-        st.notes.push(format!(
+        let note = format!(
             "{label}: scmuggler never {} {}{}; not planned",
             match change.kind {
                 Kind::Create => "creates",
@@ -272,7 +272,16 @@ pub(super) fn allowed(st: &mut ApiState, w: &Writing) -> Step {
             },
             a(c.noun),
             because(c)
-        ));
+        );
+        // An object the tenant lacks and the API cannot make is work for
+        // a person, and the plan says what.
+        if change.kind == Kind::Create && !c.notes.by_hand.is_empty() {
+            let note = format!("{note}. By hand: {}", c.notes.by_hand);
+            st.plan.by_hand.push(note.clone());
+            st.notes.push(note);
+        } else {
+            st.notes.push(note);
+        }
         return Err(Stop::Skip);
     }
     Ok(())

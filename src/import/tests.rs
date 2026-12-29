@@ -30540,15 +30540,7 @@ mod rev72_mut {
         let (result, out, _) = run_in(&snap, &[], mode, Some(importer));
         assert!(result.is_ok(), "{result:?}\n{out}");
         assert!(!notices().contains("Path of the"), "{}", notices());
-        at(
-            &out,
-            &format!(
-                "note: {RULE} is written without 1 file(s) the tenant {} was exported from \
-                     holds (shortcut icon): the API has no upload request for them, so add \
-                     them in the product\n",
-                snap.display()
-            ),
-        );
+        assert!(!out.contains("is written without"), "{out}");
         let sent = writes_after(&t, "browser", listings("browser", &[]));
         assert_eq!(sent.len(), 1, "{sent:?}");
         let shortcut = &sent[0].2["controls"]["managedShortcuts"]["shortcuts"][0];
@@ -31211,10 +31203,10 @@ mod rev72_mut {
         );
     }
 
-    /// Two icons that cannot be uploaded are two files, and the note
-    /// counts both.
+    /// Icons that cannot be uploaded are left out without a note (the
+    /// user's decision of 2026-12-29).
     #[test]
-    fn r74b_the_note_counts_every_icon_that_is_left_out() {
+    fn r74b_icons_that_are_left_out_get_no_note() {
         let base = Scratch::new("r74b-count");
         let dir = base.join("snap");
         let shortcuts = |icons: bool, url: &str| {
@@ -31238,7 +31230,7 @@ mod rev72_mut {
         t.respond_api("browser", 200, STORED);
         let (result, out, _) = run_with(&dir, &[], true, Some(importer));
         assert!(result.is_ok(), "{result:?}\n{out}");
-        at(&out, &format!("note: {RULE} is written without 2 file(s) "));
+        assert!(!out.contains("is written without"), "{out}");
     }
 
     /// A rule that holds a planted path at one file and an id at
@@ -33446,5 +33438,624 @@ mod planeff {
             note.contains("tunnel-interfaces/$aa (folder All) holds"),
             "{note}"
         );
+    }
+}
+
+/// Work the API has no request for is listed for a person to do
+/// (the user's decision of 2026-12-29).
+mod by_hand {
+    use super::item_26::{exported, lab, Edit};
+    use super::*;
+
+    const M: &str = "Mobile Users";
+
+    fn profile(mtu: &str) -> Value {
+        json!({
+            "name": "office", "folder": M,
+            "gp_app_config": {"config": [{"name": "tunnel-mtu", "value": [(mtu)]}]},
+        })
+    }
+
+    /// An agent profile that differs is no update, and the plan shows the
+    /// change under the work to do by hand.
+    #[test]
+    fn an_agent_profile_that_differs_is_shown_with_its_change() {
+        let folders = ["All", M];
+        let plan = planned(
+            &live(&folders, vec![(M, "agent-profiles", vec![profile("1400")])]),
+            &snap(&folders, vec![(M, "agent-profiles", vec![profile("1300")])]),
+        );
+        assert!(brief(&plan).is_empty(), "{:?}", brief(&plan));
+        let note = plan
+            .notes
+            .iter()
+            .find(|n| n.starts_with("Mobile Users/agent-profiles/office: it differs, and"))
+            .unwrap_or_else(|| panic!("{:#?}", plan.notes));
+        assert_eq!(plan.quiet.get(note), Some(&Quiet::ByHand));
+        assert!(note.contains("1300") && note.contains("1400"), "{note}");
+        let short = render_brief(&plan);
+        let (_, section) = short
+            .split_once("\nTo do by hand in the product (1):\n")
+            .unwrap_or_else(|| panic!("{short}"));
+        assert!(
+            section.starts_with("  - Mobile Users/agent-profiles/office: it differs, and"),
+            "{short}"
+        );
+        assert!(section.contains("1300"), "{short}");
+        // It is under its own heading and no other.
+        assert!(!short.contains("Notes worth a look"), "{short}");
+        assert!(!short.contains("need nothing done"), "{short}");
+        // The closing report of an apply says it again.
+        let applied = Applied {
+            applied: 0,
+            failure: None,
+        };
+        let closing = report_brief(&plan, &applied);
+        assert!(
+            closing.contains("To do by hand in the product (1):"),
+            "{closing}"
+        );
+    }
+
+    /// A plan without such work has no heading for it.
+    #[test]
+    fn a_plan_without_work_by_hand_has_no_heading_for_it() {
+        let folders = ["All", M];
+        let same = vec![(M, "agent-profiles", vec![profile("1400")])];
+        let plan = planned(&live(&folders, same.clone()), &snap(&folders, same));
+        assert!(!render_brief(&plan).contains("by hand in the product"));
+    }
+
+    /// An EDM dataset the tenant lacks cannot be created through the API:
+    /// the plan says what to do in the product.
+    #[test]
+    fn an_edm_dataset_the_tenant_lacks_is_work_by_hand() {
+        let base = Scratch::new("by-hand-edm");
+        let snap = exported(&base, "dlp", &[], "tsg-src");
+        let gone: Vec<Edit> = vec![("edm-datasets", Box::new(|items| items.clear()))];
+        let (importer, _) = lab("dlp", &gone);
+        let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+        assert!(result.is_ok(), "{result:?}\n{out}");
+        assert!(
+            out.contains("scmuggler never creates an EDM dataset")
+                && out.contains("By hand: create a dataset of this name in Enterprise DLP"),
+            "{out}"
+        );
+        assert!(!out.contains("create tenant dlp/edm-datasets/"), "{out}");
+    }
+
+    /// A saved plan keeps the mark.
+    #[test]
+    fn a_saved_plan_keeps_the_work_by_hand() {
+        let folders = ["All", M];
+        let plan = planned(
+            &live(&folders, vec![(M, "agent-profiles", vec![profile("1400")])]),
+            &snap(&folders, vec![(M, "agent-profiles", vec![profile("1300")])]),
+        );
+        let key = [7u8; 32];
+        let text = crate::planfile::encode(&plan, 0, &key);
+        let read = crate::planfile::decode(&text, &key).unwrap();
+        assert_eq!(read.plan.quiet, plan.quiet);
+        assert!(read.plan.quiet.values().any(|k| *k == Quiet::ByHand));
+    }
+}
+
+/// Review of the work to do by hand.
+mod revhand {
+    use super::*;
+
+    const M: &str = "Mobile Users";
+
+    fn kept(folders: &[&str]) -> Manifest {
+        let mut m = manifest("tsg-lab", folders);
+        m.secrets_kept = true;
+        m
+    }
+
+    /// Everything a user or a file sees of a plan.
+    fn everything(plan: &Plan) -> String {
+        let applied = Applied {
+            applied: 0,
+            failure: None,
+        };
+        let key = [7u8; 32];
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
+            plan.notes.join("\n"),
+            render(plan),
+            render_brief(plan),
+            report_brief(plan, &applied),
+            report(plan, &applied),
+            crate::planfile::encode(plan, 0, &key)
+        )
+    }
+
+    fn profile(mtu: &str, more: Value) -> Value {
+        with(
+            json!({
+                "name": "office", "folder": M,
+                "gp_app_config": {"config": [{"name": "tunnel-mtu", "value": [(mtu)]}]},
+            }),
+            more,
+        )
+    }
+
+    fn sides(tenant: Value, wanted: Value, raw: bool, keep: bool) -> Plan {
+        let folders = ["All", M];
+        let t: Files = vec![(M, "agent-profiles", vec![tenant])];
+        let w: Files = vec![(M, "agent-profiles", vec![wanted])];
+        let (live_side, ids) = match keep {
+            true => side_with("tenant:lab", kept(&folders), t),
+            false => live(&folders, t),
+        };
+        let mut m = match keep {
+            true => kept(&folders),
+            false => manifest("tsg-lab", &folders),
+        };
+        m.tsg_id = "tsg-lab".into();
+        let snap = match raw {
+            true => raw_side("snap", m, w),
+            false => side_with("snap", m, w).0,
+        };
+        planned(&(live_side.secrets_as(keep), ids), &snap.secrets_as(keep))
+    }
+
+    /// No form of a passcode reaches the note or anything printed or saved.
+    #[test]
+    fn revhand_no_form_of_a_secret_reaches_the_note_or_the_plan_file() {
+        let old = "OLDpass-secret-1";
+        let new = "NEWpass-secret-2";
+        let stored = "-AQ==abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab=";
+        let hash = "$5$rounds=5000$saltsaltsalt$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR";
+        let cases: Vec<(&str, Value, Value)> = vec![
+            (
+                "plain form on both sides",
+                json!({"agent_ui": {"passcode": (snapshot::plain(old))}}),
+                json!({"agent_ui": {"passcode": (snapshot::plain(new))}}),
+            ),
+            (
+                "typed text",
+                json!({"agent_ui": {"passcode": (old)}}),
+                json!({"agent_ui": {"passcode": (new), "uninstall_password": (new)}}),
+            ),
+            (
+                "placeholder in the snapshot",
+                json!({"agent_ui": {"passcode": (snapshot::plain(old))}}),
+                json!({"agent_ui": {"passcode": (snapshot::SECRET_PLACEHOLDER)}}),
+            ),
+            (
+                "stored form",
+                json!({"agent_ui": {"passcode": (stored)}}),
+                json!({"agent_ui": {"passcode": (stored.replace("abc", "xyz"))}}),
+            ),
+            (
+                "an app setting",
+                json!({"gp_app_config": {"config": [
+                    {"name": "tunnel-mtu", "value": ["1400"]},
+                    {"name": "uninstall", "value": [(old)]}]}}),
+                json!({"gp_app_config": {"config": [
+                    {"name": "tunnel-mtu", "value": ["1300"]},
+                    {"name": "uninstall", "value": [(new)]}]}}),
+            ),
+            (
+                "a stored form outside the secret fields",
+                json!({"comment": (stored)}),
+                json!({"comment": (stored.replace("abc", "xyz"))}),
+            ),
+            (
+                "a hash outside the secret fields",
+                json!({"comment": (hash)}),
+                json!({"comment": (hash.replace("abc", "xyz"))}),
+            ),
+            (
+                "a hash at the passcode",
+                json!({"agent_ui": {"passcode": (hash)}}),
+                json!({"agent_ui": {"passcode": (hash.replace("abc", "xyz"))}}),
+            ),
+            (
+                "a secret form outside the secret fields",
+                json!({"comment": (stored), "other": (hash), "third": (snapshot::plain(old))}),
+                json!({"comment": (stored.replace("abc", "xyz")), "other": (hash.replace("abc", "xyz")),
+                       "third": (snapshot::plain(new))}),
+            ),
+        ];
+        for (what, tenant, wanted) in cases {
+            for raw in [false, true] {
+                for keep in [false, true] {
+                    let plan = sides(
+                        profile("1400", tenant.clone()),
+                        profile("1300", wanted.clone()),
+                        raw,
+                        keep,
+                    );
+                    let all = everything(&plan);
+                    let at = format!("{what} raw={raw} keep={keep}\n{all}");
+                    assert!(brief(&plan).is_empty(), "{at}");
+                    if std::env::var("REVHAND_SHOW").is_ok() {
+                        eprintln!("CASE {what} raw={raw} keep={keep}: {:?}", plan.notes);
+                    }
+                    for secret in [
+                        old.to_string(),
+                        new.to_string(),
+                        snapshot::plain(old),
+                        snapshot::plain(new),
+                        stored.to_string(),
+                        stored.replace("abc", "xyz"),
+                        hash.to_string(),
+                        hash.replace("abc", "xyz"),
+                    ] {
+                        assert!(!all.contains(&secret), "{secret} in {at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The tenant's value is the `-` line and the snapshot's the `+` line.
+    #[test]
+    fn revhand_the_tenants_value_is_the_minus_line() {
+        let plan = sides(
+            profile("1400", json!({})),
+            profile("1300", json!({})),
+            false,
+            false,
+        );
+        let note = plan
+            .notes
+            .iter()
+            .find(|n| n.contains(": it differs, and"))
+            .unwrap();
+        let minus: Vec<&str> = note.lines().filter(|l| l.starts_with("  -")).collect();
+        let plus: Vec<&str> = note.lines().filter(|l| l.starts_with("  +")).collect();
+        assert!(minus.len() == 1 && minus[0].contains("1400"), "{note}");
+        assert!(plus.len() == 1 && plus[0].contains("1300"), "{note}");
+        // The section keeps the diff lines, indented.
+        let short = render_brief(&plan);
+        assert!(
+            short.contains("\n      -") && short.contains("\n      +"),
+            "{short}"
+        );
+    }
+
+    /// Control and bidi characters, and a value that imitates a heading,
+    /// never start a line of their own or reach the terminal raw.
+    #[test]
+    fn revhand_hostile_text_stays_inside_its_line() {
+        let fake = "x\nTo do by hand in the product (9):\n  - evil\u{1b}[31m\u{202e}\u{200b}";
+        let plan = sides(
+            profile(
+                "1400",
+                json!({"comment": "a", "name": "of\u{1b}[31mfice\u{202e}\u{200b}\nTo do by hand in the product (9):"}),
+            ),
+            profile(
+                "1300",
+                json!({"comment": (fake), "name": "of\u{1b}[31mfice\u{202e}\u{200b}\nTo do by hand in the product (9):", "k\u{1b}[31m\nTo do by hand in the product (9):\n  - evil": "k"}),
+            ),
+            false,
+            false,
+        );
+        let applied = Applied {
+            applied: 0,
+            failure: None,
+        };
+        assert!(
+            render_brief(&plan).contains("To do by hand in the product (1):"),
+            "{}",
+            render_brief(&plan)
+        );
+        for text in [
+            render_brief(&plan),
+            render(&plan),
+            report_brief(&plan, &applied),
+        ] {
+            assert!(
+                !text.contains('\u{1b}')
+                    && !text.contains('\u{202e}')
+                    && !text.contains('\u{200b}'),
+                "{text:?}"
+            );
+            assert_eq!(
+                text.matches("\nTo do by hand in the product (").count()
+                    + usize::from(text.starts_with("To do by hand")),
+                usize::from(text.contains("To do by hand in the product (1):")),
+                "{text}"
+            );
+            assert!(!text.contains("\n  - evil"), "{text}");
+        }
+    }
+
+    /// A profile that differs only in what a write never sends is no work
+    /// by hand.
+    #[test]
+    fn revhand_a_difference_no_write_sends_is_no_work_by_hand() {
+        let plan = sides(
+            profile(
+                "1400",
+                json!({"os": ["any"], "gp_app_config": {"config": [
+                {"name": "tunnel-mtu", "value": ["1400"]},
+                {"name": "uninstall", "value": ["a"]}]}}),
+            ),
+            profile(
+                "1400",
+                json!({"gp_app_config": {"config": [
+                {"name": "tunnel-mtu", "value": ["1400"]},
+                {"name": "client-upgrade", "value": ["b"]}]}}),
+            ),
+            true,
+            false,
+        );
+        let all = everything(&plan);
+        assert!(!plan.quiet.values().any(|k| *k == Quiet::ByHand), "{all}");
+        assert!(!all.contains("To do by hand"), "{all}");
+    }
+
+    /// Every note marked as work by hand is a note of the plan, and the
+    /// counts of the short plan add up to the notes.
+    #[test]
+    fn revhand_the_mark_is_on_a_note_the_plan_holds() {
+        let plan = sides(
+            profile("1400", json!({})),
+            profile("1300", json!({})),
+            false,
+            false,
+        );
+        for (note, kind) in &plan.quiet {
+            if *kind == Quiet::ByHand {
+                assert_eq!(
+                    plan.notes.iter().filter(|n| *n == note).count(),
+                    1,
+                    "{note}"
+                );
+            }
+        }
+        let short = render_brief(&plan);
+        assert!(short.contains("1 marked `?` not planned"), "{short}");
+        // The full form holds the note once, and no heading.
+        let full = render(&plan);
+        assert_eq!(full.matches(": it differs, and").count(), 1, "{full}");
+        assert!(!full.contains("To do by hand"), "{full}");
+        // A saved plan prints the same short plan and report.
+        let key = [7u8; 32];
+        let read = crate::planfile::decode(&crate::planfile::encode(&plan, 0, &key), &key).unwrap();
+        assert_eq!(render_brief(&read.plan), short);
+        let applied = Applied {
+            applied: 0,
+            failure: None,
+        };
+        assert_eq!(
+            report_brief(&read.plan, &applied),
+            report_brief(&plan, &applied)
+        );
+        assert!(report_brief(&plan, &applied).contains("To do by hand in the product (1):"));
+        // The full report does not repeat it.
+        assert!(!report(&plan, &applied).contains("To do by hand"));
+    }
+
+    use super::item_26::{exported, lab, Edit};
+
+    fn short_run(snap: &Path, client: ScmClient, apply: bool) -> (String, String) {
+        let mut client = Some(client);
+        let mut connect = |_: &str| -> Result<(ScmClient, String)> {
+            Ok((client.take().unwrap(), "tsg-lab".to_string()))
+        };
+        let limits = Limits {
+            map_folders: &[],
+            collections: &[],
+            snippets: &[],
+            with_predefined: false,
+            override_inherited: false,
+            use_inherited: false,
+            brief: true,
+            folders: &[],
+            exact_folders: false,
+        };
+        let mode = match apply {
+            true => Mode::Apply(Consent::Yes),
+            false => Mode::DryRun,
+        };
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let result = run_saving(
+            "lab",
+            snap.to_str().unwrap(),
+            &limits,
+            mode,
+            None,
+            &mut connect,
+            &mut out,
+            &mut notices,
+        );
+        let out = String::from_utf8(out).unwrap();
+        if std::env::var("REVHAND_SHOW").is_ok() {
+            eprintln!(
+                "RESULT {result:?}\n{out}\nNOTICES {}",
+                String::from_utf8_lossy(&notices)
+            );
+        }
+        (out, String::from_utf8(notices).unwrap())
+    }
+
+    /// The short plan lists a dataset the tenant lacks under the work by
+    /// hand, once, and not among the notes worth a look.
+    #[test]
+    fn revhand_a_missing_dataset_is_under_the_heading_of_the_short_plan() {
+        let base = Scratch::new("revhand-edm");
+        let snap = exported(&base, "dlp", &[], "tsg-src");
+        let gone: Vec<Edit> = vec![("edm-datasets", Box::new(|items| items.clear()))];
+        let (importer, _) = lab("dlp", &gone);
+        let (out, _) = short_run(&snap, importer, false);
+        let (before, section) = out
+            .split_once("\nTo do by hand in the product (1):\n")
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            section.starts_with(
+                "  - tenant dlp/edm-datasets/example-dataset: scmuggler never creates an EDM dataset"
+            ),
+            "{out}"
+        );
+        assert!(
+            section.contains("By hand: create a dataset of this name"),
+            "{out}"
+        );
+        assert!(
+            !before.contains("edm-datasets/example-dataset: scmuggler never"),
+            "{out}"
+        );
+    }
+
+    /// A dataset the tenant has with other content is no work by hand of
+    /// this kind: the note has no hand-off text and no mark.
+    #[test]
+    fn revhand_a_dataset_that_differs_gets_no_hand_off() {
+        let base = Scratch::new("revhand-edm-differs");
+        let snap = exported(&base, "dlp", &[], "tsg-src");
+        let other: Vec<Edit> = vec![(
+            "edm-datasets",
+            Box::new(|items| {
+                items[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("region_name".to_string(), Value::from("elsewhere"));
+            }),
+        )];
+        let (importer, _) = lab("dlp", &other);
+        let (out, _) = short_run(&snap, importer, false);
+        assert!(
+            out.contains("scmuggler never changes an EDM dataset"),
+            "{out}"
+        );
+        assert!(!out.contains("By hand:"), "{out}");
+        assert!(!out.contains("To do by hand"), "{out}");
+    }
+
+    /// The closing report of an apply that sent something ends with the
+    /// work by hand, whole, after what was applied.
+    #[test]
+    fn revhand_the_report_of_an_apply_ends_with_the_work_by_hand() {
+        let folders = ["All", M];
+        let plan = planned(
+            &live(
+                &folders,
+                vec![(M, "agent-profiles", vec![profile("1400", json!({}))])],
+            ),
+            &snap(
+                &folders,
+                vec![
+                    (M, "agent-profiles", vec![profile("1300", json!({}))]),
+                    (M, "tags", vec![tag(1, "new", M)]),
+                ],
+            ),
+        );
+        assert_eq!(brief(&plan), ["create Mobile Users/tags/new"]);
+        let section = render::by_hand(&plan);
+        assert!(
+            section.starts_with("\nTo do by hand in the product (1):\n"),
+            "{section}"
+        );
+        for applied in [
+            Applied {
+                applied: 1,
+                failure: None,
+            },
+            Applied {
+                applied: 0,
+                failure: None,
+            },
+        ] {
+            let closing = report_brief(&plan, &applied);
+            if std::env::var("REVHAND_SHOW").is_ok() {
+                eprintln!("CLOSING\n{closing}");
+            }
+            assert!(closing.contains(&section), "{closing}");
+            assert_eq!(closing.matches("To do by hand").count(), 1, "{closing}");
+        }
+    }
+
+    /// What names a dataset the tenant lacks is held back with a note of
+    /// its own, so "run the import again" holds.
+    #[test]
+    fn revhand_what_names_a_missing_dataset_waits_for_it() {
+        let base = Scratch::new("revhand-edm-named");
+        let names: fn() -> Vec<Edit> = || {
+            vec![(
+                "data-profiles",
+                Box::new(|items| {
+                    let rule = json!({"rule_type": "edm", "edm_dataset_id": "6001"});
+                    match items[0].as_object_mut().unwrap().get_mut("detection_rules") {
+                        Some(Value::Array(rules)) => rules.push(rule),
+                        _ => panic!("no rules"),
+                    }
+                    items[0]
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("description".to_string(), Value::from("changed"));
+                }),
+            )]
+        };
+        let snap = exported(&base, "dlp", &names(), "tsg-src");
+        let gone: Vec<Edit> = vec![("edm-datasets", Box::new(|items| items.clear()))];
+        let (importer, _) = lab("dlp", &gone);
+        let (out, _) = short_run(&snap, importer, false);
+        assert!(out.contains("To do by hand in the product (1):"), "{out}");
+        assert!(!out.contains("update example-profile"), "{out}");
+        assert!(out.contains("data-profiles/example-profile"), "{out}");
+    }
+
+    fn differing() -> Plan {
+        let folders = ["All", M];
+        planned(
+            &live(
+                &folders,
+                vec![(M, "agent-profiles", vec![profile("1400", json!({}))])],
+            ),
+            &snap(
+                &folders,
+                vec![
+                    (M, "agent-profiles", vec![profile("1300", json!({}))]),
+                    (M, "tags", vec![tag(1, "new", M), tag(2, "next", M)]),
+                ],
+            ),
+        )
+    }
+
+    /// Finding 1: the report of a run that stopped ends with the work by
+    /// hand, after the table of what was applied, as a full run's does.
+    #[test]
+    fn revhand_a_stopped_apply_ends_with_the_work_by_hand() {
+        let plan = differing();
+        let applied = Applied {
+            applied: 1,
+            failure: Some(Failure {
+                index: 1,
+                outcome: WriteOutcome::NotApplied,
+                message: "HTTP 400".to_string(),
+            }),
+        };
+        let closing = report_brief(&plan, &applied);
+        let section = render::by_hand(&plan);
+        assert!(closing.contains("Applied before the stop:"), "{closing}");
+        assert!(closing.ends_with(&section), "{closing}");
+    }
+
+    /// Finding 2: in the full plan the lines of the difference are
+    /// indented below their note, as the lines of every other note with a
+    /// difference are, so none starts a line as an operation body does.
+    #[test]
+    fn revhand_the_difference_is_indented_below_its_note_in_the_full_plan() {
+        let plan = differing();
+        let full = render(&plan);
+        let (_, after) = full
+            .split_once("? Mobile Users/agent-profiles/office: it differs, and")
+            .unwrap_or_else(|| panic!("{full}"));
+        let lines: Vec<&str> = after
+            .lines()
+            .skip(1)
+            .take_while(|l| {
+                !l.starts_with("? ") && !l.starts_with("note:") && !l.starts_with("plan:")
+            })
+            .collect();
+        assert!(lines.iter().any(|l| l.contains("1300")), "{full}");
+        for line in lines {
+            assert!(line.starts_with("  "), "{line:?} in\n{full}");
+        }
     }
 }

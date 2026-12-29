@@ -131,7 +131,6 @@ pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, draft: &mut Dra
     // path the user gave.
     let mut kept_files = false;
     let mut kept_theirs = false;
-    let mut left_out: Vec<&str> = Vec::new();
     if !cx.same_tenant && !c.request.assets.is_empty() {
         let theirs: BTreeMap<String, String> = change
             .current
@@ -148,11 +147,11 @@ pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, draft: &mut Dra
                 kept_theirs = true;
                 return Some(Value::from(id.as_str()));
             }
-            // A file the API has no upload request for is left
-            // out, and the plan says so.
+            // A file the API has no upload request for (the icon of a
+            // shortcut) is left out without a note: the user's decision
+            // of 2026-12-29.
             if asset.path.is_empty() {
                 kept_files = true;
-                left_out.push(asset.what);
                 return Some(Value::from(NO_FILE));
             }
             let key = w.place(&format!("{}.{at}", scope::UPLOADED));
@@ -205,7 +204,6 @@ pub(super) fn assets(cx: &ApiCx, st: &mut ApiState, w: &Writing, draft: &mut Dra
         }
     }
     draft.kept_files = kept_files;
-    draft.left_out = left_out;
     Ok(())
 }
 

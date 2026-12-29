@@ -297,6 +297,11 @@ pub static DLP: TenantApi = TenantApi {
                 ..READ_ONLY.allow
             },
             noun: "EDM dataset",
+            notes: PlanNotes {
+                by_hand: "create a dataset of this name in Enterprise DLP and upload its data \
+                          there, then run the import again, so that what names it is written",
+                ..READ_ONLY.notes
+            },
             ..READ_ONLY
         },
         TenantCollection {

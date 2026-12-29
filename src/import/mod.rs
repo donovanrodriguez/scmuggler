@@ -178,13 +178,18 @@ pub struct Plan {
     pub quiet: BTreeMap<String, Quiet>,
 }
 
-/// Why a note of a plan needs no action (`Plan::quiet`).
+/// What kind of note a note of a plan is, where it is not one to look at
+/// (`Plan::quiet`): one that needs no action, or work to do by hand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Quiet {
     /// Data the snapshot does not hold, which the comparison left out.
     NotCompared,
     /// Objects the tenant already has with the same content.
     AlreadyThere,
+    /// Work the API has no request for, which is done in the product by
+    /// hand. Such a note is shown under its own heading and again in the
+    /// closing report.
+    ByHand,
 }
 
 /// Id and revision of tenant-level objects by API, collection, and name.

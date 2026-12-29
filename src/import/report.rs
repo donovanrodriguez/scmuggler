@@ -163,17 +163,22 @@ pub(super) fn incomplete_objects(plan: &Plan, applied: &Applied, failure: &Failu
 /// table of what was applied by folder and collection.
 pub fn report_brief(plan: &Plan, applied: &Applied) -> String {
     let full = report(plan, applied);
+    // The work left for a person is the last thing the report says.
+    let by_hand = super::render::by_hand(plan);
     let done = &plan.ops[..applied.applied.min(plan.ops.len())];
     if done.is_empty() {
-        return format!("\n{full}");
+        return format!("\n{full}{by_hand}");
     }
     let table = done_table(done);
     match &applied.failure {
         None => {
             let (first, rest) = full.split_once(". ").unwrap_or((full.as_str(), ""));
-            format!("\n{first} to {}:\n\n{table}\n{rest}", plan.target.0)
+            format!(
+                "\n{first} to {}:\n\n{table}\n{rest}{by_hand}",
+                plan.target.0
+            )
         }
-        Some(_) => format!("\n{full}\nApplied before the stop:\n\n{table}"),
+        Some(_) => format!("\n{full}\nApplied before the stop:\n\n{table}{by_hand}"),
     }
 }
 

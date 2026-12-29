@@ -1503,7 +1503,23 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             return None;
         }
         if let Some(why) = c.write.no_update {
-            st.note_once(format!("{label}: it differs, and {why}; not planned"));
+            // The change is work for a person, so the note shows it.
+            let (was, wanted) = snapshot::shown_pair(&old, &new);
+            let change = crate::linediff::unified(
+                &crate::yaml::emit(&was),
+                &crate::yaml::emit(&wanted),
+                crate::import::CONTEXT_LINES,
+            );
+            let change: Vec<String> = change
+                .lines()
+                .map(|l| format!("  {}", printable(l)))
+                .collect();
+            let note = format!(
+                "{label}: it differs, and {why}; not planned\n{}",
+                change.join("\n")
+            );
+            st.quiet.insert(note.clone(), Quiet::ByHand);
+            st.note_once(note);
             return None;
         }
         Some((old, new))

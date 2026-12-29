@@ -178,6 +178,7 @@ fn plan_value(plan: &Plan, planned_at: u64) -> Value {
             let kind = match kind {
                 Quiet::NotCompared => "not_compared",
                 Quiet::AlreadyThere => "already_there",
+                Quiet::ByHand => "by_hand",
             };
             object(vec![
                 ("note", Value::from(note.as_str())),
@@ -626,6 +627,7 @@ pub fn decode(text: &str, key: &[u8]) -> Result<Saved> {
         let kind = match text_of(entry, "kind", what)?.as_str() {
             "not_compared" => Quiet::NotCompared,
             "already_there" => Quiet::AlreadyThere,
+            "by_hand" => Quiet::ByHand,
             _ => return bad("an entry of `quiet` has a kind this version does not know"),
         };
         quiet.insert(text_of(entry, "note", what)?, kind);

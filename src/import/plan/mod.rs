@@ -262,7 +262,7 @@ fn plan_pass(
     // the objects the snapshot has in it.
     let mut tenant_notes: Vec<String> = Vec::new();
     let mut tenant_problems: Vec<String> = Vec::new();
-    let tenant = plan_tenant(
+    let mut tenant = plan_tenant(
         &report,
         (live, inp.tree),
         snap,
@@ -270,6 +270,9 @@ fn plan_pass(
         &mut tenant_notes,
         &mut tenant_problems,
     )?;
+    for note in std::mem::take(&mut tenant.by_hand) {
+        st.quiet.insert(note, crate::import::Quiet::ByHand);
+    }
     let cx = Containers::build(&inp, scope.converted, &tenant)?;
     let pass = Pass {
         inp: &inp,

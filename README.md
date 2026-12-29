@@ -215,8 +215,10 @@ complete.
 - A DLP document type needs its training files, and a browser rule that
   uses an uploaded file needs that file again in another tenant, because
   the API never gives such files back. The icon of a browser shortcut or
-  application has no upload request, so it is left out in another tenant,
-  and a DLP EDM dataset cannot be created through the API.
+  application has no upload request, so it is left out in another tenant.
+  A DLP EDM dataset cannot be created through the API and a GlobalProtect
+  agent profile cannot be updated through it; the plan and the closing
+  report list both under "To do by hand in the product".
 - NAT, PBF, DoS protection, SD-WAN, and packet broker rules cannot be
   moved through the API. To change their order, `import` deletes the rules
   that are in the way and creates them again, each delete right before its

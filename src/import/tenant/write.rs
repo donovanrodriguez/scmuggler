@@ -109,8 +109,6 @@ pub(super) struct Draft {
     pub(super) training: json::Map,
     /// True when a file of the tenant stayed or a file was left out.
     pub(super) kept_files: bool,
-    /// The files the API has no upload request for, by what they are.
-    pub(super) left_out: Vec<&'static str>,
 }
 
 /// What the writes of one collection add to while they are planned.
@@ -209,7 +207,6 @@ fn write_steps<'c, 'r>(
         body,
         training,
         kept_files: false,
-        left_out: Vec::new(),
     };
     body::assets(cx, st, &w, &mut draft)?;
     body::finish(cx, st, &w, &secrets, &mut draft)?;
@@ -221,7 +218,7 @@ fn write_steps<'c, 'r>(
         col.hold(&w);
     }
     let op = operation(cx, st, &w, draft.body, before)?;
-    emit(cx, st, &w, draft.left_out, op);
+    emit(st, &w, op);
     Ok(())
 }
 
@@ -277,29 +274,10 @@ fn operation(
 
 /// Says what the request holds besides the printed body, and puts the
 /// operation among the writes, the ranked writes, or the late updates.
-fn emit<'c, 'r>(
-    cx: &ApiCx,
-    st: &mut ApiState<'_, 'c, 'r>,
-    w: &Writing<'c, 'r>,
-    mut left_out: Vec<&str>,
-    op: Op,
-) {
-    let snap = cx.snap;
+fn emit<'c, 'r>(st: &mut ApiState<'_, 'c, 'r>, w: &Writing<'c, 'r>, op: Op) {
     let c = w.c;
     let change = w.change;
     let label = &w.label;
-    if !left_out.is_empty() {
-        let files = left_out.len();
-        left_out.dedup();
-        st.plan.info.push(format!(
-            "{label} is written without {} file(s) the tenant {} was exported from \
-             holds ({}): the API has no upload request for them, so add them in the \
-             product",
-            files,
-            snap.shown(),
-            left_out.join(", ")
-        ));
-    }
     // What the request holds besides the body the plan prints.
     if matches!(op, Op::Create { .. }) && c.request.whole_schema {
         st.plan.info.push(format!(
