@@ -423,7 +423,12 @@ What differs from the products above:
   for one kind of config, while other sites answer, is recorded as not read
   for it (`unread_parents` in the manifest): `diff` prints a `?` line for
   what the other side holds there, and `import` plans nothing below that
-  site for that kind of config and does not delete the site.
+  site for that kind of config and does not delete the site. An object
+  that names something of that kind there (a security zone that names a
+  LAN network of the site) is not compared either and gets a `?` line, a
+  site that only the side with the refused listing holds gets a line that
+  says what is missing from it, and a delete of an object that the unread
+  config could name gets a note that those references were not checked.
 - A custom SD-WAN application definition is one whose `app_type` is
   `custom`. Its IP and UDP rules name prefix filters by name.
 - A snapshot from a version before 0.3 holds only a part of the SD-WAN
