@@ -13,6 +13,7 @@ mod checks;
 mod containers;
 mod finish;
 mod items;
+mod keyed;
 mod notes;
 mod order;
 mod pass;
