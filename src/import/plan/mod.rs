@@ -41,6 +41,8 @@ pub(super) use notes::{provided_notes, snapshot_lacks};
 pub(super) use order::longest_increasing;
 #[cfg(test)]
 pub(super) use sequence::{in_dependency_order, order_breaking_loops};
+#[cfg(test)]
+pub(super) use state::{last_sharing, Sharing};
 
 /// The plan that turns the tenant read into `live` into what `snap` holds.
 /// `ids` are the ids the tenant listed its objects with, and `tree` says

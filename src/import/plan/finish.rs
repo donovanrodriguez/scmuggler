@@ -219,8 +219,9 @@ pub(super) fn note_left_entries(plan: &mut Plan, snap: &Snapshot) {
             .flatten()
             .and_then(|items| {
                 items
-                    .into_iter()
+                    .iter()
                     .find(|v| v.get("name").and_then(Value::as_str) == Some(at.name.as_str()))
+                    .cloned()
             });
         let mut entries = held.as_ref();
         for part in path.split('.') {

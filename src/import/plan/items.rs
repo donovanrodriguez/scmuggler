@@ -7,7 +7,7 @@ use super::pass::{Pass, PassState};
 use super::state::{key_in, HolderSwap, Kind, Pending, Rank};
 use super::DependentWhy;
 use crate::client::{self, Address, Collection, FolderIn, Writes};
-use crate::diff::{self, Item, Snapshot, Which};
+use crate::diff::{self, Item, SharedItems, Snapshot, Which};
 use crate::error::Result;
 use crate::import::{
     collection_named, fresh_password, home_key, id_key, listing_of, snippet_key, target_label,
@@ -18,6 +18,7 @@ use crate::snapshot::{self, IdLookup, ObjectKey};
 use crate::text::printable;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Fields a snapshot keeps that the API's request schema does not have (see
 /// "Strip keys" in CLAUDE.md). They are left out of a write body.
@@ -1087,7 +1088,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             let keys = match other_rulebase.entry(there) {
                 Entry::Occupied(read) => read.into_mut(),
                 Entry::Vacant(unread) => unread.insert(
-                    snap.listing(&place.folder, other)?
+                    snap.shared_listing(&place.folder, other)?
                         .unwrap_or_default()
                         .iter()
                         .map(|v| {
@@ -1133,13 +1134,13 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// for a collection with a value the API takes once along a line. A
     /// folder this plan creates starts with what the first folder above it
     /// that the tenant has lists.
-    fn line_listing(&self, s: &Subject, st: &mut PassState) -> Result<Vec<Value>> {
+    fn line_listing(&self, s: &Subject, st: &mut PassState) -> Result<SharedItems> {
         let folder_key = &s.loc.folder_key;
         let c = s.c;
         let live = self.pass.inp.live;
         let cx = self.pass.cx;
         Ok(match c.shape.unique_in_line.is_empty() {
-            true => Vec::new(),
+            true => SharedItems::default(),
             false => {
                 let mut listed_in = folder_key.clone();
                 let mut steps = 0;
@@ -1614,7 +1615,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             kind,
             key: object,
             op: draft.on(at),
-            value: value.clone(),
+            value: Arc::new(value.clone()),
             sent: sent_old,
             after_delete,
         });

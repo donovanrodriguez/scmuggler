@@ -34,7 +34,7 @@ use crate::client::{
     self, Address, ClientError, Collection, Container, FolderIn, MoveTo, Reference, ScmClient,
     WriteOutcome,
 };
-use crate::diff::{self, Snapshot};
+use crate::diff::{self, SharedItems, Snapshot};
 use crate::error::{bail, Context, Result};
 use crate::export::{self, Purpose};
 use crate::json::Value;
@@ -231,10 +231,10 @@ fn top_of(at: &Target) -> &'static str {
 
 /// What a side holds of one collection of a container (a folder name or a
 /// snippet key), or `None` when it holds no data for it.
-fn listing_of(side: &Snapshot, container: &str, collection: &str) -> Result<Option<Vec<Value>>> {
+fn listing_of(side: &Snapshot, container: &str, collection: &str) -> Result<Option<SharedItems>> {
     match snippet_of(container) {
-        Some(snippet) => side.snippet_listing(snippet, collection),
-        None => side.listing(container, collection),
+        Some(snippet) => side.shared_snippet_listing(snippet, collection),
+        None => side.shared_listing(container, collection),
     }
 }
 

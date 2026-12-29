@@ -811,6 +811,7 @@ impl Snapshot {
     /// The items of one collection of `folder` in file order, or `None`
     /// when this side does not list the folder or holds no data for the
     /// collection there.
+    #[cfg(test)]
     pub fn listing(&self, folder: &str, collection: &str) -> Result<Option<Vec<Value>>> {
         let shared = self.shared_listing(folder, collection)?;
         Ok(shared.map(|items| items.to_vec()))
@@ -1212,6 +1213,7 @@ impl Snapshot {
     /// The objects of one collection of the snippet `name` in file order,
     /// or `None` when this side does not hold the snippet or holds no file
     /// of that collection for its snippets.
+    #[cfg(test)]
     pub fn snippet_listing(&self, name: &str, collection: &str) -> Result<Option<Vec<Value>>> {
         let shared = self.shared_snippet_listing(name, collection)?;
         Ok(shared.map(|items| items.to_vec()))

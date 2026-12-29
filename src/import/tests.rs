@@ -33094,3 +33094,61 @@ mod revike {
         assert!(read.contains(&"ike-gateways"), "{read:?}");
     }
 }
+
+/// The efficiency stage of the planner: what a pass shares and indexes,
+/// counted and never timed.
+mod planeff {
+    use super::*;
+    use crate::import::plan::{last_sharing, Sharing};
+
+    #[test]
+    fn the_listings_of_a_pass_copy_no_object_of_the_tenant() {
+        let addresses: Vec<Value> = (0..50)
+            .map(|n| address(n, &format!("a{n:02}"), "All", "10.0.0.1/32"))
+            .collect();
+        let live = live(
+            &["All", "Child"],
+            vec![
+                ("All", "addresses", addresses.clone()),
+                ("Child", "addresses", addresses.clone()),
+            ],
+        );
+        // The snapshot changes one address, lacks one, and has a new one.
+        let mut wanted = addresses.clone();
+        wanted[3]
+            .as_object_mut()
+            .unwrap()
+            .insert("description".to_string(), json!("changed"));
+        wanted.remove(7);
+        wanted.push(address(99, "new", "All", "10.0.0.9/32"));
+        let snap = snap(
+            &["All", "Child"],
+            vec![
+                ("All", "addresses", wanted.clone()),
+                ("Child", "addresses", wanted),
+            ],
+        );
+        let plan = planned(&live, &snap);
+        assert_eq!(
+            brief(&plan),
+            [
+                "update All/addresses/a03",
+                "create All/addresses/new",
+                "delete All/addresses/a07"
+            ]
+        );
+        // Both folders list the 50 addresses. Every entry before the plan
+        // is the object the tenant side holds, and after it only the
+        // updated and the created address, in each of the two listings,
+        // are objects of the plan.
+        assert_eq!(
+            last_sharing(),
+            Sharing {
+                before: 100,
+                before_own: 0,
+                after: 100,
+                after_own: 4,
+            }
+        );
+    }
+}

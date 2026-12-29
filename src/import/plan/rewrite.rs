@@ -134,15 +134,16 @@ fn split_recreated(report: &mut diff::Report, inp: &PassInput) -> Result<Vec<Str
             None => {
                 let own = |side: &Snapshot| -> Result<Option<Value>> {
                     Ok(side
-                        .listing(folder, collection)?
+                        .shared_listing(folder, collection)?
                         .unwrap_or_default()
-                        .into_iter()
+                        .iter()
                         .find(|v| {
                             v.get("name").and_then(Value::as_str) == Some(name.as_str())
                                 && v.get("folder").and_then(Value::as_str) == Some(folder)
                                 && v.get("snippet").is_none()
                                 && !side.manifest().is_marker(v, folder)
-                        }))
+                        })
+                        .cloned())
                 };
                 if let (Some(old), Some(new)) = (own(live)?, own(snap)?) {
                     let place = diff::Place {

@@ -534,7 +534,7 @@ impl OrderCheck<'_, '_, '_> {
         if c.shape.server_named {
             let tenant: Vec<(ObjectKey, &Value)> = listed(before, folder, collection)
                 .iter()
-                .map(|(k, v)| (k.clone(), v))
+                .map(|(k, v)| (k.clone(), &**v))
                 .collect();
             let pairs = diff::pair_by_content(&tenant, &wanted_keys);
             for (key, _) in &mut wanted_keys {
@@ -567,7 +567,7 @@ impl OrderCheck<'_, '_, '_> {
         let created_here: BTreeSet<&ObjectKey> = appended.into_iter().flatten().collect();
         let tenant_values: BTreeMap<&ObjectKey, &Value> = listed(before, folder, collection)
             .iter()
-            .map(|(k, v)| (k, v))
+            .map(|(k, v)| (k, &**v))
             .collect();
         let mut last: Option<usize> = None;
         let mut broken = false;

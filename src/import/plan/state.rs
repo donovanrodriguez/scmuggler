@@ -4,7 +4,7 @@
 use super::containers::{holds_snippet, Containers};
 use super::pass::{PassInput, PassState, Scope};
 use crate::client;
-use crate::diff::Snapshot;
+use crate::diff::{SharedItems, Snapshot};
 use crate::error::Result;
 use crate::folders::Tree;
 use crate::import::{at_of, home_key, home_of, ContainerKey, ContainerRef, Op, Place, PlaceRef};
@@ -12,11 +12,13 @@ use crate::json::Value;
 use crate::snapshot::ObjectKey;
 use crate::text::printable;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
+use std::sync::Arc;
 
 /// The planned operations by what they do to a listing.
 pub(super) struct Changes<'p> {
     /// The snapshot's value of each object the plan updates.
-    pub(super) updated: BTreeMap<(&'static str, &'p ObjectKey), &'p Value>,
+    pub(super) updated: BTreeMap<(&'static str, &'p ObjectKey), &'p Arc<Value>>,
     /// The objects the plan deletes.
     pub(super) deleted: BTreeSet<(&'static str, &'p ObjectKey)>,
     /// The creates of each container and collection.
@@ -26,7 +28,7 @@ pub(super) struct Changes<'p> {
 impl<'p> Changes<'p> {
     /// Sorts the pending operations by kind.
     pub(super) fn of(pending: &'p [Pending]) -> Changes<'p> {
-        let updated: BTreeMap<(&'static str, &ObjectKey), &Value> = pending
+        let updated: BTreeMap<(&'static str, &ObjectKey), &Arc<Value>> = pending
             .iter()
             .filter(|p| p.kind == Kind::Update)
             .map(|p| ((at_of(&p.op).collection, &p.key), &p.value))
@@ -81,12 +83,58 @@ impl Listings {
         let overrides = take_out(&mut after, changes);
         bring_back(&mut after, overrides, &cx.tree, inp.snap, &mut st.notes);
         let gone = follow_attachments(&mut after, cx, changes);
-        Ok(Listings {
+        let listings = Listings {
             before,
             after,
             gone,
-        })
+        };
+        #[cfg(test)]
+        SHARING.with(|last| last.set(listings.sharing()));
+        Ok(listings)
     }
+
+    /// Counts how the entries of the listings share their objects.
+    #[cfg(test)]
+    fn sharing(&self) -> Sharing {
+        let own = |v: &Shared| matches!(v, Shared::Own(_));
+        let count = |state: &BTreeMap<Place, Listing>, which: &dyn Fn(&Shared) -> bool| {
+            state.values().flatten().filter(|(_, v)| which(v)).count()
+        };
+        Sharing {
+            before: count(&self.before, &|_| true),
+            before_own: count(&self.before, &own),
+            after: count(&self.after, &|_| true),
+            after_own: count(&self.after, &own),
+        }
+    }
+}
+
+/// How the listings of a pass share their objects: the entries before and
+/// after the plan, and how many of each are an object of a planned
+/// operation and not one a side handed out. No entry is a copy.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::import) struct Sharing {
+    pub(in crate::import) before: usize,
+    pub(in crate::import) before_own: usize,
+    pub(in crate::import) after: usize,
+    pub(in crate::import) after_own: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SHARING: std::cell::Cell<Sharing> = const { std::cell::Cell::new(Sharing {
+        before: 0,
+        before_own: 0,
+        after: 0,
+        after_own: 0,
+    }) };
+}
+
+/// The sharing of the listings the last pass on this thread built.
+#[cfg(test)]
+pub(in crate::import) fn last_sharing() -> Sharing {
+    SHARING.with(std::cell::Cell::get)
 }
 
 /// The listings of a pass with the named objects of each, for the phases
@@ -125,7 +173,7 @@ fn before(
     let mut before: BTreeMap<Place, Listing> = BTreeMap::new();
     for folder in &live.manifest().folders {
         for c in client::all_collections() {
-            let Some(items) = live.listing(&folder.name, c.name)? else {
+            let Some(items) = live.shared_listing(&folder.name, c.name)? else {
                 continue;
             };
             let nul = |v: &Value, key: &str| {
@@ -142,8 +190,7 @@ fn before(
                 continue;
             }
             let container = ContainerKey::folder(folder.name.as_str());
-            let listing = items
-                .into_iter()
+            let listing = Shared::all_of(&items)
                 .map(|v| (key_in(c.name, &v, container.as_ref()), v))
                 .collect();
             before.insert(Place::new(container, c.name), listing);
@@ -154,11 +201,10 @@ fn before(
     for entry in live.manifest().snippets.iter().flat_map(|s| &s.exported) {
         let container = ContainerKey::snippet(&entry.name);
         for c in live.snippet_collections() {
-            let items = live
-                .snippet_listing(&entry.name, c.name)?
-                .unwrap_or_default();
+            let items = live.shared_snippet_listing(&entry.name, c.name)?;
             let listing = items
-                .into_iter()
+                .iter()
+                .flat_map(Shared::all_of)
                 .map(|v| (key_in(c.name, &v, container.as_ref()), v))
                 .collect();
             before.insert(Place::new(container.clone(), c.name), listing);
@@ -185,8 +231,8 @@ fn before(
             // The markers of the snippets attached to the new folder come
             // with it, below what it inherits.
             if c.is_ordered() {
-                let wanted = snap.listing(name, c.name)?.unwrap_or_default();
-                let own = wanted.into_iter().filter(|v| {
+                let wanted = snap.shared_listing(name, c.name)?;
+                let own = wanted.iter().flat_map(Shared::all_of).filter(|v| {
                     snap.manifest().is_marker(v, name)
                         && v.get("folder").and_then(Value::as_str) == Some(name.as_str())
                 });
@@ -234,7 +280,7 @@ fn take_out(after: &mut BTreeMap<Place, Listing>, changes: &Changes) -> Vec<Over
         listing.retain(|(k, _)| !deleted.contains(&(*collection, k)));
         for (k, v) in listing.iter_mut() {
             if let Some(new) = updated.get(&(*collection, &*k)) {
-                *v = (*new).clone();
+                *v = Shared::Own(Arc::clone(new));
             }
         }
     }
@@ -250,7 +296,7 @@ fn bring_back(
     snap: &Snapshot,
     notes: &mut Vec<String>,
 ) {
-    let mut back: Vec<(Place, ObjectKey, Value)> = Vec::new();
+    let mut back: Vec<(Place, ObjectKey, Shared)> = Vec::new();
     for Override { place, home, name } in overrides {
         let here = after.get(&place);
         if here.is_some_and(|l| l.iter().any(|(k, _)| k.name.as_deref() == Some(&name))) {
@@ -339,7 +385,7 @@ fn follow_attachments(
                 .into_iter()
                 .flatten()
             {
-                listing.push((p.key.clone(), p.value.clone()));
+                listing.push((p.key.clone(), Shared::Own(Arc::clone(&p.value))));
             }
             // The folder also lists the objects of the snippets attached
             // to it or to a folder above it.
@@ -347,7 +393,7 @@ fn follow_attachments(
                 let container = ContainerKey::snippet(snippet);
                 let new = created.get(&PlaceRef::new(container.as_ref(), collection));
                 for p in new.into_iter().flatten() {
-                    listing.push((p.key.clone(), p.value.clone()));
+                    listing.push((p.key.clone(), Shared::Own(Arc::clone(&p.value))));
                 }
             }
         }
@@ -355,7 +401,35 @@ fn follow_attachments(
     gone
 }
 
-pub(super) type Listing = Vec<(ObjectKey, Value)>;
+pub(super) type Listing = Vec<(ObjectKey, Shared)>;
+
+/// One object of a listing, shared with where it came from: a clone of it
+/// copies no object. It reads as the `Value` it stands for.
+#[derive(Clone)]
+pub(super) enum Shared {
+    /// The object at an index of a listing as a side hands it out.
+    Listed(SharedItems, usize),
+    /// The object of a planned operation.
+    Own(Arc<Value>),
+}
+
+impl Shared {
+    /// Every object of a listing a side handed out, in its order.
+    pub(super) fn all_of(items: &SharedItems) -> impl Iterator<Item = Shared> + '_ {
+        (0..items.len()).map(move |i| Shared::Listed(Arc::clone(items), i))
+    }
+}
+
+impl Deref for Shared {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        match self {
+            Shared::Listed(items, at) => &items[*at],
+            Shared::Own(value) => value,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::import) enum Kind {
@@ -375,7 +449,7 @@ pub(super) struct Pending {
     pub(super) op: Op,
     /// For a create or update the snapshot's object, for a delete the
     /// tenant's. Its references decide the order.
-    pub(super) value: Value,
+    pub(super) value: Arc<Value>,
     /// For a delete in a collection with a deferrable reference: the
     /// tenant's object as an update would send it, when an update can
     /// carry it. A loop of deletes is broken by sending it without the
@@ -423,7 +497,7 @@ pub(super) fn listed<'a>(
     state: &'a BTreeMap<Place, Listing>,
     folder: ContainerRef,
     collection: &'static str,
-) -> &'a [(ObjectKey, Value)] {
+) -> &'a [(ObjectKey, Shared)] {
     state
         .get(PlaceRef::new(folder, collection).key())
         .map_or(&[], Vec::as_slice)
@@ -470,6 +544,65 @@ pub(super) fn named<'n, 'a>(
         .and_then(|here| here.get(collection))
         .and_then(|here| here.get(name))
         .map_or(&[], Vec::as_slice)
+}
+
+#[cfg(test)]
+mod sharing {
+    use super::{take_out, Changes, Listing, Place, Shared};
+    use crate::diff::SharedItems;
+    use crate::import::ContainerKey;
+    use crate::json::{json, Value};
+    use crate::snapshot::ObjectKey;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    fn key(name: &str) -> ObjectKey {
+        ObjectKey::keyed("addresses", &json!({"name": name, "folder": "All"}), "All")
+    }
+
+    #[test]
+    fn an_entry_of_a_listing_is_the_object_the_side_handed_out() {
+        let items: SharedItems = Arc::new(vec![json!({"name": "a"}), json!({"name": "b"})]);
+        let entries: Vec<Shared> = Shared::all_of(&items).collect();
+        assert_eq!(entries.len(), 2);
+        for (i, entry) in entries.iter().enumerate() {
+            assert!(std::ptr::eq::<Value>(&**entry, &items[i]));
+            assert!(std::ptr::eq::<Value>(&*entry.clone(), &items[i]));
+        }
+        // One count for the side and one for each entry: no second list.
+        assert_eq!(Arc::strong_count(&items), 3);
+    }
+
+    #[test]
+    fn a_delete_and_an_update_change_one_entry_each_and_copy_no_object() {
+        let items: SharedItems = Arc::new(vec![
+            json!({"name": "stays", "folder": "All"}),
+            json!({"name": "goes", "folder": "All"}),
+            json!({"name": "changes", "folder": "All"}),
+        ]);
+        let listing: Listing = Shared::all_of(&items)
+            .map(|v| (key(v["name"].as_str().unwrap()), v))
+            .collect();
+        let place = Place::new(ContainerKey::folder("All"), "addresses");
+        let before: BTreeMap<Place, Listing> = [(place.clone(), listing)].into();
+        let mut after = before.clone();
+        let (goes, changes) = (key("goes"), key("changes"));
+        let new = Arc::new(json!({"name": "changes", "folder": "All", "description": "x"}));
+        let planned = Changes {
+            updated: [(("addresses", &changes), &new)].into(),
+            deleted: BTreeSet::from([("addresses", &goes)]),
+            created: BTreeMap::new(),
+        };
+        take_out(&mut after, &planned);
+        let after = &after[&place];
+        assert_eq!(after.len(), 2);
+        assert!(std::ptr::eq::<Value>(&*after[0].1, &items[0]));
+        assert!(std::ptr::eq::<Value>(&*after[1].1, &*new));
+        // The listing before still holds the three objects of the side.
+        for (i, (_, v)) in before[&place].iter().enumerate() {
+            assert!(std::ptr::eq::<Value>(&**v, &items[i]));
+        }
+    }
 }
 
 #[cfg(test)]

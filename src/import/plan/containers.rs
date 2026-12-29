@@ -4,7 +4,7 @@
 
 use super::pass::PassInput;
 use crate::client;
-use crate::diff::Snapshot;
+use crate::diff::{SharedItems, Snapshot};
 use crate::error::Result;
 use crate::folders::Tree;
 use crate::import::{ContainerKey, ContainerRef, Op, Target, TenantPlan};
@@ -290,11 +290,13 @@ fn new_folders(
     tenant: &TenantPlan,
 ) -> Result<Vec<(String, String)>> {
     let folder_definitions = match scope::SETUP.collection(scope::SETUP_FOLDERS) {
-        Some(c) => snap.tenant_listing(&scope::SETUP, c)?.unwrap_or_default(),
-        None => Vec::new(),
+        Some(c) => snap
+            .shared_tenant_listing(&scope::SETUP, c)?
+            .unwrap_or_default(),
+        None => SharedItems::default(),
     };
     let mut definitions: BTreeMap<&str, &Value> = BTreeMap::new();
-    for v in &folder_definitions {
+    for v in folder_definitions.iter() {
         if let Some(name) = v.get("name").and_then(Value::as_str) {
             definitions.entry(name).or_insert(v);
         }

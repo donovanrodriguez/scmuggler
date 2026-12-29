@@ -22,7 +22,7 @@ pub(super) fn names_used_with_key(snap: &Snapshot) -> Result<BTreeSet<String>> {
             let Some(items) = listing_of(snap, container, name).unwrap_or(None) else {
                 continue;
             };
-            for item in &items {
+            for item in items.iter() {
                 let mut found = Vec::new();
                 strings_at(item, field, &mut found);
                 used.extend(found.into_iter().map(str::to_string));
