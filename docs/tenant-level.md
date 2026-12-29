@@ -243,6 +243,10 @@ What differs from the products above:
   with the assignment of a custom rule. Properties of red teaming prompts and
   their values are only created, because the API has no other request for
   them.
+- A resolver profile with a category override names the category by an id
+  of the tenant's catalog. Nothing shows that the ids are the same in every
+  tenant, so such a profile is written only into the tenant it was exported
+  from; in another tenant the plan has a `?` line for it.
 - A resolver subnet is created under its connection source. It is used only
   after someone opened its verification address, which the resolver shows,
   from that network, and the plan says so. A subnet larger than /28 needs a

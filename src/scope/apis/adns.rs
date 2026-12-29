@@ -243,8 +243,10 @@ pub static ADNS: TenantApi = TenantApi {
                 adns_override("custom_fqdn_overrides", "custom-fqdns"),
             ],
             links: LinkSpec {
-                // The spec does not say what a custom sinkhole id names.
-                id_keys: &["custom_sinkhole_id"],
+                // The spec does not say what a custom sinkhole id names, and
+                // no tenant showed that the ids of the category catalog are
+                // the same in every tenant.
+                id_keys: &["custom_sinkhole_id", "category_id"],
                 ..UNDER_DATA.links
             },
             sends: Some(ADNS_PROFILE_KEYS),

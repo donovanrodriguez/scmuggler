@@ -21238,6 +21238,16 @@ mod item_27 {
         }
     }
 
+    /// A category override holds an id of the tenant's catalog, which keeps
+    /// a profile in its own tenant; the custom profile of these tests has
+    /// none.
+    fn without_categories(items: &mut [Value]) {
+        let custom = items.iter_mut().filter(|p| p["name"] == "example-profile");
+        for fields in custom.filter_map(Value::as_object_mut) {
+            fields.remove("category_overrides");
+        }
+    }
+
     /// The ids of the lab tenant differ from the ones the snapshot was
     /// exported with, so a body that still held a source id would show.
     fn other_ids(items: &mut [Value], key: &str) {
@@ -21612,6 +21622,7 @@ mod item_27 {
                     for profile in items.iter_mut() {
                         set(profile, "safesearch_enabled", json!(false));
                     }
+                    without_categories(items);
                 }),
             ),
             (
@@ -21631,7 +21642,13 @@ mod item_27 {
         let snap = exported(&base, "adns", &snapshot);
         let tenant: Vec<Edit> = vec![
             ("edls", Box::new(|items| other_ids(items, "id"))),
-            ("profiles", Box::new(|items| other_ids(items, "id"))),
+            (
+                "profiles",
+                Box::new(|items| {
+                    other_ids(items, "id");
+                    without_categories(items);
+                }),
+            ),
             ("custom-fqdns", Box::new(|items| other_ids(items, "id"))),
             (
                 "connection-sources",
@@ -21768,7 +21785,8 @@ mod item_27 {
         );
 
         let base = Scratch::new("item27-adns-missing");
-        let snap = exported(&base, "adns", &[]);
+        let plain: Vec<Edit> = vec![("profiles", Box::new(|items| without_categories(items)))];
+        let snap = exported(&base, "adns", &plain);
         let tenant: Vec<Edit> = vec![
             (
                 "profiles",
