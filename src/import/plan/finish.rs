@@ -1,7 +1,7 @@
 //! The end of a pass: the plan fails on its problems, and a rule that is
 //! deleted for its place without its create is left alone next time.
 
-use super::pass::{PassInput, PassState};
+use super::pass::{PassInput, PassState, Scope};
 use super::sequence::Emitted;
 use super::HeldBack;
 use crate::client;
@@ -28,7 +28,12 @@ pub(super) struct Parts {
 /// of the tenant-level plan first and its deletes last, so that a folder
 /// object that names a tenant-level one finds it. Fails on the problems of
 /// the pass. Next to the plan it gives what the next pass must leave out.
-pub(super) fn finish(inp: &PassInput, parts: Parts, mut st: PassState) -> Result<(Plan, HeldBack)> {
+pub(super) fn finish(
+    inp: &PassInput,
+    scope: &Scope,
+    parts: Parts,
+    mut st: PassState,
+) -> Result<(Plan, HeldBack)> {
     let (live, snap, held_back) = (inp.live, inp.snap, inp.held_back);
     let Parts {
         report,
@@ -48,7 +53,7 @@ pub(super) fn finish(inp: &PassInput, parts: Parts, mut st: PassState) -> Result
 
     fail_on_problems(&mut st)?;
     lone_recreate_deletes(&ops, held_back, &mut st);
-    lone_swap_deletes(&ops, snap, &mut st)?;
+    lone_swap_deletes(&ops, snap, scope, &mut st)?;
     let plan = Plan {
         source: (snap.shown().to_string(), report.b.1.clone()),
         target: (live.shown().to_string(), report.a.1.clone()),
@@ -120,9 +125,10 @@ fn lone_recreate_deletes(ops: &[Op], held_back: &HeldBack, st: &mut PassState) {
 /// The same for a rule that changes its rulebase: the tenant's rule is
 /// deleted only right before the create of the snapshot's rule in the
 /// other rulebase. Whatever keeps that create out of the plan (a rule
-/// without content, a body no request can carry) keeps the delete out of
-/// the next pass, so the tenant never loses the rule.
-fn lone_swap_deletes(ops: &[Op], snap: &Snapshot, st: &mut PassState) -> Result<()> {
+/// without content, a body no request can carry, a rulebase this import
+/// leaves out) keeps the delete out of the next pass, so the tenant never
+/// loses the rule.
+fn lone_swap_deletes(ops: &[Op], snap: &Snapshot, scope: &Scope, st: &mut PassState) -> Result<()> {
     for (i, op) in ops.iter().enumerate() {
         let Op::Delete { at, .. } = op else { continue };
         if at.tenant.is_some() || at.container().is_snippet() {
@@ -140,7 +146,8 @@ fn lone_swap_deletes(ops: &[Op], snap: &Snapshot, st: &mut PassState) -> Result<
                 v.get("name").and_then(Value::as_str) == Some(&at.name)
                     // A copy of a snippet's rule names its snippet.
                     && v.get("snippet").and_then(Value::as_str).is_none()
-                    && v.get("folder").and_then(Value::as_str) == Some(&at.folder)
+                    // A rule without a `folder` is the listed folder's own.
+                    && v.get("folder").and_then(Value::as_str).unwrap_or(&at.folder) == at.folder
             });
         let paired = matches!(
             ops.get(i + 1),
@@ -152,10 +159,19 @@ fn lone_swap_deletes(ops: &[Op], snap: &Snapshot, st: &mut PassState) -> Result<
                 .rules
                 .entry(ObjectAtRef::of(at).to_owned(twin.name))
                 .or_insert_with(|| {
-                    "the snapshot's rule cannot be created as it is (it holds no content, or \
-                     something a write request cannot carry), so the tenant would be without \
-                     the rule"
-                        .to_string()
+                    if scope.in_scope.iter().any(|c| c.name == twin.name) {
+                        "the snapshot's rule cannot be created as it is (it holds no content, \
+                         or something a write request cannot carry), so the tenant would be \
+                         without the rule"
+                            .to_string()
+                    } else {
+                        format!(
+                            "this import leaves {} out (--collection), so the rule would not \
+                             be created there and the tenant would be without the rule (name \
+                             both rulebases)",
+                            twin.name
+                        )
+                    }
                 });
         }
     }

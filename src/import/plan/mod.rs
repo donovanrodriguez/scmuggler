@@ -351,7 +351,7 @@ fn plan_pass(
         emitted,
         content_info,
     };
-    finish::finish(&inp, parts, st)
+    finish::finish(&inp, &scope, parts, st)
 }
 
 #[cfg(test)]
