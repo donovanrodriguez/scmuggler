@@ -383,6 +383,14 @@ const LOG_MATCH_REFS: &[Reference] = &[
     to("send_http", &["http-server-profiles"]),
 ];
 
+/// The header and parameter values and the URL format of a payload format,
+/// which the API lists as plain text.
+const HTTP_FORMAT_SECRETS: &[&str] = &[
+    "format.*.headers.value",
+    "format.*.params.value",
+    "format.*.url_format",
+];
+
 const EDL_SECRETS: &[&str] = &[
     "type.domain.auth.password",
     "type.imei.auth.password",
@@ -462,6 +470,7 @@ pub(crate) const fn collection(name: &'static str, path: &'static str) -> Collec
         },
         secret: Secrets {
             paths: &[],
+            listed: &[],
             by_id: &[],
             keyed: None,
             new_secret: None,
@@ -682,6 +691,7 @@ pub const EXPORT_PATHS: &[Collection] = &[
         "/config/objects/v1/external-dynamic-lists",
     )
     .secrets(EDL_SECRETS)
+    .listed_secrets(&["type.*.url@url"])
     .refs(&[
         to("type.domain.certificate_profile", &["certificate-profiles"]),
         to("type.imei.certificate_profile", &["certificate-profiles"]),
@@ -705,11 +715,8 @@ pub const EXPORT_PATHS: &[Collection] = &[
         "http-server-profiles",
         "/config/objects/v1/http-server-profiles",
     )
-    .secrets(&[
-        "format.*.headers.value",
-        "format.*.params.value",
-        "format.*.url_format",
-    ])
+    .secrets(HTTP_FORMAT_SECRETS)
+    .listed_secrets(HTTP_FORMAT_SECRETS)
     .refs(&[to("server.certificate_profile", &["certificate-profiles"])])
     .by_listed_folder_name(),
     collection(
@@ -823,6 +830,7 @@ pub const EXPORT_PATHS: &[Collection] = &[
         "layer3.pppoe.password",
         "layer3.ddns_config.ddns_vendor_config",
     ])
+    .listed_secrets(&["layer3.ddns_config.ddns_vendor_config"])
     .refs(&[
         to(
             "layer3.interface_management_profile",
@@ -841,6 +849,7 @@ pub const EXPORT_PATHS: &[Collection] = &[
         "/config/network/v1/aggregate-interfaces",
     )
     .secrets(&["layer3.ddns_config.ddns_vendor_config"])
+    .listed_secrets(&["layer3.ddns_config.ddns_vendor_config"])
     .unique_in_line(PORT)
     .by_listed_folder_name(),
     collection(
@@ -854,10 +863,12 @@ pub const EXPORT_PATHS: &[Collection] = &[
         "/config/network/v1/layer3-subinterfaces",
     )
     .secrets(&["ddns_config.ddns_vendor_config"])
+    .listed_secrets(&["ddns_config.ddns_vendor_config"])
     .refs(&[to("parent_interface", PARENT_INTERFACES)])
     .by_listed_folder_name(),
     collection("vlan-interfaces", "/config/network/v1/vlan-interfaces")
         .secrets(&["ddns_config.ddns_vendor_config"])
+        .listed_secrets(&["ddns_config.ddns_vendor_config"])
         .unique_in_line(PORT)
         .by_listed_folder_name(),
     collection(
@@ -1528,6 +1539,7 @@ pub const SHAPED_PATHS: &[Collection] = &[
             "agent_ui.uninstall_password",
             APP_SETTINGS,
         ])
+        .listed_secrets(&[APP_SETTINGS])
         .refs(COOKIE_CERT_REFS),
     mobile_agent("tunnel-profiles", "/config/mobile-agent/v1/tunnel-profiles")
         .by_name()

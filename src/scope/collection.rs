@@ -688,6 +688,10 @@ pub struct SecretSpec {
     /// `client::Collection::secrets`. A snapshot holds the placeholder
     /// there, and an object with a value at one is never written.
     pub paths: &'static [&'static str],
+    /// The paths among `paths` whose values the API lists as plain text
+    /// and that can hold a short text that is no secret (the value of a
+    /// browser policy), as `client::Secrets::listed`.
+    pub listed: &'static [&'static str],
     /// Paths of URLs. A URL with user info (`https://user:password@host`)
     /// is a secret: a snapshot holds the placeholder in its place, and the
     /// object is never written.
@@ -1117,6 +1121,7 @@ pub(crate) const PLAIN: TenantCollection = TenantCollection {
     },
     secret: SecretSpec {
         paths: &[],
+        listed: &[],
         urls: &[],
         flags: &[],
         flag_objects: &[],

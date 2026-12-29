@@ -249,6 +249,11 @@ pub struct Secrets {
     /// `snapshot::SECRET_PLACEHOLDER` in place of each value, and `import`
     /// never creates or updates an object that carries the placeholder.
     pub paths: &'static [&'static str],
+    /// The paths among `paths` whose values the API lists as plain text
+    /// (a header or parameter value, a URL, an app setting). A short text
+    /// there (`no`, `1`) is no secret, so only a text of eight or more
+    /// characters is hidden in a server answer that quotes the request.
+    pub listed: &'static [&'static str],
     /// Top-level keys among the secrets that the listing masks and the
     /// answer to `GET <path>/<id>` holds (the password hash of a local
     /// user, seen live on 2026-12-23). A pull that keeps secrets reads each
@@ -475,6 +480,13 @@ impl Collection {
 
     pub(crate) const fn secrets(mut self, secrets: &'static [&'static str]) -> Self {
         self.secret.paths = secrets;
+        self
+    }
+
+    /// Secret paths whose values the API lists as plain text
+    /// (`Secrets::listed`). They are secret paths like any other.
+    pub(crate) const fn listed_secrets(mut self, listed: &'static [&'static str]) -> Self {
+        self.secret.listed = listed;
         self
     }
 

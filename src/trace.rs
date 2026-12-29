@@ -315,7 +315,11 @@ impl Sink {
             // And whatever sits at a secret path of the registries, under
             // any key name and of any length: a secret of a converted
             // Panorama config goes out as its text.
-            hidden.extend(crate::snapshot::secrets_to_hide(&sent, rules.secrets));
+            hidden.extend(crate::snapshot::secrets_to_hide(
+                &sent,
+                rules.secrets,
+                rules.listed,
+            ));
         }
         rules.credentials = hidden.clone();
         let answer = result
@@ -420,6 +424,9 @@ fn shows_value(name: &str) -> bool {
 /// number.
 struct Rules {
     secrets: &'static [&'static str],
+    /// The paths among `secrets` whose values the API lists as plain
+    /// text, where only a longer text is hidden in an answer.
+    listed: &'static [&'static str],
     devices: bool,
     /// For an answer of which only these keys may show (the subscription's
     /// instance listing, which holds keys, auth codes, serials, and email
@@ -458,6 +465,21 @@ fn every_secret_path() -> &'static [&'static str] {
     })
 }
 
+/// Every secret path the registries mark as listed as plain text.
+fn every_listed_path() -> &'static [&'static str] {
+    static ALL: OnceLock<Vec<&'static str>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let folders =
+            crate::client::all_collections().flat_map(|c| c.secret.listed.iter().copied());
+        let tenant = crate::scope::TENANT_APIS
+            .iter()
+            .flat_map(|api| api.collections.iter())
+            .flat_map(|c| c.secret.listed.iter().copied());
+        let all: std::collections::BTreeSet<&'static str> = folders.chain(tenant).collect();
+        all.into_iter().collect()
+    })
+}
+
 /// The path of the folders listing, whose entries of devices are named by
 /// their serial number.
 const FOLDERS_PATH: &str = "/config/setup/v1/folders";
@@ -468,23 +490,28 @@ impl Rules {
     /// host, or of every collection of the tenant-level API whose host and
     /// prefix it has, or, for any other URL, of every collection there is.
     fn of(url: &str) -> Rules {
-        static KNOWN: OnceLock<Vec<(String, Vec<&'static str>)>> = OnceLock::new();
+        type Paths = Vec<&'static str>;
+        static KNOWN: OnceLock<Vec<(String, Paths, Paths)>> = OnceLock::new();
         let known = KNOWN.get_or_init(|| {
-            let mut known: Vec<(String, Vec<&'static str>)> = Vec::new();
+            let mut known: Vec<(String, Paths, Paths)> = Vec::new();
             for c in crate::client::all_collections() {
                 let start = format!("{}{}", crate::client::BASE_URL, c.path);
-                match known.iter_mut().find(|(s, _)| *s == start) {
-                    Some((_, paths)) => paths.extend(c.secret.paths),
-                    None => known.push((start, c.secret.paths.to_vec())),
+                match known.iter_mut().find(|(s, _, _)| *s == start) {
+                    Some((_, paths, listed)) => {
+                        paths.extend(c.secret.paths);
+                        listed.extend(c.secret.listed);
+                    }
+                    None => known.push((start, c.secret.paths.to_vec(), c.secret.listed.to_vec())),
                 }
             }
             for api in crate::scope::TENANT_APIS {
                 let start = format!("{}{}", api.base_url, api.prefix);
                 let paths = api.collections.iter().flat_map(tenant_paths).collect();
-                known.push((start, paths));
+                let listed = api.collections.iter().flat_map(|c| c.secret.listed);
+                known.push((start, paths, listed.copied().collect()));
             }
             // The longest start first, so `/x/rules` wins over `/x`.
-            known.sort_by_key(|(start, _)| std::cmp::Reverse(start.len()));
+            known.sort_by_key(|(start, _, _)| std::cmp::Reverse(start.len()));
             known
         });
         let address = url.split(['?', '#']).next().unwrap_or_default();
@@ -492,15 +519,19 @@ impl Rules {
             .split_once("://")
             .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
             .unwrap_or_default();
-        let found = known.iter().find(|(start, _)| {
+        let found = known.iter().find(|(start, _, _)| {
             address
                 .strip_prefix(start.as_str())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', ':']))
         });
         Rules {
             secrets: match found {
-                Some((_, paths)) => paths.as_slice(),
+                Some((_, paths, _)) => paths.as_slice(),
                 None => every_secret_path(),
+            },
+            listed: match found {
+                Some((_, _, listed)) => listed.as_slice(),
+                None => every_listed_path(),
             },
             devices: path == FOLDERS_PATH || path.starts_with(&format!("{FOLDERS_PATH}/")),
             keep_only: address
@@ -2789,7 +2820,7 @@ mod rev58_mut {
         let radius = crate::client::collection_named("radius-server-profiles")
             .unwrap()
             .1;
-        let mut placed = crate::snapshot::secrets_to_hide(&sent, radius.secret.paths);
+        let mut placed = crate::snapshot::secrets_to_hide(&sent, radius.secret.paths, &[]);
         placed.sort();
         assert_eq!(placed, ["abc", "abcd"]);
     }
@@ -2921,3 +2952,6 @@ mod rev72_sec {
         assert!(!text.contains("007951000012345"), "{text}");
     }
 }
+
+#[cfg(test)]
+mod rev2s;

@@ -278,18 +278,15 @@ pub fn url_secrets(url: &str) -> Vec<String> {
 /// The texts of `body` to hide in a server's answer to the request that
 /// carried it, by the registry paths `secrets` and not by key names: every
 /// text at a path that holds a real secret, whatever its length, and a
-/// text of eight or more characters at a path whose values the API lists
-/// as plain text (a header or parameter value, a URL format, an app
-/// setting, a URL), where a short value such as `no` is no secret and
-/// hiding it would hide most of an error text. The credential parts of a
-/// URL are hidden by themselves too.
-pub fn secrets_to_hide(body: &Value, secrets: &[&str]) -> Vec<String> {
+/// text of eight or more characters at a path of `listed`, the paths the
+/// registry says the API lists as plain text (a header or parameter value,
+/// a URL format, an app setting, a URL), where a short value such as `no`
+/// is no secret and hiding it would hide most of an error text. The
+/// credential parts of a URL are hidden by themselves too.
+pub fn secrets_to_hide(body: &Value, secrets: &[&str], listed: &[&str]) -> Vec<String> {
     let mut hidden = Vec::new();
     for pattern in secrets {
-        let listed = pattern.contains('@')
-            || [".value", "url_format", "ddns_vendor_config"]
-                .iter()
-                .any(|end| pattern.ends_with(end));
+        let listed = listed.contains(pattern);
         let mut placed = Vec::new();
         strings_at_secrets(body, &[pattern], &mut placed);
         for text in placed {
