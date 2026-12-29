@@ -458,8 +458,11 @@ impl OrderCheck<'_, '_, '_> {
         let in_tenant: BTreeSet<&RuleToken> = now.iter().collect();
         let kept: BTreeSet<&RuleToken> = kept.iter().collect();
         let in_snapshot: BTreeSet<&RuleToken> = wanted.iter().collect();
-        let moved = after_moves(now.clone(), collection, arranged, &below);
-        let moved: Vec<RuleToken> = after_appends(moved, collection, appended, &below)
+        let mut line = Line::new(now.clone(), GAP);
+        line.apply_moves(collection, arranged, &below);
+        line.apply_appends(collection, appended, &below);
+        let moved: Vec<RuleToken> = line
+            .into_list()
             .into_iter()
             .filter(|t| kept.contains(t))
             .collect();
@@ -569,6 +572,11 @@ impl OrderCheck<'_, '_, '_> {
             .iter()
             .map(|(k, v)| (k, &**v))
             .collect();
+        // Where the listing after the plan first has each rule.
+        let mut moved_at: BTreeMap<&RuleToken, usize> = BTreeMap::new();
+        for (i, token) in moved.iter().enumerate() {
+            moved_at.entry(token).or_insert(i);
+        }
         let mut last: Option<usize> = None;
         let mut broken = false;
         let mut again: Vec<ObjectAt> = Vec::new();
@@ -582,7 +590,7 @@ impl OrderCheck<'_, '_, '_> {
                 continue;
             }
             let existing = in_tenant.contains(&token) && !created_here.contains(key);
-            let at = moved.iter().position(|t| *t == token);
+            let at = moved_at.get(&token).copied();
             if !broken && existing && at.is_some() && at > last {
                 last = at;
                 continue;
@@ -688,72 +696,421 @@ pub(super) fn rule_token(c: &Collection, key: &ObjectKey, value: &Value) -> Rule
     (key.clone(), content)
 }
 
-/// The listing as the planned moves are expected to leave it. `arranged`
-/// gives, per folder, its own named rules in the wanted order and whether
-/// each one stays. A rule that does not stay goes right below the item
-/// above it in that order. The first one goes to the top, which is the
-/// place of the first item of that folder in the listing (seen live: below
-/// the inherited rules, and above the marker of a snippet attached to the
-/// folder itself), or, when the listing has no item of the folder, right
-/// above the first rule of a folder `below` it, which was not seen. A
-/// marker in `arranged` never moves, and a rule can be put right below it.
-/// A created rule is not in `list` yet and is put in the same way.
-pub(super) fn after_moves(
-    mut list: Vec<RuleToken>,
-    collection: &str,
-    arranged: &BTreeMap<Place, Vec<(ObjectKey, bool)>>,
-    below: &dyn Fn(&str, &str) -> bool,
-) -> Vec<RuleToken> {
-    for (place, order) in arranged.iter().filter(|(p, _)| p.collection == collection) {
-        let folder = place.container.as_str();
-        let mut above: Option<RuleToken> = None;
-        for (key, stays) in order {
-            let token = (key.clone(), None);
-            if !stays {
-                list.retain(|t| *t != token);
-                let at = match &above {
-                    Some(above) => list.iter().position(|t| t == above).map(|i| i + 1),
-                    None => list
-                        .iter()
-                        .position(|t| t.0.folder == folder)
-                        .or_else(|| list.iter().position(|t| below(&t.0.folder, folder))),
-                };
-                list.insert(at.unwrap_or(list.len()), token.clone());
-            }
-            above = Some(token);
-        }
-    }
-    list
+/// The distance between the labels of two neighbors of a fresh `Line`.
+const GAP: u128 = 1 << 96;
+
+/// A rule listing that the planned moves and creates are applied to. Each
+/// rule has a label that grows down the listing, and the rules are indexed
+/// by token and by folder, so taking a rule out, finding the rule above,
+/// and finding the first or last rule of a folder cost a lookup and not a
+/// walk over the listing.
+struct Line {
+    /// The distance between the labels of neighbors after a relabeling, at
+    /// least 2, so that a label is free between two neighbors.
+    gap: u128,
+    /// The rules by label, which is never 0.
+    rules: BTreeMap<u128, RuleToken>,
+    /// The labels of each token. A listing can hold a token twice (a rule
+    /// named like a marker of its folder, two equal rules without a name).
+    by_token: BTreeMap<RuleToken, BTreeSet<u128>>,
+    /// The labels of the rules of each folder; no set is empty.
+    by_folder: BTreeMap<String, BTreeSet<u128>>,
 }
 
-/// The listing after the creates of a rulebase without a move request.
-/// `appended` gives, per folder, its created rules in the order they are
-/// sent. Each one lands right below the last rule of its folder in the
-/// listing (seen live for NAT, PBF, and DoS protection rules), which can be
-/// the marker of a snippet attached to the folder (seen live for a NAT
-/// rule), or, when the listing has none, right above the first rule of a
-/// folder `below` it.
-pub(super) fn after_appends(
-    mut list: Vec<RuleToken>,
-    collection: &str,
-    appended: &BTreeMap<Place, Vec<ObjectKey>>,
-    below: &dyn Fn(&str, &str) -> bool,
-) -> Vec<RuleToken> {
-    for (place, keys) in appended.iter().filter(|(p, _)| p.collection == collection) {
-        let folder = place.container.as_str();
-        for key in keys {
-            // A rule that is deleted and created again leaves its place.
-            list.retain(|t| *t != (key.clone(), None));
-            let own = list.iter().rposition(|t| t.0.folder == folder);
-            let at = match own {
-                Some(last) => last + 1,
-                None => list
-                    .iter()
-                    .position(|t| below(&t.0.folder, folder))
-                    .unwrap_or(list.len()),
-            };
-            list.insert(at, (key.clone(), None));
+impl Line {
+    fn new(list: Vec<RuleToken>, gap: u128) -> Line {
+        let mut line = Line {
+            gap,
+            rules: BTreeMap::new(),
+            by_token: BTreeMap::new(),
+            by_folder: BTreeMap::new(),
+        };
+        line.fill(list);
+        line
+    }
+
+    /// Gives the rules evenly spaced labels in the order of `list`.
+    fn fill(&mut self, list: Vec<RuleToken>) {
+        self.rules.clear();
+        self.by_token.clear();
+        self.by_folder.clear();
+        let mut label = 0;
+        for token in list {
+            label += self.gap;
+            self.put(label, token);
         }
     }
-    list
+
+    fn put(&mut self, label: u128, token: RuleToken) {
+        let folder = token.0.folder.as_str();
+        match self.by_folder.get_mut(folder) {
+            Some(labels) => {
+                labels.insert(label);
+            }
+            None => {
+                self.by_folder
+                    .insert(folder.to_string(), BTreeSet::from([label]));
+            }
+        }
+        self.by_token
+            .entry(token.clone())
+            .or_default()
+            .insert(label);
+        self.rules.insert(label, token);
+    }
+
+    fn into_list(self) -> Vec<RuleToken> {
+        self.rules.into_values().collect()
+    }
+
+    /// Takes every rule with this token out.
+    fn take_out(&mut self, token: &RuleToken) {
+        let Some(labels) = self.by_token.remove(token) else {
+            return;
+        };
+        let folder = token.0.folder.as_str();
+        let mut emptied = false;
+        if let Some(of_folder) = self.by_folder.get_mut(folder) {
+            for label in &labels {
+                of_folder.remove(label);
+            }
+            emptied = of_folder.is_empty();
+        }
+        if emptied {
+            self.by_folder.remove(folder);
+        }
+        for label in labels {
+            self.rules.remove(&label);
+        }
+    }
+
+    /// The label of the first rule with this token.
+    fn first_of(&self, token: &RuleToken) -> Option<u128> {
+        self.by_token.get(token)?.first().copied()
+    }
+
+    /// The label of the rule right above the one at `label`.
+    fn above(&self, label: u128) -> Option<u128> {
+        self.rules.range(..label).next_back().map(|(l, _)| *l)
+    }
+
+    fn last(&self) -> Option<u128> {
+        self.rules.keys().next_back().copied()
+    }
+
+    /// The label of the first rule of a folder below `folder`.
+    fn first_below(&self, folder: &str, below: &dyn Fn(&str, &str) -> bool) -> Option<u128> {
+        self.by_folder
+            .iter()
+            .filter(|(of, _)| below(of, folder))
+            .filter_map(|(_, labels)| labels.first().copied())
+            .min()
+    }
+
+    /// Puts a rule right below the one at `above`, or first without one.
+    fn insert_below(&mut self, above: Option<u128>, token: RuleToken) {
+        let mut above = above;
+        loop {
+            let from = above.unwrap_or(0);
+            let next = self.rules.range(from + 1..).next().map(|(l, _)| *l);
+            let label = match next {
+                None => from.checked_add(self.gap),
+                // A small step from the rule above leaves room for the
+                // rules that are then put below this one, one by one.
+                Some(next) if next - from >= 2 => Some(from + ((next - from) >> 16).max(1)),
+                Some(_) => None,
+            };
+            if let Some(label) = label {
+                self.put(label, token);
+                return;
+            }
+            // No label is free there: space the labels out again.
+            let rank = self.rules.range(..=from).count() as u128;
+            let list = std::mem::take(&mut self.rules).into_values().collect();
+            self.fill(list);
+            above = (rank > 0).then_some(rank * self.gap);
+        }
+    }
+
+    /// Changes the listing into what the planned moves are expected to
+    /// leave. `arranged`
+    /// gives, per folder, its own named rules in the wanted order and whether
+    /// each one stays. A rule that does not stay goes right below the item
+    /// above it in that order. The first one goes to the top, which is the
+    /// place of the first item of that folder in the listing (seen live: below
+    /// the inherited rules, and above the marker of a snippet attached to the
+    /// folder itself), or, when the listing has no item of the folder, right
+    /// above the first rule of a folder `below` it, which was not seen. A
+    /// marker in `arranged` never moves, and a rule can be put right below it.
+    /// A created rule is not in the listing yet and is put in the same way.
+    fn apply_moves(
+        &mut self,
+        collection: &str,
+        arranged: &BTreeMap<Place, Vec<(ObjectKey, bool)>>,
+        below: &dyn Fn(&str, &str) -> bool,
+    ) {
+        for (place, order) in arranged.iter().filter(|(p, _)| p.collection == collection) {
+            let folder = place.container.as_str();
+            let mut above: Option<RuleToken> = None;
+            for (key, stays) in order {
+                let token = (key.clone(), None);
+                if !stays {
+                    self.take_out(&token);
+                    // Right below the rule above; without that rule in
+                    // the listing, at the end.
+                    let at = match &above {
+                        Some(above) => self.first_of(above).or_else(|| self.last()),
+                        None => {
+                            let first = self.by_folder.get(folder).and_then(|l| l.first());
+                            match first.copied().or_else(|| self.first_below(folder, below)) {
+                                Some(first) => self.above(first),
+                                None => self.last(),
+                            }
+                        }
+                    };
+                    self.insert_below(at, token.clone());
+                }
+                above = Some(token);
+            }
+        }
+    }
+
+    /// Changes the listing into what the creates of a rulebase without a move
+    /// request leave.
+    /// `appended` gives, per folder, its created rules in the order they are
+    /// sent. Each one lands right below the last rule of its folder in the
+    /// listing (seen live for NAT, PBF, and DoS protection rules), which can be
+    /// the marker of a snippet attached to the folder (seen live for a NAT
+    /// rule), or, when the listing has none, right above the first rule of a
+    /// folder `below` it.
+    fn apply_appends(
+        &mut self,
+        collection: &str,
+        appended: &BTreeMap<Place, Vec<ObjectKey>>,
+        below: &dyn Fn(&str, &str) -> bool,
+    ) {
+        for (place, keys) in appended.iter().filter(|(p, _)| p.collection == collection) {
+            let folder = place.container.as_str();
+            for key in keys {
+                let token = (key.clone(), None);
+                // A rule that is deleted and created again leaves its
+                // place.
+                self.take_out(&token);
+                let own = self.by_folder.get(folder).and_then(|l| l.last());
+                let at = match own.copied() {
+                    Some(last) => Some(last),
+                    None => match self.first_below(folder, below) {
+                        Some(first) => self.above(first),
+                        None => self.last(),
+                    },
+                };
+                self.insert_below(at, token);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod line {
+    use super::{Line, RuleToken, GAP};
+    use crate::import::{ContainerKey, Place};
+    use crate::snapshot::ObjectKey;
+    use std::collections::BTreeMap;
+
+    /// `Line::apply_moves` as it was: a scan of the listing for every rule.
+    fn moves_by_scan(
+        mut list: Vec<RuleToken>,
+        collection: &str,
+        arranged: &BTreeMap<Place, Vec<(ObjectKey, bool)>>,
+        below: &dyn Fn(&str, &str) -> bool,
+    ) -> Vec<RuleToken> {
+        for (place, order) in arranged.iter().filter(|(p, _)| p.collection == collection) {
+            let folder = place.container.as_str();
+            let mut above: Option<RuleToken> = None;
+            for (key, stays) in order {
+                let token = (key.clone(), None);
+                if !stays {
+                    list.retain(|t| *t != token);
+                    let at = match &above {
+                        Some(above) => list.iter().position(|t| t == above).map(|i| i + 1),
+                        None => list
+                            .iter()
+                            .position(|t| t.0.folder == folder)
+                            .or_else(|| list.iter().position(|t| below(&t.0.folder, folder))),
+                    };
+                    list.insert(at.unwrap_or(list.len()), token.clone());
+                }
+                above = Some(token);
+            }
+        }
+        list
+    }
+
+    /// `Line::apply_appends` as it was.
+    fn appends_by_scan(
+        mut list: Vec<RuleToken>,
+        collection: &str,
+        appended: &BTreeMap<Place, Vec<ObjectKey>>,
+        below: &dyn Fn(&str, &str) -> bool,
+    ) -> Vec<RuleToken> {
+        for (place, keys) in appended.iter().filter(|(p, _)| p.collection == collection) {
+            let folder = place.container.as_str();
+            for key in keys {
+                // A rule that is deleted and created again leaves its place.
+                list.retain(|t| *t != (key.clone(), None));
+                let own = list.iter().rposition(|t| t.0.folder == folder);
+                let at = match own {
+                    Some(last) => last + 1,
+                    None => list
+                        .iter()
+                        .position(|t| below(&t.0.folder, folder))
+                        .unwrap_or(list.len()),
+                };
+                list.insert(at, (key.clone(), None));
+            }
+        }
+        list
+    }
+
+    /// xorshift64*, seeded with a constant, so every run draws the same
+    /// cases.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+        }
+    }
+
+    /// `Top` holds `Mid`, which holds `Low`; `Side` is below `Top` too.
+    const FOLDERS: [&str; 5] = ["Top", "Mid", "Low", "Side", "Elsewhere"];
+
+    fn below(folder: &str, defining: &str) -> bool {
+        matches!(
+            (folder, defining),
+            ("Mid" | "Low" | "Side", "Top") | ("Low", "Mid")
+        )
+    }
+
+    /// A rule of a small pool of names, so that a listing holds rules of
+    /// folders above and below, snippet rules, markers under the name of a
+    /// rule, and rules without a name.
+    fn token(rng: &mut Rng) -> RuleToken {
+        let folder = FOLDERS[rng.below(FOLDERS.len())].to_string();
+        let name = match rng.below(8) {
+            0 => None,
+            _ => Some(format!("r{}", rng.below(7))),
+        };
+        let snippet = match rng.below(6) {
+            0 => Some("snip".to_string()),
+            _ => None,
+        };
+        // A rule without a name carries its content.
+        let content = match (&name, rng.below(3)) {
+            (None, 0) => Some("{}".to_string()),
+            (None, 1) => Some("{\"a\":1}".to_string()),
+            _ => None,
+        };
+        let key = ObjectKey {
+            name,
+            folder,
+            snippet,
+        };
+        (key, content)
+    }
+
+    /// The places of two collections, each with rules that are in the
+    /// listing or not (created), sometimes one of them twice.
+    fn places(rng: &mut Rng, list: &[RuleToken]) -> BTreeMap<Place, Vec<(ObjectKey, bool)>> {
+        let mut places = BTreeMap::new();
+        for _ in 0..rng.below(4) {
+            let folder = FOLDERS[rng.below(FOLDERS.len())];
+            let collection = ["nat-rules", "pbf-rules"][rng.below(5) / 4];
+            let mut order = Vec::new();
+            for _ in 0..rng.below(7) {
+                let key = match (rng.below(3), list.is_empty()) {
+                    (0, _) | (_, true) => {
+                        let mut key = token(rng).0;
+                        if rng.below(4) > 0 {
+                            key.folder = folder.to_string();
+                        }
+                        key
+                    }
+                    _ => list[rng.below(list.len())].0.clone(),
+                };
+                order.push((key, rng.below(3) == 0));
+            }
+            places.insert(Place::new(ContainerKey::folder(folder), collection), order);
+        }
+        places
+    }
+
+    /// The property behind the index: for every listing and every set of
+    /// planned moves and creates, the indexed listing ends as the scans
+    /// left it. A gap of 4 or 2 leaves room for few rules between two, so
+    /// the labels are spaced out again many times in those runs.
+    #[test]
+    fn the_indexed_listing_ends_as_the_scans_of_the_listing_left_it() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut moved_some, mut appended_some) = (0, 0);
+        for case in 0..6000 {
+            let list: Vec<RuleToken> = (0..rng.below(14)).map(|_| token(&mut rng)).collect();
+            let arranged = places(&mut rng, &list);
+            let appended: BTreeMap<Place, Vec<ObjectKey>> = places(&mut rng, &list)
+                .into_iter()
+                .map(|(place, order)| (place, order.into_iter().map(|(k, _)| k).collect()))
+                .collect();
+            let moved = moves_by_scan(list.clone(), "nat-rules", &arranged, &below);
+            let wanted = appends_by_scan(moved.clone(), "nat-rules", &appended, &below);
+            moved_some += usize::from(moved != list);
+            appended_some += usize::from(wanted != moved);
+            for gap in [GAP, 4, 2] {
+                let mut line = Line::new(list.clone(), gap);
+                line.apply_moves("nat-rules", &arranged, &below);
+                line.apply_appends("nat-rules", &appended, &below);
+                assert_eq!(line.into_list(), wanted, "case {case}, gap {gap}");
+                // Each step alone, too.
+                let mut line = Line::new(list.clone(), gap);
+                line.apply_moves("nat-rules", &arranged, &below);
+                assert_eq!(line.into_list(), moved, "moves of case {case}, gap {gap}");
+                let mut line = Line::new(list.clone(), gap);
+                line.apply_appends("nat-rules", &appended, &below);
+                let alone = appends_by_scan(list.clone(), "nat-rules", &appended, &below);
+                assert_eq!(line.into_list(), alone, "creates of case {case}, gap {gap}");
+            }
+        }
+        // The cases are no empty ones.
+        assert!(
+            moved_some > 2000 && appended_some > 2000,
+            "{moved_some} {appended_some}"
+        );
+    }
+
+    /// A long rulebase: the created rules of one folder land below its
+    /// last rule one by one, and the labels never run out.
+    #[test]
+    fn many_creates_in_one_folder_land_in_the_order_they_are_sent() {
+        let key = |name: String, folder: &str| ObjectKey {
+            name: Some(name),
+            folder: folder.to_string(),
+            snippet: None,
+        };
+        let list: Vec<RuleToken> = vec![
+            (key("above".to_string(), "Top"), None),
+            (key("own".to_string(), "Mid"), None),
+            (key("lower".to_string(), "Low"), None),
+        ];
+        let keys: Vec<ObjectKey> = (0..3000).map(|n| key(format!("n{n}"), "Mid")).collect();
+        let place = Place::new(ContainerKey::folder("Mid"), "nat-rules");
+        let appended: BTreeMap<Place, Vec<ObjectKey>> = [(place, keys.clone())].into();
+        let mut line = Line::new(list.clone(), GAP);
+        line.apply_appends("nat-rules", &appended, &below);
+        let mut wanted = vec![list[0].clone(), list[1].clone()];
+        wanted.extend(keys.into_iter().map(|k| (k, None)));
+        wanted.push(list[2].clone());
+        assert_eq!(line.into_list(), wanted);
+    }
 }
