@@ -61,6 +61,20 @@ pub(super) struct KeysRead {
     /// The objects whose key export the API refused: whether they have a
     /// key is not known.
     unknown: BTreeSet<(&'static str, String)>,
+    /// The same objects as a snapshot file tells them (`same_object`).
+    refused_objects: BTreeSet<String>,
+}
+
+/// What tells an object of a keyed collection in a snapshot file: the
+/// collection, where the object is defined, its name, and its public part.
+fn same_object(collection: &str, keyed: &client::Keyed, item: &Value) -> String {
+    let parts = ["name", "folder", "snippet", keyed.public].map(|key| item[key].clone());
+    Value::Array(
+        std::iter::once(Value::from(collection))
+            .chain(parts)
+            .collect(),
+    )
+    .to_string()
 }
 
 impl KeysRead {
@@ -71,6 +85,7 @@ impl KeysRead {
             keys: BTreeMap::new(),
             refused: BTreeMap::new(),
             unknown: BTreeSet::new(),
+            refused_objects: BTreeSet::new(),
         })
     }
 
@@ -119,6 +134,10 @@ impl KeysRead {
                 };
                 self.keys.insert(at.clone(), key);
             }
+            if self.unknown.contains(&at) {
+                self.refused_objects
+                    .insert(same_object(c.name, &keyed, item));
+            }
             match (item.as_object_mut(), self.keys.get(&at)) {
                 (Some(fields), Some(Some(key))) => {
                     fields.insert(keyed.key.to_string(), Value::from(key.as_str()));
@@ -139,6 +158,11 @@ impl KeysRead {
         Ok(())
     }
 
+    /// The objects whose key export the API refused (`same_object`).
+    pub(super) fn refused_objects(&self) -> BTreeSet<String> {
+        self.refused_objects.clone()
+    }
+
     pub(super) fn warnings(&self) -> Vec<String> {
         self.refused
             .iter()
@@ -155,13 +179,26 @@ impl KeysRead {
 /// Keeps the private key and passphrase the previous snapshot holds for a
 /// certificate that did not change. The API encrypts a key anew for every
 /// export, so without this two exports of one tenant state would differ
-/// in every certificate with a key.
-pub(super) fn reuse_keys(previous: &Path, files: &mut [(String, &'static str, Vec<Value>)]) {
+/// in every certificate with a key. A certificate whose key export the API
+/// refused this time (`refused`) keeps the key the previous snapshot holds
+/// for it too: the refusal may pass, and nobody who lacks the right to
+/// export the key can read it again. Returns how many keys were kept that
+/// way.
+pub(super) fn reuse_keys(
+    previous: &Path,
+    files: &mut [(String, &'static str, Vec<Value>)],
+    refused: &BTreeSet<String>,
+) -> usize {
+    let mut kept = 0;
     for (dir, name, items) in files.iter_mut() {
         let Some(keyed) = client::collection_named(name).and_then(|(_, c)| c.secret.keyed) else {
             continue;
         };
-        if !items.iter().any(|i| i.get(keyed.key).is_some()) {
+        let was_refused = |item: &Value| refused.contains(&same_object(name, &keyed, item));
+        if !items
+            .iter()
+            .any(|i| i.get(keyed.key).is_some() || was_refused(i))
+        {
             continue;
         }
         let Ok(Some(before)) = snapshot::read_collection_in(previous, dir, name) else {
@@ -175,10 +212,12 @@ pub(super) fn reuse_keys(previous: &Path, files: &mut [(String, &'static str, Ve
                     && snapshot::is_key_block(&old[keyed.key])
                     && snapshot::is_key_passphrase(&old[keyed.passphrase])
             };
-            if item.get(keyed.key).is_none() {
+            let lost = item.get(keyed.key).is_none();
+            if lost && !refused.contains(&same_object(name, &keyed, item)) {
                 continue;
             }
             if let Some(old) = before.iter().find(same) {
+                kept += usize::from(lost);
                 let (key, passphrase) = (old[keyed.key].clone(), old[keyed.passphrase].clone());
                 if let Some(fields) = item.as_object_mut() {
                     fields.insert(keyed.key.to_string(), key);
@@ -187,6 +226,7 @@ pub(super) fn reuse_keys(previous: &Path, files: &mut [(String, &'static str, Ve
             }
         }
     }
+    kept
 }
 
 /// 12 random bytes: from `/dev/urandom` where that exists, and otherwise

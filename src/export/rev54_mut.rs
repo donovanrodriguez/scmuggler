@@ -106,7 +106,7 @@ fn reused(case: &str, before: &[Value], now: Vec<Value>) -> Vec<Value> {
     let base = crate::scratch::Scratch::new(&format!("rev54-mut-reuse-{case}"));
     snapshot::write_collection(&base.join("All"), "certificates", before).unwrap();
     let mut files = vec![("All".to_string(), "certificates", now)];
-    reuse_keys(&base, &mut files);
+    reuse_keys(&base, &mut files, &Default::default());
     files.remove(0).2
 }
 

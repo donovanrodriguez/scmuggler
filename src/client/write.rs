@@ -309,8 +309,16 @@ impl ScmClient {
             let own = listed
                 .iter()
                 .find(|v| v.get("name").and_then(Value::as_str) == Some(name));
+            let Some(own) = own else {
+                return Err(ClientError::BadArgument(format!(
+                    "the tenant no longer lists `{}` in {}, so the delete cannot name what \
+                     the server keeps with it",
+                    crate::text::printable(name),
+                    collection.name
+                )));
+            };
             for key in collection.write.server_kept {
-                let held = own.and_then(|v| v.get(key)?.as_array());
+                let held = own.get(key).and_then(Value::as_array);
                 let texts = held.into_iter().flatten().filter_map(Value::as_str);
                 query.push((key, texts.collect::<Vec<_>>().join(",")));
             }

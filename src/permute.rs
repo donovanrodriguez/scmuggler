@@ -999,6 +999,7 @@ fn copy_of(manifest: &snapshot::Manifest, files: &[(String, &'static str, Vec<Va
         warnings: Vec::new(),
         tenant_warnings: Vec::new(),
         refused_parents: Vec::new(),
+        unread: Default::default(),
         unserved: Default::default(),
         left_out: Default::default(),
     }

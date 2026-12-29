@@ -491,7 +491,9 @@ What is not exported:
   `<secret not exported>`.
 - The private key of a certificate whose key the API refuses to export.
   The export warns with the count, and the certificate itself is in
-  `certificates.yaml`.
+  `certificates.yaml`. When the snapshot in `--out` holds the key of the
+  same certificate (the same name, place, and public certificate), a
+  re-export keeps that key and its passphrase and says how many it kept.
 - A URL with credentials in a tenant-level object (a resolver list, an
   SD-WAN liveness probe), which stays hidden, and the serial numbers a
   browser device group lists. The URI of an HTTPS log forwarding profile is
@@ -941,8 +943,11 @@ and the command stops.
 
 A plan is sent once. After the confirmation and before the first request,
 `--apply-plan` moves the file to `<FILE>.sent`, so running the same command
-again finds no plan. This also holds for a run that stops part way: make a
-new plan for what is left. Keep a plan file as private as the tenant's
+again finds no plan, and a file whose name ends in `.sent` is refused. This
+also holds for a run that stops part way: make a new plan for what is left.
+A copy of the plan file that was made before the send is not known to be
+sent, because nothing outside the file records it; it is accepted until the
+plan is 24 hours old, so do not copy plan files. Keep a plan file as private as the tenant's
 config: it holds that config, and its signature lets someone who has the
 file test guesses of the client secret offline.
 

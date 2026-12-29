@@ -11,7 +11,7 @@ use super::time::{rfc3339_utc, unix_now};
 use super::{
     bound_note, collections_left_out, device_warning, drop_device_items, ensure_predefined_kept,
     folders_left_out, narrowing_advice, owned_tenant_dirs, quoted, short_list, use_config_names,
-    warn, DeviceScoped, Listings, Pulled, Purpose, RefusedParents, Wanted,
+    warn, DeviceScoped, Listings, Pulled, Purpose, RefusedParents, Unread, Wanted,
 };
 use crate::client::{self, ClientError, Collection, Container, ScmClient};
 use crate::error::{bail, Context, Result};
@@ -198,6 +198,10 @@ pub(super) struct PullOut {
     /// The warnings about tenant-level config, as printed.
     pub(super) tenant_warnings: Vec<String>,
     pub(super) refused_parents: Vec<RefusedParents>,
+    pub(super) unread: Unread,
+    /// True when no collection is left that a snippet directory could
+    /// hold (`forget_unserved`).
+    no_snippet_data: bool,
     /// The keys of the tenant-level objects an export left out.
     pub(super) left_out: BTreeMap<String, snapshot::LeftOutKeys>,
 }
@@ -234,7 +238,7 @@ impl PullOut {
                 ordered_collections: names(true),
                 collections: names(false),
                 before_discovery: false,
-                snippets: cx.with_snippets().then_some(self.snippets),
+                snippets: (cx.with_snippets() && !self.no_snippet_data).then_some(self.snippets),
                 tenant,
                 converted_from: None,
                 snippet_filter: cx.wanted.only_snippets.clone(),
@@ -249,6 +253,7 @@ impl PullOut {
             warnings: self.warnings,
             tenant_warnings: self.tenant_warnings,
             refused_parents: self.refused_parents,
+            unread: self.unread,
             unserved,
             left_out: self.left_out,
             device_scoped: self.device_scoped,
@@ -781,7 +786,12 @@ struct FolderRead<'a> {
 /// folder `name`.
 fn was_held(previous: Option<&Manifest>, name: &str, c: &Collection) -> bool {
     previous.is_some_and(|p| {
-        p.may_hold(c.name)
+        // An older export read such a collection for the root folder alone.
+        let unasked = c
+            .everywhere_since
+            .is_some_and(|since| name != "All" && !snapshot::written_since(&p.tool_version, since));
+        !unasked
+            && p.may_hold(c.name)
             && p.folder(name)
                 .is_some_and(|f| !f.unavailable.iter().any(|u| u == c.name))
     })
@@ -925,6 +935,15 @@ fn read_folder_collection(
     let name = &folder.name;
     eprint!("{} {}/{} ... ", cx.verb(), at.shown, c.name);
     let listed = list_for_folder(client, &mut at.rule_listings, folder, c);
+    if client.took_unset_answer() {
+        // The directory the previous snapshot keeps the folder in.
+        let held = cx.previous.and_then(|p| p.folder(name));
+        if let Some(entry) = held.filter(|_| was_held(cx.previous, name, c)) {
+            out.unread
+                .unset
+                .push((entry.dir.clone(), c.name, at.shown.clone()));
+        }
+    }
     let (mut items, inferred) = match listed {
         Ok(Ok(split)) => split,
         Ok(Err(e)) => {
@@ -1646,10 +1665,18 @@ fn record_read_collections(out: &mut PullOut, tenant: Option<&[snapshot::TenantE
 /// Takes the collections the tenant does not serve out of what a snippet
 /// directory holds. A snapshot says of a snippet what it says of a folder:
 /// that the collection was not available, and never that there is none.
+///
+/// When that leaves no collection, the snapshot gets no snippet data at
+/// all, as an export of collections no snippet has: an empty list of
+/// collections is how a manifest says that its snippets hold
+/// `security-rules` alone, which this export never read.
 fn forget_unserved(out: &mut PullOut, unserved: &BTreeSet<&'static str>) {
-    out.snippets
-        .collections
-        .retain(|held| !unserved.contains(held.as_str()));
+    let held = &mut out.snippets.collections;
+    let before = held.len();
+    held.retain(|held| !unserved.contains(held.as_str()));
+    if held.is_empty() && before > 0 {
+        out.no_snippet_data = true;
+    }
 }
 
 /// Fails when the previous snapshot holds a snippet file of a collection
@@ -1744,6 +1771,7 @@ pub fn pull(
         for w in keys.warnings() {
             warn(&mut out.warnings, w);
         }
+        out.unread.keys = keys.refused_objects();
     }
     let unserved = client.unserved();
     if cx.exporting() {

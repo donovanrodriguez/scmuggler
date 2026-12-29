@@ -348,6 +348,9 @@ pub struct ScmClient {
     /// Whether this tenant serves a collection that it may not serve
     /// (`Collection::unserved`), as `serves` found out once in this run.
     served: BTreeMap<&'static str, bool>,
+    /// True when a listing since the last `took_unset_answer` was answered
+    /// with one of its collection's `unset_statuses`.
+    unset_answer: bool,
     /// Set while a write goes out as a form with a file.
     uploading: Option<scope::Upload>,
     /// The form the next request carries in place of a JSON body.
@@ -467,6 +470,7 @@ impl ScmClient {
             prefetched: std::collections::HashMap::new(),
             catalogs: std::collections::HashMap::new(),
             served: BTreeMap::new(),
+            unset_answer: false,
             uploading: None,
             form: None,
             uploaded: BTreeMap::new(),
@@ -689,3 +693,7 @@ mod revpages;
 /// Review of the migration fixes of 2026-12-29.
 #[cfg(test)]
 mod revmig;
+
+/// Second review of the write requests of items 60 to 72 (2c).
+#[cfg(test)]
+mod rev2c;
