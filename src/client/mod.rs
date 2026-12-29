@@ -689,3 +689,7 @@ mod revpages;
 /// Review of the migration fixes of 2026-12-29.
 #[cfg(test)]
 mod revmig;
+
+/// Second review of the write requests of items 60 to 72 (2c).
+#[cfg(test)]
+mod rev2c;
