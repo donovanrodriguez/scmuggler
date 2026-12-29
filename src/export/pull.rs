@@ -718,7 +718,7 @@ impl<'a> Prepared<'a> {
     /// What an export leaves out of its files. A pull for a diff or an
     /// import keeps it in memory, where the reference checks read it.
     fn unwritten(&self, cx: &PullCx) -> Option<&snapshot::Shipped> {
-        self.shipped.as_ref().filter(|_| !cx.lenient())
+        self.shipped.as_ref().filter(|_| cx.records_left_out())
     }
 
     /// True for the marker of a snippet attached to `folder` in one of its
@@ -762,6 +762,8 @@ fn locked_snippets(
 /// what the API refused for it so far.
 struct FolderRead<'a> {
     folder: &'a folders::Folder,
+    /// What the pull prepared for every folder.
+    prep: &'a Prepared<'a>,
     /// The folder's name as a message shows it.
     shown: String,
     /// The folder's directory in the snapshot.
@@ -806,12 +808,12 @@ fn read_folder(
     prep: &Prepared,
     out: &mut PullOut,
     work: &mut Working,
-    folder: &folders::Folder,
-    dir: String,
+    (folder, dir): (&folders::Folder, String),
 ) -> Result<()> {
     let name = &folder.name;
     let mut at = FolderRead {
         folder,
+        prep,
         shown: text::printable(name),
         dir,
         unavailable: Vec::new(),
@@ -841,9 +843,9 @@ fn read_folder(
         .prefetch(&ahead)
         .with_context(|| format!("export folder `{}`", at.shown))?;
     for &c in &served {
-        read_folder_collection(client, cx, prep, out, work, &mut at, c)?;
+        read_folder_collection(client, cx, out, work, &mut at, c)?;
     }
-    close_folder(cx, prep, out, work, at, served.len())
+    close_folder(cx, out, work, at, served.len())
 }
 
 /// Records a folder whose collections were read: as skipped when the API
@@ -851,12 +853,12 @@ fn read_folder(
 /// export, and with its manifest entry otherwise.
 fn close_folder(
     cx: &PullCx,
-    prep: &Prepared,
     out: &mut PullOut,
     work: &mut Working,
     at: FolderRead,
     asked: usize,
 ) -> Result<()> {
+    let prep = at.prep;
     let (name, shown) = (&at.folder.name, &at.shown);
     // A folder that was refused everything is skipped. A collection
     // the tenant does not serve at all is no refusal of the folder.
@@ -913,12 +915,12 @@ fn list_for_folder(
 fn read_folder_collection(
     client: &mut ScmClient,
     cx: &PullCx,
-    prep: &Prepared,
     out: &mut PullOut,
     work: &mut Working,
     at: &mut FolderRead,
     c: &'static Collection,
 ) -> Result<()> {
+    let prep = at.prep;
     let folder = at.folder;
     let name = &folder.name;
     eprint!("{} {}/{} ... ", cx.verb(), at.shown, c.name);
@@ -937,8 +939,8 @@ fn read_folder_collection(
             return Err(e).with_context(|| format!("export folder `{}`", at.shown));
         }
     };
-    let counts = record_folder_items(cx, prep, out, at, c, &mut items, inferred);
-    let items = keep_folder_items(client, cx, prep, work, at, c, items)?;
+    let counts = record_folder_items(cx, out, at, c, &mut items, inferred);
+    let items = keep_folder_items(client, cx, work, at, c, items)?;
     eprintln!("{}", items.len());
     if let Some(w) = device_warning(&at.shown, c.name, counts.devices) {
         warn(&mut out.warnings, w);
@@ -974,13 +976,13 @@ struct ListedCounts {
 /// the settings a folder holds its own. It sends nothing.
 fn record_folder_items(
     cx: &PullCx,
-    prep: &Prepared,
     out: &mut PullOut,
     at: &FolderRead,
     c: &'static Collection,
     items: &mut Vec<Value>,
     inferred: usize,
 ) -> ListedCounts {
+    let prep = at.prep;
     let name = &at.folder.name;
     let is_marker = |item: &Value| prep.is_marker(item, name);
     let dropped = drop_device_items(items);
@@ -1023,12 +1025,12 @@ fn record_folder_items(
 fn keep_folder_items(
     client: &mut ScmClient,
     cx: &PullCx,
-    prep: &Prepared,
     work: &mut Working,
     at: &FolderRead,
     c: &'static Collection,
     mut items: Vec<Value>,
 ) -> Result<Vec<Value>> {
+    let prep = at.prep;
     let shown = &at.shown;
     let (keep_secrets, descend) = (cx.keep_secrets, cx.descend());
     let unwritten = prep.unwritten(cx);
@@ -1222,7 +1224,7 @@ fn ensure_no_snippet_dropped(
 fn ensure_no_snippet_turned_locked(cx: &PullCx, shipped: Option<&snapshot::Shipped>) -> Result<()> {
     let held_before = cx
         .previous
-        .filter(|_| !cx.lenient())
+        .filter(|_| cx.records_left_out())
         .and_then(|p| p.snippets.as_ref());
     if let (Some(held), Some(shipped)) = (held_before, shipped) {
         let turned: Vec<String> = held
@@ -1715,7 +1717,7 @@ pub fn pull(
     let locked = locked_snippets(client, &cx, &work, definitions.as_deref())?;
     let prep = Prepared::of(&found, named, locked);
     for (folder, dir) in selected.iter().zip(dirs) {
-        read_folder(client, &cx, &prep, &mut out, &mut work, folder, dir)?;
+        read_folder(client, &cx, &prep, &mut out, &mut work, (folder, dir))?;
     }
     ensure_answered(&cx, &work)?;
     let Prepared {

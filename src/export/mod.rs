@@ -25,18 +25,6 @@ pub use pull::pull;
 use staging::*;
 pub use time::*;
 
-// What the test modules reach through `super::*`.
-#[cfg(test)]
-use {
-    crate::scope,
-    crate::snapshot::FolderEntry,
-    rulebases::{
-        content_warning, inferred_rules, position_warning, rulebase, split_listings,
-        split_position, Listed,
-    },
-    tenant::is_soft,
-};
-
 /// Exports the folders named in `only` and every folder below them (with
 /// `exact`, the named folders alone), or every config folder of the tenant
 /// when `only` is empty.
