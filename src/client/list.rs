@@ -259,6 +259,14 @@ impl ScmClient {
         Ok(served)
     }
 
+    /// Whether a listing since the last call was answered with a status
+    /// that is read as "the folder has none" (`Listing::unset_statuses`).
+    /// Such a status can also be a failure that passes, so an export does
+    /// not let it empty a file the snapshot it replaces holds.
+    pub fn took_unset_answer(&mut self) -> bool {
+        std::mem::take(&mut self.unset_answer)
+    }
+
     /// The collections `serves` found the tenant not to serve in this run.
     pub fn unserved(&self) -> BTreeSet<&'static str> {
         self.served
@@ -359,6 +367,7 @@ impl ScmClient {
             Err(ClientError::Status { status, .. })
                 if collection.list.unset_statuses.contains(&status) =>
             {
+                self.unset_answer = true;
                 return Ok(Vec::new());
             }
             other => other?,

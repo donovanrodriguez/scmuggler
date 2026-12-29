@@ -345,7 +345,15 @@ fn write_snapshot(
     let mut pulled = pull(client, tsg_id, only, wanted, Purpose::Export { previous })?;
     if previous.is_some() {
         ensure_no_parent_dropped(held_in, &pulled.refused_parents)?;
-        reuse_keys(held_in, &mut pulled.files);
+        ensure_no_unset_dropped(held_in, &pulled.unread.unset)?;
+        let kept = reuse_keys(held_in, &mut pulled.files, &pulled.unread.keys);
+        if kept > 0 {
+            eprintln!(
+                "warning: the API refused to export {kept} private key(s) that the snapshot \
+                 in --out holds for the same object(s); those keys and their passphrases \
+                 are kept from the previous snapshot"
+            );
+        }
     }
     pulled.manifest.files = Some(write_nonempty(out, &pulled.files)?);
     if let Some(previous) = previous {
@@ -486,6 +494,8 @@ pub struct Pulled {
     /// The objects that did not answer the listing of a collection below
     /// them, while others did (see `RefusedParents`).
     pub refused_parents: Vec<RefusedParents>,
+    /// What this pull could not read and a previous snapshot may hold.
+    pub unread: Unread,
     /// The collections the tenant does not serve at all
     /// (`ScmClient::serves`). They hold no object anywhere.
     pub unserved: BTreeSet<&'static str>,
@@ -515,6 +525,39 @@ pub struct RefusedParents {
     pub collection: &'static str,
     pub key: &'static str,
     pub parents: Vec<String>,
+}
+
+/// What a pull could not read although the tenant may have it. An export
+/// checks it against the snapshot it replaces.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Unread {
+    /// The objects of keyed collections whose key export the API refused,
+    /// as `keys::reuse_keys` tells them.
+    pub keys: BTreeSet<String>,
+    /// The collections of a folder that answered with a status which is
+    /// read as "the folder has none" (`Listing::unset_statuses`), where the
+    /// previous manifest holds the collection: the directory of the folder
+    /// in that snapshot, the collection, and the folder as it is printed.
+    pub unset: Vec<(String, &'static str, String)>,
+}
+
+/// Fails when the snapshot in `held_in` holds objects of a collection that
+/// answered this time with a status which is read as "the folder has none".
+/// A tenant without the settings answers that way, and so does a server
+/// error that passes, which must not remove exported config.
+fn ensure_no_unset_dropped(held_in: &Path, unset: &[(String, &'static str, String)]) -> Result<()> {
+    for (dir, collection, shown) in unset {
+        let held = snapshot::read_collection_in(held_in, dir, collection)?;
+        if held.is_some_and(|items| !items.is_empty()) {
+            bail!(
+                "the snapshot in --out holds {shown}/{collection}, and the API answered the \
+                 listing with an error that a tenant without these settings gives too; the \
+                 export stops and the previous snapshot is unchanged (export to another \
+                 directory if the settings are really gone from the tenant)"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Fails when the snapshot in `held_in` holds, for a collection of
@@ -790,3 +833,7 @@ mod revpull;
 /// working state, and the split phases).
 #[cfg(test)]
 mod revpull2;
+
+/// Second review of the fix passes of items 54, 67, and 76 (2c).
+#[cfg(test)]
+mod rev2c;

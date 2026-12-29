@@ -488,7 +488,9 @@ What is not exported:
   `<secret not exported>`.
 - The private key of a certificate whose key the API refuses to export.
   The export warns with the count, and the certificate itself is in
-  `certificates.yaml`.
+  `certificates.yaml`. When the snapshot in `--out` holds the key of the
+  same certificate (the same name, place, and public certificate), a
+  re-export keeps that key and its passphrase and says how many it kept.
 - A URL with credentials in a tenant-level object (a resolver list, an
   SD-WAN liveness probe), which stays hidden, and the serial numbers a
   browser device group lists. The URI of an HTTPS log forwarding profile is

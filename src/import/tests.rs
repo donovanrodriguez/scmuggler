@@ -110,6 +110,7 @@ fn side_with_snippet_files(
         warnings: Vec::new(),
         tenant_warnings: Vec::new(),
         refused_parents: Vec::new(),
+        unread: Default::default(),
         unserved: Default::default(),
         left_out: Default::default(),
     };
@@ -187,6 +188,7 @@ fn raw_side(shown: &str, manifest: Manifest, files: Files) -> Snapshot {
             warnings: Vec::new(),
             tenant_warnings: Vec::new(),
             refused_parents: Vec::new(),
+            unread: Default::default(),
             unserved: Default::default(),
             left_out: Default::default(),
         },
@@ -16564,6 +16566,7 @@ mod item_20 {
                 warnings: Vec::new(),
                 tenant_warnings: Vec::new(),
                 refused_parents: Vec::new(),
+                unread: Default::default(),
                 unserved: Default::default(),
                 left_out: Default::default(),
             };
@@ -27559,6 +27562,7 @@ mod audit {
             warnings: Vec::new(),
             tenant_warnings: Vec::new(),
             refused_parents: Vec::new(),
+            unread: Default::default(),
             unserved: Default::default(),
             left_out: Default::default(),
         };
@@ -27958,6 +27962,7 @@ mod audit {
             warnings: Vec::new(),
             tenant_warnings: Vec::new(),
             refused_parents: Vec::new(),
+            unread: Default::default(),
             unserved: Default::default(),
             left_out: Default::default(),
         };
@@ -28032,6 +28037,7 @@ mod audit {
             warnings: Vec::new(),
             tenant_warnings: Vec::new(),
             refused_parents: Vec::new(),
+            unread: Default::default(),
             unserved: Default::default(),
             left_out: Default::default(),
         };
@@ -28191,6 +28197,7 @@ mod audit {
                 warnings: Vec::new(),
                 tenant_warnings: Vec::new(),
                 refused_parents: Vec::new(),
+                unread: Default::default(),
                 unserved: Default::default(),
                 left_out: Default::default(),
             };

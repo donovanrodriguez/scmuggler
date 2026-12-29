@@ -92,6 +92,11 @@ whatever that one is called, and keeps its own name and portal host name. The
 mobile user locations are one object that is replaced. On a lab tenant a
 bandwidth allocation and the infrastructure settings were changed and restored
 through `import`; the locations request was sent with the listed object only.
+A tenant whose mobile users are not set up answers the locations listing with
+a server error, which an export reads as no locations. When the snapshot in
+`--out` holds the locations, such an answer stops the export and leaves the
+snapshot as it was, because the error may pass; export to another directory
+if the locations are really gone.
 
 The collections in this section were written to a real tenant on test
 objects: custom threat signatures, remote networks, sites, service
