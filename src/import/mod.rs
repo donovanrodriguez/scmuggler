@@ -754,4 +754,7 @@ use tenant::*;
 use tenant_text::*;
 
 #[cfg(test)]
+mod revrf;
+
+#[cfg(test)]
 mod tests;

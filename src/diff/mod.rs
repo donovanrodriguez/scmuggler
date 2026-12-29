@@ -878,6 +878,9 @@ pub use render::*;
 pub use side::*;
 
 #[cfg(test)]
+mod revrf;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

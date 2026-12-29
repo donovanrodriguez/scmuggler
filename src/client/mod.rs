@@ -599,6 +599,9 @@ pub(crate) fn queue_shaped(
 }
 
 #[cfg(test)]
+mod revrf;
+
+#[cfg(test)]
 mod tests;
 
 /// Tests of the transport security audit of 2026-12-17. Each fails as long
