@@ -5,7 +5,7 @@ use crate::client::Collection;
 use crate::diff::{self, Snapshot};
 use crate::error::Result;
 use crate::folders::Tree;
-use crate::import::{plan_tenant, ObjectAt, ObjectAtRef, Plan};
+use crate::import::{plan_tenant, AtObject, ObjectAt, ObjectAtRef, Plan};
 use crate::snapshot::IdMap;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -210,7 +210,15 @@ impl HeldBack {
     fn recreates(&self, rule: ObjectAtRef) -> bool {
         // A place in which one rule cannot be created again does not
         // reach the snapshot's order, so none of its rules is deleted.
-        let place_left = self.no_recreate.iter().any(|left| {
+        // The rules of a place are next to each other in the set, from
+        // the empty name on.
+        let first = ObjectAtRef::new(rule.container, rule.collection, "");
+        let from = (
+            std::ops::Bound::Included(first.key()),
+            std::ops::Bound::Unbounded,
+        );
+        let next = self.no_recreate.range::<dyn AtObject + '_, _>(from).next();
+        let place_left = next.is_some_and(|left| {
             left.container.as_ref() == rule.container && left.collection == rule.collection
         });
         self.recreate.contains(rule.key()) && !place_left

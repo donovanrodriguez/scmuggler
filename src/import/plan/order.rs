@@ -665,7 +665,42 @@ fn order_note(c: &'static Collection, folder: ContainerRef, snap: &Snapshot) -> 
 /// Indexes into `positions` of one longest strictly increasing run, the
 /// first one found. The rules at those indexes are already in the right
 /// order relative to each other and do not move.
+///
+/// The run is the one a scan of every pair finds
+/// (`longest_increasing_by_scan`): it ends at the first index a longest
+/// run can end at, and each member is preceded by the first index that
+/// can come before it. The indexes are kept in piles by the length of
+/// the longest run that ends at them. Within a pile the positions never
+/// grow, so both the pile of an index and the member before it are found
+/// by a binary search.
 pub(in crate::import) fn longest_increasing(positions: &[usize]) -> BTreeSet<usize> {
+    let mut piles: Vec<Vec<usize>> = Vec::new();
+    let mut previous: Vec<Option<usize>> = vec![None; positions.len()];
+    for (i, &position) in positions.iter().enumerate() {
+        let last_of = |pile: &Vec<usize>| pile.last().map_or(position, |&j| positions[j]);
+        let pile = piles.partition_point(|pile| last_of(pile) < position);
+        if let Some(below) = pile.checked_sub(1).map(|k| &piles[k]) {
+            let first = below.partition_point(|&j| positions[j] >= position);
+            previous[i] = below.get(first).copied();
+        }
+        match piles.get_mut(pile) {
+            Some(held) => held.push(i),
+            None => piles.push(vec![i]),
+        }
+    }
+    let mut kept = BTreeSet::new();
+    let mut at = piles.last().and_then(|pile| pile.first().copied());
+    while let Some(i) = at {
+        kept.insert(i);
+        at = previous[i];
+    }
+    kept
+}
+
+/// `longest_increasing` as a scan of every pair of positions, which it
+/// was until the piles: the reference its result is compared with.
+#[cfg(test)]
+pub(in crate::import) fn longest_increasing_by_scan(positions: &[usize]) -> BTreeSet<usize> {
     let mut length = vec![1usize; positions.len()];
     let mut previous: Vec<Option<usize>> = vec![None; positions.len()];
     for i in 0..positions.len() {
@@ -1117,5 +1152,62 @@ mod line {
         wanted.extend(keys.into_iter().map(|k| (k, None)));
         wanted.push(list[2].clone());
         assert_eq!(line.into_list(), wanted);
+    }
+}
+
+#[cfg(test)]
+mod runs {
+    use super::{longest_increasing, longest_increasing_by_scan};
+
+    /// The piles give the run the scan of every pair gave, member for
+    /// member: for every list of up to seven positions out of five values,
+    /// repeated values included, and for longer generated lists.
+    #[test]
+    fn the_piles_keep_the_run_the_scan_of_every_pair_kept() {
+        let mut checked = 0;
+        for len in 0..=7u32 {
+            for code in 0..5usize.pow(len) {
+                let mut rest = code;
+                let positions: Vec<usize> = (0..len)
+                    .map(|_| {
+                        let digit = rest % 5;
+                        rest /= 5;
+                        digit
+                    })
+                    .collect();
+                assert_eq!(
+                    longest_increasing(&positions),
+                    longest_increasing_by_scan(&positions),
+                    "{positions:?}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, (0..=7).map(|n| 5usize.pow(n)).sum::<usize>());
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+        };
+        for round in 0..400 {
+            let len = 1 + below(120);
+            // Few values give many ties, many values almost none.
+            let values = [2, 3, 8, len, 4 * len][round % 5];
+            let mut positions: Vec<usize> = (0..len).map(|_| below(values)).collect();
+            if round % 7 == 0 {
+                // A permutation, which is what a rulebase gives.
+                positions = (0..len).collect();
+                for i in (1..len).rev() {
+                    positions.swap(i, below(i + 1));
+                }
+            }
+            assert_eq!(
+                longest_increasing(&positions),
+                longest_increasing_by_scan(&positions),
+                "{positions:?}"
+            );
+        }
     }
 }

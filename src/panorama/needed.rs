@@ -188,11 +188,6 @@ pub(super) const EXTRA_NAMES: &[(&str, &str, &[&str])] = &[
     ("vlan-interfaces", "ip.name", ADDRESSES),
     ("loopback-interfaces", "ip.name", ADDRESSES),
     ("tunnel-interfaces", "ip.name", ADDRESSES),
-    (
-        "ike-gateways",
-        "authentication.certificate.local_certificate.local_certificate_name",
-        CERTIFICATES,
-    ),
     // Certificates and certificate profiles that the registry does not
     // follow, each read in the shape of its mapping.
     (

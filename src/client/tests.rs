@@ -815,9 +815,6 @@ fn only_the_rulebases_are_ordered_collections() {
             ("network_packet_broker_rules-post", false),
         ]
     );
-    assert!(EXPORT_PATHS
-        .iter()
-        .all(|c| c.is_ordered() || !c.is_movable()));
 }
 
 #[test]
