@@ -653,11 +653,10 @@ fn without_credentials<'b>(body: &'b [u8], hidden: &[String]) -> std::borrow::Co
     }
 }
 
-/// The strings of four or more characters that a request body holds
-/// under a key whose name contains one of `SECRET_WORDS`, at any depth
-/// (a secret of a converted Panorama config goes out as its text),
-/// and every string under a key whose name holds `pass`: a passphrase the
-/// user typed for a key file can be one character long.
+/// The strings of eight or more characters that a request body holds
+/// under a key whose name contains one of `SECRET_WORDS`, at any depth.
+/// A shorter secret (a passphrase the user typed for a key file) is found
+/// by its registry path (`snapshot::secrets_to_hide`).
 fn sent_secrets(v: &Value, under_secret: bool, out: &mut Vec<String>) {
     match v {
         Value::String(s) if under_secret && s.len() >= 8 => out.push(s.clone()),
