@@ -788,7 +788,7 @@ fn audit_a_predefined_catalog_item_in_a_listing_does_not_crash_the_comparison() 
         "regions",
         vec![json!({"name": "r", "folder": "Shared", "address": ["10.0.0.0/8"]})],
     );
-    conv.manifest.converted_from = Some("panorama".to_string());
+    conv.change().manifest.converted_from = Some("panorama".to_string());
     let other = memory_of(
         "other",
         "regions",
@@ -963,7 +963,7 @@ fn rev40v_mut_a_converted_side_without_snippets_says_so_on_either_side() {
         "addresses",
         vec![json!({"name": "a", "folder": "Shared", "fqdn": "a.example"})],
     );
-    conv.manifest.converted_from = Some("panorama".to_string());
+    conv.change().manifest.converted_from = Some("panorama".to_string());
     assert!(conv.manifest.snippets.is_none());
     let line = "? snippets: not in conv, which was converted from a Panorama config \
                     and holds no snippet, not compared\n";
@@ -1712,9 +1712,9 @@ fn snippet_side(
 ) -> Snapshot {
     let mut side = memory_of(shown, "security-rules", Vec::new());
     let mut files = Vec::new();
-    side.manifest.folders.clear();
+    side.change().manifest.folders.clear();
     for (name, rules) in folders {
-        side.manifest.folders.push(FolderEntry {
+        side.change().manifest.folders.push(FolderEntry {
             name: name.to_string(),
             dir: name.to_string(),
             listed_as: None,
@@ -1743,8 +1743,8 @@ fn snippet_side(
             rules,
         ));
     }
-    side.manifest.snippets = Some(data);
-    side.source = Source::Memory(files.into_iter().collect());
+    side.change().manifest.snippets = Some(data);
+    side.change().source = Source::Memory(files.into_iter().collect());
     side
 }
 
@@ -1815,7 +1815,7 @@ fn a_side_from_before_snippet_rules_gets_one_note_and_no_adds_or_deletes() {
         vec![("s-all", Some(vec![snippet_rule("r", "s-all", "allow")]))],
     );
     let mut old = snippet_side("old", shared_rules(), Vec::new());
-    old.manifest.snippets = None;
+    old.change().manifest.snippets = None;
     let note = "? snippet rules: not exported to old (written before snippet rules were \
                     exported), not compared\n\
                     no differences in what was compared; 1 marked `?` not compared\n";
@@ -2057,14 +2057,15 @@ fn the_side_that_lacks_a_snippet_is_the_one_named() {
 }
 
 fn with_post(mut side: Snapshot, folder: &str, rules: Vec<Value>) -> Snapshot {
-    let Source::Memory(files) = &mut side.source else {
+    let Source::Memory(files) = &mut side.change().source else {
         panic!("a side held in memory");
     };
     files.insert(
         (folder.to_string(), "security-rules-post".to_string()),
         rules,
     );
-    side.manifest
+    side.change()
+        .manifest
         .collections
         .push("security-rules-post".to_string());
     side
@@ -2130,7 +2131,7 @@ fn a_rule_named_like_a_marker_of_its_folder_does_not_collide_with_it() {
     );
     // A side without snippet data cannot tell the two apart.
     let mut old = side("old", "allow", true);
-    old.manifest.snippets = None;
+    old.change().manifest.snippets = None;
     let err = compare(&a, &old, &[]).unwrap_err().to_string();
     assert!(
         err.contains("duplicate object Shared/security-rules/s-shared"),
@@ -2142,7 +2143,7 @@ fn a_rule_named_like_a_marker_of_its_folder_does_not_collide_with_it() {
 fn a_marker_pairs_with_the_same_item_of_a_side_without_snippet_data() {
     let a = snippet_side("new", shared_rules(), Vec::new());
     let mut old = snippet_side("old", shared_rules(), Vec::new());
-    old.manifest.snippets = None;
+    old.change().manifest.snippets = None;
     assert_eq!(rendered(&old, &a, &[]), "no differences\n");
 }
 
@@ -2220,8 +2221,8 @@ mod tenant_scope {
         profiles: Option<Vec<Value>>,
     ) -> Snapshot {
         let mut snap = memory(shown, Vec::new());
-        snap.manifest.tenant = tenant;
-        let Source::Memory(files) = &mut snap.source else {
+        snap.change().manifest.tenant = tenant;
+        let Source::Memory(files) = &mut snap.change().source else {
             panic!("memory builds a snapshot in memory")
         };
         for (name, items) in [("topics", topics), ("profiles", profiles)] {
@@ -2508,7 +2509,7 @@ mod tenant_scope {
 
     fn written(name: &str, tenant: Option<Vec<TenantEntry>>) -> Scratch {
         let dir = scratch(name);
-        let mut m = memory("x", Vec::new()).manifest;
+        let mut m = memory("x", Vec::new()).manifest.clone();
         m.tenant = tenant;
         snapshot::write_manifest(&dir, &m).unwrap();
         snapshot::write_collection(&dir.join("Shared"), "tags", &[]).unwrap();
@@ -2973,9 +2974,9 @@ mod other_rulebases {
         let Some(rules) = decryption else {
             return side;
         };
-        let data = side.manifest.snippets.as_mut().unwrap();
+        let data = side.change().manifest.snippets.as_mut().unwrap();
         data.collections = vec!["security-rules".into(), "decryption-rules".into()];
-        let Source::Memory(files) = &mut side.source else {
+        let Source::Memory(files) = &mut side.change().source else {
             panic!("a side in memory");
         };
         let key = (
@@ -3343,7 +3344,7 @@ mod other_shapes {
         assert!(a.listing("Branch", "general-settings").unwrap().is_some());
 
         let mut broken = side("broken", &["Branch"], default_set(), Vec::new());
-        let Source::Memory(files) = &mut broken.source else {
+        let Source::Memory(files) = &mut broken.change().source else {
             panic!("a side in memory");
         };
         files.remove(&("Branch".to_string(), "general-settings".to_string()));
@@ -3491,7 +3492,7 @@ mod other_shapes {
     #[test]
     fn a_stray_file_of_a_bound_collection_is_not_listed() {
         let mut stray = side("stray", &["Branch"], default_set(), Vec::new());
-        let Source::Memory(files) = &mut stray.source else {
+        let Source::Memory(files) = &mut stray.change().source else {
             panic!("a side in memory");
         };
         files.insert(
@@ -3560,7 +3561,7 @@ mod other_shapes {
         let folders = &["Mobile Users"];
         let a = side("a", folders, default_set(), Vec::new());
         let mut b = side("b", folders, default_set(), Vec::new());
-        b.manifest.snippets = Some(snapshot::Snippets {
+        b.change().manifest.snippets = Some(snapshot::Snippets {
             skipped: vec!["s".to_string()],
             ..snapshot::Snippets::default()
         });
@@ -3632,7 +3633,8 @@ mod snippet_selection {
     fn full(shown: &str, held: Vec<(&str, Vec<Value>)>, defined: &[&str]) -> Snapshot {
         let folder_tag = json!({"name": shown, "folder": "Shared"});
         let mut snap = memory(shown, vec![folder_tag]);
-        let Source::Memory(files) = &mut snap.source else {
+        let inputs = snap.change();
+        let Source::Memory(files) = &mut inputs.source else {
             panic!("memory builds a snapshot in memory")
         };
         let mut data = Snippets {
@@ -3646,7 +3648,7 @@ mod snippet_selection {
             });
             files.insert((snapshot::snippet_dir(name), "tags".to_string()), tags);
         }
-        snap.manifest.snippets = Some(data);
+        inputs.manifest.snippets = Some(data);
         let api = &scope::SETUP;
         let dir = snapshot::tenant_dir(api.name);
         let label = json!({"name": shown});
@@ -3654,7 +3656,7 @@ mod snippet_selection {
         let definitions = defined.iter().map(|n| definition(n)).collect();
         files.insert((dir.clone(), "snippets".to_string()), definitions);
         files.insert((dir, "folders".to_string()), Vec::new());
-        snap.manifest.tenant = Some(vec![TenantEntry {
+        inputs.manifest.tenant = Some(vec![TenantEntry {
             api: api.name.to_string(),
             collections: api.collections.iter().map(|c| c.name.to_string()).collect(),
             unavailable: Vec::new(),
@@ -3671,15 +3673,15 @@ mod snippet_selection {
         defined: &[&str],
     ) -> Snapshot {
         let mut snap = full(shown, held, defined);
-        snap.manifest.folders.clear();
-        snap.manifest.snippet_filter = names.iter().map(|n| n.to_string()).collect();
-        let Source::Memory(files) = &mut snap.source else {
+        snap.change().manifest.folders.clear();
+        snap.change().manifest.snippet_filter = names.iter().map(|n| n.to_string()).collect();
+        let Source::Memory(files) = &mut snap.change().source else {
             panic!("memory builds a snapshot in memory")
         };
         files.retain(|(dir, name), _| {
             dir.starts_with("snippets/") || (dir == "tenant/setup" && name == "snippets")
         });
-        snap.manifest.tenant = Some(vec![TenantEntry {
+        snap.change().manifest.tenant = Some(vec![TenantEntry {
             api: scope::SETUP.name.to_string(),
             collections: vec!["snippets".to_string()],
             unavailable: Vec::new(),
@@ -3768,9 +3770,12 @@ mod snippet_selection {
             vec![("mine", vec![tag("x", "mine", "Red")])],
             &["mine"],
         );
-        part.manifest.folders.push(FolderEntry::plain("Shared"));
-        part.manifest.filter = vec!["Shared".to_string()];
-        let Source::Memory(files) = &mut part.source else {
+        part.change()
+            .manifest
+            .folders
+            .push(FolderEntry::plain("Shared"));
+        part.change().manifest.filter = vec!["Shared".to_string()];
+        let Source::Memory(files) = &mut part.change().source else {
             panic!("memory builds a snapshot in memory")
         };
         let folder_tag = json!({"name": "whole", "folder": "Shared"});
@@ -3937,7 +3942,7 @@ mod snippet_selection {
         let a = full("a", held(), &["mine", "other"]);
         // The second side defines neither snippet as the first does.
         let mut b = full("b", held(), &["mine"]);
-        let Source::Memory(files) = &mut b.source else {
+        let Source::Memory(files) = &mut b.change().source else {
             panic!("memory builds a snapshot in memory")
         };
         let changed = json!({"name": "mine", "description": "changed", "enable_prefix": false});
@@ -3966,7 +3971,7 @@ mod snippet_selection {
         let held = || vec![("mine", vec![tag("x", "mine", "Red")])];
         let new = full("new", held(), &["mine"]);
         let mut old = full("old", held(), &["mine"]);
-        old.manifest.tenant = None;
+        old.change().manifest.tenant = None;
         let line = "? tenant setup: not exported to old (written before tenant-level config \
                         was exported, or limited with --folder), not compared";
         for lines in [
@@ -3991,12 +3996,15 @@ mod snippet_selection {
     fn mut30_a_side_whose_folder_was_refused_is_no_snapshot_of_snippets_alone() {
         let held = || vec![("mine", vec![tag("x", "mine", "Red")])];
         let mut refused = limited("tenant:x", &["mine"], held(), &["mine"]);
-        refused.manifest.skipped_folders = vec!["Shared".to_string()];
+        refused.change().manifest.skipped_folders = vec!["Shared".to_string()];
         assert!(!refused.snippets_alone());
         let mut part = limited("part", &["mine"], held(), &["mine"]);
-        part.manifest.folders.push(FolderEntry::plain("Shared"));
-        part.manifest.filter = vec!["Shared".to_string()];
-        let Source::Memory(files) = &mut part.source else {
+        part.change()
+            .manifest
+            .folders
+            .push(FolderEntry::plain("Shared"));
+        part.change().manifest.filter = vec!["Shared".to_string()];
+        let Source::Memory(files) = &mut part.change().source else {
             panic!("memory builds a snapshot in memory")
         };
         let folder_tag = json!({"name": "t", "folder": "Shared"});
@@ -4045,7 +4053,10 @@ mod snippet_selection {
                 vec![("mine", vec![tag("x", "mine", "Red")])],
                 &["mine"],
             );
-            s.manifest.collections.push("remote-networks".to_string());
+            s.change()
+                .manifest
+                .collections
+                .push("remote-networks".to_string());
             s
         };
         let (a, b) = (side("a"), side("b"));
@@ -4093,9 +4104,12 @@ mod snippet_selection {
             vec![("mine", vec![tag("x", "mine", "Red")])],
             &["mine"],
         );
-        part.manifest.folders.push(FolderEntry::plain("Shared"));
-        part.manifest.filter = vec!["Shared".to_string()];
-        let Source::Memory(files) = &mut part.source else {
+        part.change()
+            .manifest
+            .folders
+            .push(FolderEntry::plain("Shared"));
+        part.change().manifest.filter = vec!["Shared".to_string()];
+        let Source::Memory(files) = &mut part.change().source else {
             panic!("memory builds a snapshot in memory")
         };
         let folder_tag = json!({"name": "wanted", "folder": "Shared"});
@@ -4229,9 +4243,9 @@ mod snippet_selection {
     #[test]
     fn rev30_ok_a_folder_the_tenant_lacks_is_reported_without_a_snippet_selection() {
         let mut part = folder_and_snippet("part");
-        part.manifest.snippet_filter.clear();
+        part.change().manifest.snippet_filter.clear();
         let mut tenant = tenant_without_the_folder();
-        tenant.manifest.snippet_filter.clear();
+        tenant.change().manifest.snippet_filter.clear();
         let lines = body(&tenant, &part, &[], &[]);
         assert!(lines.iter().any(|l| l.contains("Shared")), "{lines:#?}");
     }
@@ -4255,8 +4269,9 @@ mod item_20 {
         folders: Vec<Value>,
     ) -> Snapshot {
         let mut snap = memory(shown, Vec::new());
-        snap.manifest.collections = EXPORT_PATHS.iter().map(|c| c.name.to_string()).collect();
-        let Source::Memory(files) = &mut snap.source else {
+        let inputs = snap.change();
+        inputs.manifest.collections = EXPORT_PATHS.iter().map(|c| c.name.to_string()).collect();
+        let Source::Memory(files) = &mut inputs.source else {
             panic!("memory builds a snapshot in memory")
         };
         for c in EXPORT_PATHS.iter().filter(|c| c.name != "tags") {
@@ -4277,14 +4292,14 @@ mod item_20 {
                 files.insert((snapshot::snippet_dir(name), c.to_string()), items);
             }
         }
-        snap.manifest.snippets = Some(data);
+        inputs.manifest.snippets = Some(data);
         if let Some(defined) = defined {
             let api = &scope::SETUP;
             let dir = snapshot::tenant_dir(api.name);
             files.insert((dir.clone(), "labels".to_string()), Vec::new());
             files.insert((dir.clone(), "snippets".to_string()), defined);
             files.insert((dir, "folders".to_string()), folders);
-            snap.manifest.tenant = Some(vec![TenantEntry {
+            inputs.manifest.tenant = Some(vec![TenantEntry {
                 api: api.name.to_string(),
                 collections: api.collections.iter().map(|c| c.name.to_string()).collect(),
                 unavailable: Vec::new(),
@@ -4656,12 +4671,12 @@ mod item_20 {
             Vec::new(),
         );
         let mut old = side("old", Vec::new(), &["tags"], None, Vec::new());
-        old.manifest.snippets = None;
+        old.change().manifest.snippets = None;
         for s in [&new, &old] {
             assert!(s.manifest.may_hold("tags"));
         }
         let narrow = |mut s: Snapshot| {
-            s.manifest.collections = vec!["tags".to_string()];
+            s.change().manifest.collections = vec!["tags".to_string()];
             s
         };
         let (new, old) = (narrow(new), narrow(old));
@@ -5487,8 +5502,8 @@ mod audit {
     #[test]
     fn folder_definitions_that_form_a_loop_are_an_error_naming_no_folder() {
         let mut side = memory("looped", Vec::new());
-        side.tree = None;
-        side.manifest.tenant = Some(vec![snapshot::TenantEntry {
+        side.change().tree = None;
+        side.change().manifest.tenant = Some(vec![snapshot::TenantEntry {
             api: scope::SETUP.name.to_string(),
             collections: vec!["folders".to_string()],
             unavailable: Vec::new(),
@@ -5497,7 +5512,7 @@ mod audit {
             json!({"name": "secret-a", "parent": "secret-b", "type": "container"}),
             json!({"name": "secret-b", "parent": "secret-a", "type": "container"}),
         ];
-        let Source::Memory(files) = &mut side.source else {
+        let Source::Memory(files) = &mut side.change().source else {
             unreachable!("a memory side");
         };
         files.insert(
@@ -5737,7 +5752,7 @@ mod kept_listings {
     /// A side in memory that keeps the stored secret of its one object.
     fn keeping() -> Snapshot {
         let mut side = memory_of("m", "radius-server-profiles", vec![radius()]);
-        side.manifest.secrets_kept = true;
+        side.change().manifest.secrets_kept = true;
         side.secrets_as(true)
     }
 
@@ -5956,7 +5971,7 @@ mod kept_listings {
         // A post rulebase and a collection bound to folders are in no
         // snippet, whatever a manifest says.
         let mut side = fixture("snap_snippet_whole");
-        let data = side.manifest.snippets.as_mut().unwrap();
+        let data = side.change().manifest.snippets.as_mut().unwrap();
         data.collections = vec![
             "security-rules-post".to_string(),
             "remote-networks".to_string(),
@@ -6014,7 +6029,7 @@ mod kept_listings {
             (
                 "with_snippet_rules",
                 Box::new(|mut s| {
-                    s.manifest.snippets = Some(Default::default());
+                    s.change().manifest.snippets = Some(Default::default());
                     s.with_snippet_rules(vec![("x".to_string(), None)])
                 }),
             ),
@@ -6152,14 +6167,14 @@ mod reveff_kept {
         let (api, c) = syslog();
         let user = json!({"name": "u", "folder": "Shared", "password": HASH});
         let mut side = memory_of("m", "local-users", vec![user]);
-        side.manifest.secrets_kept = true;
-        side.manifest.tenant_secrets = true;
-        side.manifest.tenant = Some(vec![snapshot::TenantEntry {
+        side.change().manifest.secrets_kept = true;
+        side.change().manifest.tenant_secrets = true;
+        side.change().manifest.tenant = Some(vec![snapshot::TenantEntry {
             api: api.name.to_string(),
             collections: vec![c.name.to_string()],
             unavailable: Vec::new(),
         }]);
-        let Source::Memory(files) = &mut side.source else {
+        let Source::Memory(files) = &mut side.change().source else {
             panic!("memory builds a snapshot in memory")
         };
         let profile = json!({"destination": {"displayName": "d", "profileToken": TOKEN}});
@@ -6227,7 +6242,7 @@ mod reveff_kept {
         let radius = json!({"name": "r", "folder": "Shared", "protocol": {"PAP": {}},
             "server": [{"name": "s1", "ip_address": "192.0.2.11", "port": 1812, "secret": stored}]});
         let mut side = memory_of("m", "radius-server-profiles", vec![radius]);
-        side.manifest.secrets_kept = true;
+        side.change().manifest.secrets_kept = true;
         let place = "Shared/radius-server-profiles/r/server[s1].secret".to_string();
         let handle = |value: Option<&str>| {
             Arc::new(MissingSecrets {

@@ -3,6 +3,15 @@ use super::*;
 /// One side of a diff: a manifest and the collections it describes.
 pub struct Snapshot {
     pub(super) shown: String,
+    /// What decides how this side hands out a listing, with the listings
+    /// handed out so far (`kept::Kept`).
+    kept: kept::Kept,
+}
+
+/// Everything of a side that decides what it holds and how it hands a
+/// listing out. A `Snapshot` reads these through `Deref` and changes
+/// them only through `Snapshot::change`, which empties what was kept.
+pub struct Inputs {
     pub(super) manifest: Manifest,
     pub(super) source: Source,
     /// The folders `renamed` gave another name, each with the name it had
@@ -60,8 +69,53 @@ pub struct Snapshot {
     /// The directory this side was opened from, also after a rename of
     /// its folders put its files into memory.
     root: Option<PathBuf>,
-    /// The listings this side handed out so far (`Handed`).
-    handed: Handed,
+}
+
+mod kept {
+    use super::{Handed, Inputs};
+
+    /// The inputs of a side next to the listings it handed out from them.
+    /// The fields are private to this module, so the only way to change an
+    /// input is `change`, which starts with an empty store: a listing
+    /// handed out before may look different afterwards.
+    pub(super) struct Kept {
+        inputs: Inputs,
+        handed: Handed,
+    }
+
+    impl Kept {
+        pub(super) fn new(inputs: Inputs) -> Self {
+            Kept {
+                inputs,
+                handed: Handed::default(),
+            }
+        }
+
+        pub(super) fn inputs(&self) -> &Inputs {
+            &self.inputs
+        }
+
+        pub(super) fn handed(&self) -> &Handed {
+            &self.handed
+        }
+
+        pub(super) fn change(&mut self) -> &mut Inputs {
+            self.handed = Handed::default();
+            &mut self.inputs
+        }
+
+        pub(super) fn into_inputs(self) -> Inputs {
+            self.inputs
+        }
+    }
+}
+
+impl std::ops::Deref for Snapshot {
+    type Target = Inputs;
+
+    fn deref(&self) -> &Inputs {
+        self.kept.inputs()
+    }
 }
 
 /// The items of one listing as a side hands them out, shared with the
@@ -71,8 +125,8 @@ pub type SharedItems = std::sync::Arc<Vec<Value>>;
 /// The listings a side read and handed out so far, so that each is read,
 /// parsed, and put into its handed-out form once. What a listing looks
 /// like depends on the settings of the side (whether secrets are hidden,
-/// the file of missing secrets, the manifest), so every method that
-/// changes one of them starts with an empty store (`Snapshot::changed`).
+/// the file of missing secrets, the manifest), so a change of one of them
+/// starts with an empty store (`Snapshot::change`).
 /// A read that fails is not kept: the next read fails again. A lock and
 /// not a `RefCell`, so that a side can be shared between threads as it
 /// could before; the lock is never held while a listing is read.
@@ -237,8 +291,7 @@ impl Snapshot {
         }
         let manifest_keeps = manifest.secrets_kept;
         let tenant_held = manifest.tenant_secrets;
-        Ok(Snapshot {
-            shown,
+        let inputs = Inputs {
             manifest,
             source: Source::Dir(root.to_path_buf()),
             renamed: BTreeMap::new(),
@@ -251,12 +304,25 @@ impl Snapshot {
             send_tenant: false,
             missing: None,
             root: None,
-            handed: Handed::default(),
             filter_children,
             unserved: BTreeSet::new(),
             covered_below: BTreeSet::new(),
             device_scoped: Vec::new(),
-        })
+        };
+        Ok(Snapshot::of(shown, inputs))
+    }
+
+    fn of(shown: String, inputs: Inputs) -> Snapshot {
+        Snapshot {
+            shown,
+            kept: kept::Kept::new(inputs),
+        }
+    }
+
+    /// The inputs of this side, to change them. Nothing this side handed
+    /// out before is kept, because it may look different afterwards.
+    pub(super) fn change(&mut self) -> &mut Inputs {
+        self.kept.change()
     }
 
     /// True when this side holds secrets in their stored form: a snapshot
@@ -270,36 +336,29 @@ impl Snapshot {
     /// sides keep them, so a side with the placeholder is never compared
     /// with a side that holds the secret.
     pub fn secrets_as(mut self, other_keeps: bool) -> Snapshot {
-        self.hide_secrets = !(self.manifest.secrets_kept && other_keeps);
-        self.changed()
+        self.change().hide_secrets = !(self.manifest.secrets_kept && other_keeps);
+        self
     }
 
     /// This side as it is compared with a side whose tenant-level files
     /// hold their secrets (`other_holds`) or do not. An import passes
     /// `false`: it never sends a tenant-level secret.
     pub fn tenant_secrets_as(mut self, other_holds: bool) -> Snapshot {
-        self.hide_tenant = !(self.manifest.tenant_secrets && other_holds);
-        self.changed()
+        self.change().hide_tenant = !(self.manifest.tenant_secrets && other_holds);
+        self
     }
 
     /// This side for an import, whose tenant-level secrets are sent when
     /// this side and the other (`other_holds`) both hold them.
     pub fn tenant_secrets_sent(mut self, other_holds: bool) -> Snapshot {
-        self.send_tenant = self.manifest.tenant_secrets && other_holds;
-        self.changed()
+        self.change().send_tenant = self.manifest.tenant_secrets && other_holds;
+        self
     }
 
     /// This side with the secrets no request can carry handed out as
     /// `missing` says.
     pub fn with_missing_secrets(mut self, missing: std::sync::Arc<MissingSecrets>) -> Snapshot {
-        self.missing = Some(missing);
-        self.changed()
-    }
-
-    /// This side after one of its settings changed: what it handed out
-    /// before may look different now, so nothing of it is kept.
-    fn changed(mut self) -> Snapshot {
-        self.handed = Handed::default();
+        self.change().missing = Some(missing);
         self
     }
 
@@ -308,7 +367,7 @@ impl Snapshot {
     /// collection.
     #[cfg(test)]
     pub(crate) fn reads(&self) -> BTreeMap<(String, String), usize> {
-        let reads = self.handed.reads.lock().unwrap();
+        let reads = self.kept.handed().reads.lock().unwrap();
         reads.clone()
     }
 
@@ -437,10 +496,12 @@ impl Snapshot {
     pub(super) fn covered_by(mut self, other: &Snapshot) -> Result<Snapshot> {
         if self.filter_children {
             if let Some(tree) = other.folder_tree()? {
-                self.covered_below = tree.below(&self.manifest.filter).into_iter().collect();
+                let below = tree.below(&self.manifest.filter).into_iter().collect();
+                self.change().covered_below = below;
             }
         }
-        Ok(self.changed())
+        self.change();
+        Ok(self)
     }
 
     /// The folders of a snapshot that does not cover its whole tenant (an
@@ -548,13 +609,12 @@ impl Snapshot {
                 .collect();
             (api, Recorded::Known(keys))
         });
-        Snapshot {
+        let inputs = Inputs {
             hide_secrets: !pulled.manifest.secrets_kept,
             hide_tenant: !pulled.manifest.tenant_secrets,
             send_tenant: false,
             missing: None,
             root: None,
-            handed: Handed::default(),
             device_scoped: pulled.device_scoped,
             left_out: left_out.collect(),
             tree: Some(pulled.tree),
@@ -564,7 +624,6 @@ impl Snapshot {
             filter_children: false,
             covered_below: BTreeSet::new(),
             unserved: pulled.unserved,
-            shown: printable(shown),
             manifest: pulled.manifest,
             source: Source::Memory(
                 pulled
@@ -573,7 +632,8 @@ impl Snapshot {
                     .map(|(dir, name, items)| ((dir, name.to_string()), items))
                     .collect(),
             ),
-        }
+        };
+        Snapshot::of(printable(shown), inputs)
     }
 
     /// This tenant side with the rule files of snippets it did not read
@@ -587,7 +647,9 @@ impl Snapshot {
         read: Vec<(String, Option<crate::export::RuleFiles>)>,
     ) -> Snapshot {
         let held = self.snippet_collections();
-        let (Source::Memory(files), Some(data)) = (&mut self.source, &mut self.manifest.snippets)
+        let inputs = self.change();
+        let (Source::Memory(files), Some(data)) =
+            (&mut inputs.source, &mut inputs.manifest.snippets)
         else {
             return self;
         };
@@ -609,7 +671,7 @@ impl Snapshot {
             }
             data.exported.push(SnippetEntry { name, dir });
         }
-        self.changed()
+        self
     }
 
     /// Marks folders this side read only for the listings of folders the
@@ -619,10 +681,10 @@ impl Snapshot {
     /// side reads only those, so the others of a snapshot are no part of
     /// it, and no `?` line names them. No names: the side as it is.
     pub fn with_tenant_apis(mut self, names: &[String]) -> Self {
-        if let (false, Some(entries)) = (names.is_empty(), &mut self.manifest.tenant) {
+        if let (false, Some(entries)) = (names.is_empty(), &mut self.change().manifest.tenant) {
             entries.retain(|e| e.api == scope::SETUP.name || names.contains(&e.api));
         }
-        self.changed()
+        self
     }
 
     /// This snapshot limited to the folders `names` and, unless `exact`,
@@ -708,38 +770,35 @@ impl Snapshot {
                 }
             }
         }
-        if let Some(snippets) = &mut self.manifest.snippets {
+        let inputs = self.change();
+        let manifest = &mut inputs.manifest;
+        if let Some(snippets) = &mut manifest.snippets {
             snippets.exported.retain(|e| wanted.contains(&e.name));
             snippets.skipped.retain(|name| wanted.contains(name));
         }
-        self.manifest.folders.retain(|e| kept.contains(&e.name));
-        self.manifest.skipped_folders.retain(|f| kept.contains(f));
-        self.manifest.filter = self
-            .manifest
-            .folders
-            .iter()
-            .map(|e| e.name.clone())
-            .collect();
-        self.manifest.tenant = None;
+        manifest.folders.retain(|e| kept.contains(&e.name));
+        manifest.skipped_folders.retain(|f| kept.contains(f));
+        manifest.filter = manifest.folders.iter().map(|e| e.name.clone()).collect();
+        manifest.tenant = None;
         // An export with `--folder` names no snippet: the snippets follow
         // the folders.
-        self.manifest.snippet_filter = Vec::new();
-        self.left_out.clear();
-        self.filter_children = false;
-        self.covered_below.clear();
-        Ok((self.changed(), exact || tree.is_some()))
+        manifest.snippet_filter = Vec::new();
+        inputs.left_out.clear();
+        inputs.filter_children = false;
+        inputs.covered_below.clear();
+        Ok((self, exact || tree.is_some()))
     }
 
     pub fn with_lookup_only(mut self, folders: BTreeSet<String>) -> Self {
-        self.lookup_only = folders;
-        self.changed()
+        self.change().lookup_only = folders;
+        self
     }
 
     /// Marks a tenant side that `export::pull` read for named folders
     /// (`asked` is false when no folder was named).
     pub fn asked_for_folders(mut self, asked: bool) -> Self {
-        self.asked_folders = asked;
-        self.changed()
+        self.change().asked_folders = asked;
+        self
     }
 
     /// True when `--map-folder` gave a folder of this side the name `name`.
@@ -862,10 +921,12 @@ impl Snapshot {
         if pairs.is_empty() {
             return Ok(self);
         }
-        let mut files = match std::mem::replace(&mut self.source, Source::Memory(BTreeMap::new())) {
+        let inputs = self.change();
+        let mut files = match std::mem::replace(&mut inputs.source, Source::Memory(BTreeMap::new()))
+        {
             Source::Memory(files) => files,
             dir @ Source::Dir(_) => {
-                self.source = dir;
+                inputs.source = dir;
                 return Ok(self);
             }
         };
@@ -887,8 +948,8 @@ impl Snapshot {
                 }
             }
         }
-        self.source = Source::Memory(files);
-        Ok(self.changed())
+        self.change().source = Source::Memory(files);
+        Ok(self)
     }
 
     fn rename_with(self, renames: &[(String, String)], definitions: bool) -> Result<Snapshot> {
@@ -987,7 +1048,9 @@ impl Snapshot {
             }
         }
         let root = self.dir().map(Path::to_path_buf);
-        let mut manifest = self.manifest;
+        let shown = self.shown;
+        let this = self.kept.into_inputs();
+        let mut manifest = this.manifest;
         if let Some(snippets) = &mut manifest.snippets {
             let mut attached: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for (folder, names) in std::mem::take(&mut snippets.attached) {
@@ -1000,7 +1063,7 @@ impl Snapshot {
         let mut renamed = BTreeMap::new();
         for entry in &mut manifest.folders {
             let to = target(&entry.name);
-            let first = self.renamed.get(&entry.name).unwrap_or(&entry.name);
+            let first = this.renamed.get(&entry.name).unwrap_or(&entry.name);
             if *first != to {
                 renamed.insert(to.clone(), first.clone());
             }
@@ -1020,7 +1083,7 @@ impl Snapshot {
             if manifest.folders[..i].iter().any(|e| e.name == entry.name) {
                 bail!(
                     "the renames give two folders of {} the name `{}`",
-                    self.shown,
+                    shown,
                     printable(&entry.name)
                 );
             }
@@ -1030,33 +1093,32 @@ impl Snapshot {
                 "cannot rename a folder of {0} to `{1}`: {0} holds {count} object(s) inherited \
                  from a folder of that name, and they could not be told apart from the renamed \
                  folder's own objects; choose another target folder",
-                self.shown,
+                shown,
                 printable(name)
             );
         }
-        Ok(Snapshot {
-            shown: self.shown,
+        let inputs = Inputs {
             manifest,
             source: Source::Memory(files),
             renamed,
-            asked_folders: self.asked_folders,
-            lookup_only: self.lookup_only,
+            asked_folders: this.asked_folders,
+            lookup_only: this.lookup_only,
             // The tree has the names from before the renames; only `diff`
             // reads it, and it renames nothing. The same holds for the
             // folders covered below a filter.
             tree: None,
-            left_out: self.left_out,
-            hide_secrets: self.hide_secrets,
-            hide_tenant: self.hide_tenant,
-            send_tenant: self.send_tenant,
-            missing: self.missing.clone(),
+            left_out: this.left_out,
+            hide_secrets: this.hide_secrets,
+            hide_tenant: this.hide_tenant,
+            send_tenant: this.send_tenant,
+            missing: this.missing.clone(),
             root,
-            handed: Handed::default(),
-            filter_children: self.filter_children,
+            filter_children: this.filter_children,
             covered_below: BTreeSet::new(),
-            unserved: self.unserved,
-            device_scoped: self.device_scoped,
-        })
+            unserved: this.unserved,
+            device_scoped: this.device_scoped,
+        };
+        Ok(Snapshot::of(shown, inputs))
     }
 
     /// The items of one collection of a folder this side lists, or `None`
@@ -1069,12 +1131,12 @@ impl Snapshot {
 
     /// `items` without a copy: the listing as this side keeps it.
     fn shared_items(&self, entry: &FolderEntry, name: &str) -> Result<Option<SharedItems>> {
-        let store = &self.handed.folders;
+        let store = &self.kept.handed().folders;
         if let Some(kept) = Handed::get(store, &entry.dir, name) {
             return Ok(kept);
         }
         let read = self.read_items(entry, name)?.map(SharedItems::new);
-        Ok(self.handed.keep(store, &entry.dir, name, read))
+        Ok(self.kept.handed().keep(store, &entry.dir, name, read))
     }
 
     /// Reads the items of one collection of a folder and puts them into
@@ -1146,7 +1208,7 @@ impl Snapshot {
     /// `snippet_items` without a copy.
     fn shared_snippet_items(&self, entry: &SnippetEntry, name: &str) -> Result<SharedItems> {
         let dir = snapshot::snippet_dir(&entry.dir);
-        let store = &self.handed.snippets;
+        let store = &self.kept.handed().snippets;
         let found = match Handed::get(store, &dir, name) {
             Some(kept) => kept,
             None => {
@@ -1159,7 +1221,8 @@ impl Snapshot {
                 };
                 let listed = format!("snippet {}", entry.name);
                 let found = found.map(|items| self.handed_out(name, &listed, items));
-                self.handed
+                self.kept
+                    .handed()
                     .keep(store, &dir, name, found.map(SharedItems::new))
             }
         };
@@ -1278,7 +1341,7 @@ impl Snapshot {
             return Ok(Err(TenantHave::Not(NoData::NotExported)));
         }
         let dir = snapshot::tenant_dir(api.name);
-        let store = &self.handed.tenant;
+        let store = &self.kept.handed().tenant;
         if let Some(kept) = Handed::get(store, &dir, c.name) {
             return Ok(Ok(kept));
         }
@@ -1304,7 +1367,7 @@ impl Snapshot {
             false => items,
         };
         let items = SharedItems::new(items);
-        Ok(Ok(self.handed.keep(store, &dir, c.name, items)))
+        Ok(Ok(self.kept.handed().keep(store, &dir, c.name, items)))
     }
 
     /// `tenant_listing` without a copy of the items.
