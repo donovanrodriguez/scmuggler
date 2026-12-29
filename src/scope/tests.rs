@@ -571,6 +571,101 @@ fn every_sdwan_entry_keeps_the_request_fields_of_its_base() {
     }
 }
 
+/// The order of each browser policy is made from the listing of that
+/// policy by `browser::policy_order`. Each of the four entries writes its
+/// own `list` group, so each could take the rest of that group from
+/// another base than `BROWSER_ORDER` and lose the function.
+#[test]
+fn every_browser_policy_order_is_made_from_the_listing_of_its_policy() {
+    let listed = || {
+        vec![
+            json!({"type": "Section", "id": "s1", "name": "first"}),
+            json!({"type": "Rule", "id": "r1", "section": {"id": "s1"}}),
+            json!({"type": "Rule", "id": "base", "isBaseline": true}),
+        ]
+    };
+    let wanted = crate::browser::policy_order(listed()).unwrap();
+    assert_eq!(wanted[0]["positions"].as_array().map(Vec::len), Some(2));
+    for policy in [
+        "sign-in-policy",
+        "security-policy",
+        "access-and-data-policy",
+        "customization-policy",
+    ] {
+        let c = product("browser", &format!("{policy}-order"));
+        let gather = c
+            .list
+            .gather
+            .unwrap_or_else(|| panic!("{policy}: the order is not gathered"));
+        assert_eq!(gather(listed()).unwrap(), wanted, "{policy}");
+        assert_eq!(c.list.reuse, Some(policy), "{policy}");
+    }
+}
+
+/// A registry literal that ends in `..BASE` and holds a group that ends in
+/// `..OTHER.group` loses what `BASE` sets in that group, and neither the
+/// compiler nor a test of another entry says so. In the registry files
+/// every group therefore takes its rest from the base its literal names.
+#[test]
+fn a_group_of_a_registry_literal_takes_its_rest_from_the_base_of_the_literal() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![root.join("sdwan.rs"), root.join("scope/collection.rs")];
+    for entry in std::fs::read_dir(root.join("scope/apis")).unwrap() {
+        files.push(entry.unwrap().path());
+    }
+    files.sort();
+    let is_const = |word: &str| {
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    };
+    let mut checked = 0;
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let shown = file.display();
+        // (indent of the group's own line, base, group, line number)
+        let mut open: Vec<(usize, String, String, usize)> = Vec::new();
+        for (at, line) in text.lines().enumerate() {
+            let code = line.trim();
+            if code.is_empty() || code.starts_with("//") {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if let Some((_, base, group, opened)) = open.iter().find(|o| o.0 > indent) {
+                panic!(
+                    "{shown}:{}: ..{base}.{group} is in a literal without a base",
+                    opened + 1
+                );
+            }
+            let Some(rest) = code.strip_prefix("..") else {
+                continue;
+            };
+            match rest.split_once('.') {
+                Some((base, group)) if is_const(base) => {
+                    assert!(indent >= 4, "{shown}:{}", at + 1);
+                    open.push((indent - 4, base.to_string(), group.to_string(), at));
+                }
+                None if is_const(rest) => {
+                    for (_, base, group, opened) in open.iter().filter(|o| o.0 == indent) {
+                        assert_eq!(
+                            base,
+                            rest,
+                            "{shown}:{}: the group `{group}` of a literal that ends in ..{rest}",
+                            opened + 1
+                        );
+                        checked += 1;
+                    }
+                    open.retain(|o| o.0 != indent);
+                }
+                _ => panic!("{shown}:{}: a base this test cannot read: {code}", at + 1),
+            }
+        }
+        assert!(open.is_empty(), "{shown}: {open:?}");
+    }
+    assert!(checked >= 250, "only {checked} groups were found");
+}
+
 fn product(api: &str, name: &str) -> &'static TenantCollection {
     super::api(api).unwrap().collection(name).unwrap()
 }
