@@ -909,6 +909,10 @@ pub const EXPORT_PATHS: &[Collection] = &[
                 "authentication.certificate.certificate_profile",
                 &["certificate-profiles"],
             ),
+            to(
+                "authentication.certificate.local_certificate.local_certificate_name",
+                &["certificates"],
+            ),
             to("local_address.interface", ANY_INTERFACE),
         ]),
     collection("ipsec-tunnels", "/config/network/v1/ipsec-tunnels").refs(&[

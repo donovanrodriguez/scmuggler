@@ -223,3 +223,71 @@ fn audit_a_per_firewall_variable_override_of_a_stack_gets_a_line() {
         "the per-firewall value of `$gw` is dropped without a line: {lines:?}"
     );
 }
+
+/// Review of the registry reference from an IKE gateway to its local
+/// certificate: the templates of a parent group and of its two child
+/// groups define the same gateway, and the certificate it signs with
+/// differs in one child, so the certificate leaves the parent's folder.
+/// The gateway follows it, as an interface follows its management
+/// profile: no folder holds a gateway whose certificate its line lacks,
+/// every folder that had the certificate keeps a gateway, and the report
+/// says where the gateway went.
+#[test]
+fn revike_a_gateway_never_lands_where_its_line_lacks_the_certificate_it_signs_with() {
+    let t = |name: &str, cn: &str| {
+        format!(
+            "<entry name='{name}'><config><shared><certificate><entry name='vpn-cert'>\
+                 <common-name>{cn}</common-name></entry></certificate></shared><devices>\
+                 <entry name='localhost.localdomain'><network><ike><gateway>\
+                 <entry name='GW'><authentication><certificate><local-certificate>\
+                 <name>vpn-cert</name></local-certificate></certificate></authentication>\
+                 <peer-address><ip>203.0.113.9</ip></peer-address></entry></gateway></ike>\
+                 </network></entry></devices></config></entry>"
+        )
+    };
+    let root = config(
+        "<entry name='DG-P'><reference-templates><member>T-P</member>\
+             </reference-templates></entry><entry name='DG-A'><reference-templates>\
+             <member>T-A</member></reference-templates></entry><entry name='DG-B'>\
+             <reference-templates><member>T-B</member></reference-templates></entry>",
+        &format!("{}{}{}", t("T-P", "one"), t("T-A", "one"), t("T-B", "two")),
+        "",
+        "<entry name='DG-P'/><entry name='DG-A'><parent-dg>DG-P</parent-dg></entry>\
+             <entry name='DG-B'><parent-dg>DG-P</parent-dg></entry>",
+    );
+    let c = convert(&root, &opts()).unwrap();
+    let mut with_gateway = Vec::new();
+    let mut problems = Vec::new();
+    for (dir, _, list) in c.files.iter().filter(|(_, n, _)| *n == "ike-gateways") {
+        let certs = items(&c, dir, "certificates");
+        for gw in list {
+            with_gateway.push(dir.clone());
+            let wants = gw["authentication"]["certificate"]["local_certificate"]
+                ["local_certificate_name"]
+                .as_str()
+                .expect("the gateway names its certificate at the registry path");
+            if !certs.iter().any(|p| p["name"].as_str() == Some(wants)) {
+                problems.push(format!(
+                    "folder {dir}: the gateway names certificate {wants}, which the folder \
+                         does not list"
+                ));
+            }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "{problems:?}\n{}",
+        c.report.render(true)
+    );
+    with_gateway.sort();
+    with_gateway.dedup();
+    let mut with_cert: Vec<String> = c
+        .files
+        .iter()
+        .filter(|(_, n, list)| *n == "certificates" && !list.is_empty())
+        .map(|(d, _, _)| d.clone())
+        .collect();
+    with_cert.sort();
+    assert_eq!(with_gateway, with_cert, "{}", c.report.render(true));
+    assert!(!with_gateway.is_empty());
+}

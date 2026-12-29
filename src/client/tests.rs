@@ -2325,6 +2325,11 @@ fn the_reference_fields_of_the_registry_are_exactly_these() {
             "authentication.certificate.certificate_profile",
             &["certificate-profiles"],
         ),
+        (
+            "ike-gateways",
+            "authentication.certificate.local_certificate.local_certificate_name",
+            &["certificates"],
+        ),
         ("ike-gateways", "local_address.interface", any_interface),
         (
             "ipsec-tunnels",

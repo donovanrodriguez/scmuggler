@@ -10582,6 +10582,65 @@ mod held_back {
     /// What uses a certificate with its key is left out while the
     /// tenant will hold that certificate without one.
     #[test]
+    fn an_ike_gateway_that_signs_with_a_keyless_certificate_is_held_back() {
+        let cert = |key: Option<Value>| {
+            let mut c = json!({
+                "id": "00000000-0000-4000-8000-000000000970",
+                "name": "site", "folder": F,
+                "public_key": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            });
+            if let Some(key) = key {
+                c.as_object_mut()
+                    .unwrap()
+                    .insert("private_key".to_string(), key);
+            }
+            c
+        };
+        let gateway = json!({
+            "id": "00000000-0000-4000-8000-000000000971",
+            "name": "gw", "folder": F,
+            "authentication": {"certificate": {
+                "local_certificate": {"local_certificate_name": "site"},
+            }},
+        });
+        let field = "authentication.certificate.local_certificate.local_certificate_name";
+        let held = |plan: &Plan| {
+            plan.notes.iter().any(|n| {
+                n.starts_with(&format!(
+                    "Branch/ike-gateways/gw: its `{field}` names `site`, which"
+                )) && n.contains("without its private key")
+                    && n.ends_with("so this create is not planned either")
+            })
+        };
+        let wanted = || {
+            let mut wanted = tenant();
+            wanted.push((F, "certificates", vec![cert(None)]));
+            wanted.push((F, "ike-gateways", vec![gateway.clone()]));
+            wanted
+        };
+        let with = |certs: Vec<Value>| {
+            let mut tenant = tenant();
+            tenant.push((F, "certificates", certs));
+            tenant.push((F, "ike-gateways", Vec::new()));
+            tenant
+        };
+        // The tenant holds the certificate, and the read says it has no key.
+        let plan = planned(
+            &live(&["All", F], with(vec![cert(Some(Value::Null))])),
+            &snap(&["All", F], wanted()),
+        );
+        assert!(brief(&plan).is_empty(), "{:?}", brief(&plan));
+        assert!(held(&plan), "{:?}", plan.notes);
+        // Nothing says that it lacks a key: the gateway is created.
+        let plan = planned(
+            &live(&["All", F], with(vec![cert(None)])),
+            &snap(&["All", F], wanted()),
+        );
+        assert_eq!(brief(&plan), ["create Branch/ike-gateways/gw"]);
+        assert!(!held(&plan), "{:?}", plan.notes);
+    }
+
+    #[test]
     fn what_needs_the_key_of_a_certificate_without_one_is_held_back() {
         let cert = |key: Option<Value>| {
             let mut c = json!({
@@ -32726,5 +32785,312 @@ mod revplan2 {
             .map(|(name, (text, _))| text.contains(name))
             .collect();
         assert_eq!(names, [true; 4], "{notes:#?}");
+    }
+}
+
+/// Review of the registry reference from an IKE gateway to its local
+/// certificate: what the planner does with it besides the key check.
+mod revike {
+    use super::*;
+
+    const FIELD: &str = "authentication.certificate.local_certificate.local_certificate_name";
+    const FOLDERS: [&str; 2] = ["All", "Branch"];
+
+    fn cert(key: Option<Value>) -> Value {
+        cert_named(70, "site", key)
+    }
+
+    fn cert_named(n: u32, name: &str, key: Option<Value>) -> Value {
+        let mut c = json!({
+            "id": (id(n)), "name": name, "folder": "Branch",
+            "public_key": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        });
+        if let Some(key) = key {
+            c.as_object_mut()
+                .unwrap()
+                .insert("private_key".to_string(), key);
+        }
+        c
+    }
+
+    fn gateway() -> Value {
+        gateway_with("site", false)
+    }
+
+    fn gateway_with(certificate: &str, pre_shared_key: bool) -> Value {
+        let mut authentication = json!({"certificate": {
+            "local_certificate": {"local_certificate_name": certificate},
+        }});
+        if pre_shared_key {
+            authentication.as_object_mut().unwrap().insert(
+                "pre_shared_key".to_string(),
+                json!({"key": "<secret not exported>"}),
+            );
+        }
+        json!({
+            "id": (id(71)), "name": "gw", "folder": "Branch",
+            "authentication": authentication,
+        })
+    }
+
+    fn about_gateway(plan: &Plan) -> Vec<&String> {
+        plan.notes
+            .iter()
+            .filter(|n| n.starts_with("Branch/ike-gateways/gw"))
+            .collect()
+    }
+
+    /// The root cause of the change: the key check runs for registry
+    /// references alone, so every field of `KEY_USERS` must be one, to a
+    /// collection that carries keys.
+    #[test]
+    fn revike_every_field_that_needs_a_key_is_a_registry_reference_to_a_keyed_collection() {
+        for (collection, field) in client::KEY_USERS {
+            let c = client::collection_named(collection)
+                .unwrap_or_else(|| panic!("{collection} is no collection"))
+                .1;
+            let reference = c
+                .refs
+                .iter()
+                .find(|r| r.field == *field)
+                .unwrap_or_else(|| panic!("{collection}: `{field}` is no registry reference"));
+            assert!(
+                reference.to.iter().any(|t| client::collection_named(t)
+                    .unwrap()
+                    .1
+                    .secret
+                    .keyed
+                    .is_some()),
+                "{collection}: `{field}` names no keyed collection"
+            );
+        }
+    }
+
+    /// A key the user gave from a file in this run lifts the hold-back in
+    /// the same run.
+    #[test]
+    fn revike_a_key_from_a_file_lets_the_gateway_be_created_in_the_same_run() {
+        let tenant: Files = vec![
+            ("Branch", "certificates", Vec::new()),
+            ("Branch", "ike-gateways", Vec::new()),
+        ];
+        let wanted = || -> Files {
+            vec![
+                ("Branch", "certificates", vec![cert(None)]),
+                ("Branch", "ike-gateways", vec![gateway()]),
+            ]
+        };
+        // Without a key the plan creates the certificate and no gateway.
+        let plan = planned(&live(&FOLDERS, tenant.clone()), &snap(&FOLDERS, wanted()));
+        assert_eq!(brief(&plan), ["create Branch/certificates/site"]);
+        let notes = about_gateway(&plan);
+        assert_eq!(notes.len(), 1, "{:#?}", plan.notes);
+        assert!(notes[0].contains("without its private key"), "{notes:#?}");
+        let given = std::sync::Arc::new(diff::MissingSecrets {
+            records: true,
+            ..Default::default()
+        });
+        given.key_from_file("Branch", "site");
+        let with_key = snap(&FOLDERS, wanted()).with_missing_secrets(given);
+        let plan = planned(&live(&FOLDERS, tenant), &with_key);
+        assert_eq!(
+            brief(&plan),
+            [
+                "create Branch/certificates/site",
+                "create Branch/ike-gateways/gw",
+            ]
+        );
+        assert!(about_gateway(&plan).is_empty(), "{:#?}", plan.notes);
+    }
+
+    /// The key prompt and the key check agree on the field: the gateway's
+    /// certificate is one the prompt asks for.
+    #[test]
+    fn revike_the_key_prompt_asks_for_the_certificate_of_a_gateway() {
+        let wanted: Files = vec![
+            ("Branch", "certificates", vec![cert(None)]),
+            ("Branch", "ike-gateways", vec![gateway()]),
+        ];
+        let used = names_used_with_key(&snap(&FOLDERS, wanted)).unwrap();
+        assert!(used.contains("site"), "{used:?}");
+    }
+
+    /// A certificate that a gateway of the tenant still names is not
+    /// deleted, and one whose gateway goes too is deleted after it.
+    #[test]
+    fn revike_a_certificate_that_a_remaining_gateway_names_is_not_deleted() {
+        let tenant = || -> Files {
+            vec![
+                ("Branch", "certificates", vec![cert(None)]),
+                ("Branch", "ike-gateways", vec![gateway()]),
+            ]
+        };
+        let stays: Files = vec![
+            ("Branch", "certificates", Vec::new()),
+            ("Branch", "ike-gateways", vec![gateway()]),
+        ];
+        let why = refused(&live(&FOLDERS, tenant()), &snap(&FOLDERS, stays));
+        assert!(
+            why.contains("Branch/certificates/site") && why.contains("Branch/ike-gateways/gw"),
+            "{why}"
+        );
+        let both_go: Files = vec![
+            ("Branch", "certificates", Vec::new()),
+            ("Branch", "ike-gateways", Vec::new()),
+        ];
+        let plan = planned(&live(&FOLDERS, tenant()), &snap(&FOLDERS, both_go));
+        assert_eq!(
+            brief(&plan),
+            [
+                "delete Branch/ike-gateways/gw",
+                "delete Branch/certificates/site",
+            ]
+        );
+    }
+
+    /// A certificate name that neither side lists cannot be told from a
+    /// built-in word: the gateway stays planned, without a note.
+    #[test]
+    fn revike_a_gateway_that_names_a_certificate_nobody_lists_is_still_created() {
+        let tenant: Files = vec![
+            ("Branch", "certificates", Vec::new()),
+            ("Branch", "ike-gateways", Vec::new()),
+        ];
+        let wanted: Files = vec![
+            ("Branch", "certificates", Vec::new()),
+            ("Branch", "ike-gateways", vec![gateway()]),
+        ];
+        let plan = planned(&live(&FOLDERS, tenant), &snap(&FOLDERS, wanted));
+        assert_eq!(brief(&plan), ["create Branch/ike-gateways/gw"]);
+        assert!(about_gateway(&plan).is_empty(), "{:#?}", plan.notes);
+    }
+
+    /// A certificate the plan cannot create (no PEM text) takes the
+    /// gateway that names it along, with the reason.
+    #[test]
+    fn revike_a_gateway_whose_certificate_is_not_created_is_held_back_with_the_reason() {
+        let tenant: Files = vec![
+            ("Branch", "certificates", Vec::new()),
+            ("Branch", "ike-gateways", Vec::new()),
+        ];
+        let mut broken = cert(None);
+        broken
+            .as_object_mut()
+            .unwrap()
+            .insert("public_key".to_string(), json!("no certificate"));
+        let wanted: Files = vec![
+            ("Branch", "certificates", vec![broken]),
+            ("Branch", "ike-gateways", vec![gateway()]),
+        ];
+        let plan = planned(&live(&FOLDERS, tenant), &snap(&FOLDERS, wanted));
+        assert!(brief(&plan).is_empty(), "{:?}", brief(&plan));
+        let notes = about_gateway(&plan);
+        assert_eq!(notes.len(), 1, "{:#?}", plan.notes);
+        assert!(
+            notes[0].contains(&format!("its `{FIELD}` names `site`"))
+                && notes[0].ends_with("so this create is not planned either"),
+            "{notes:#?}"
+        );
+    }
+
+    /// A gateway with a pre-shared key that cannot be sent and a keyless
+    /// certificate gets the note about its secret and no second note.
+    #[test]
+    fn revike_a_gateway_with_an_unsendable_key_and_a_keyless_certificate_gets_one_note() {
+        let tenant: Files = vec![
+            ("Branch", "certificates", vec![cert(Some(Value::Null))]),
+            ("Branch", "ike-gateways", Vec::new()),
+        ];
+        let gw = gateway_with("site", true);
+        let wanted: Files = vec![
+            ("Branch", "certificates", vec![cert(None)]),
+            ("Branch", "ike-gateways", vec![gw]),
+        ];
+        let plan = planned(&live(&FOLDERS, tenant), &snap(&FOLDERS, wanted));
+        assert!(brief(&plan).is_empty(), "{:?}", brief(&plan));
+        let notes = about_gateway(&plan);
+        assert_eq!(notes.len(), 1, "{:#?}", plan.notes);
+        assert!(notes[0].contains("secret"), "{notes:#?}");
+        assert!(!notes[0].contains("private key"), "{notes:#?}");
+    }
+
+    /// An update of a gateway the tenant has is held back like a create
+    /// when it turns to a certificate without its key, and the tenant's
+    /// gateway stays as it is.
+    #[test]
+    fn revike_an_update_that_turns_to_a_keyless_certificate_is_held_back() {
+        let theirs = gateway_with("other", false);
+        let key =
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n";
+        let other = cert_named(72, "other", Some(json!(key)));
+        let tenant: Files = vec![
+            (
+                "Branch",
+                "certificates",
+                vec![cert(Some(Value::Null)), other.clone()],
+            ),
+            ("Branch", "ike-gateways", vec![theirs]),
+        ];
+        let wanted: Files = vec![
+            ("Branch", "certificates", vec![cert(None), other]),
+            ("Branch", "ike-gateways", vec![gateway()]),
+        ];
+        let plan = planned(&live(&FOLDERS, tenant), &snap(&FOLDERS, wanted));
+        assert!(brief(&plan).is_empty(), "{:?}", brief(&plan));
+        let notes = about_gateway(&plan);
+        assert_eq!(notes.len(), 1, "{:#?}", plan.notes);
+        assert!(
+            notes[0].contains("without its private key")
+                && notes[0].ends_with("so this update is not planned either"),
+            "{notes:#?}"
+        );
+    }
+
+    /// An update of a gateway that already signs with a certificate the
+    /// read marks keyless is held back like every other use of such a
+    /// certificate. Whether the API takes that update was never seen, and
+    /// nothing is written this way.
+    #[test]
+    fn revike_an_update_that_keeps_a_keyless_certificate_is_held_back() {
+        let peer = |ip: &str| {
+            let mut gw = gateway();
+            gw.as_object_mut()
+                .unwrap()
+                .insert("peer_address".to_string(), json!({"ip": ip}));
+            gw
+        };
+        let tenant: Files = vec![
+            ("Branch", "certificates", vec![cert(Some(Value::Null))]),
+            ("Branch", "ike-gateways", vec![peer("203.0.113.1")]),
+        ];
+        let wanted: Files = vec![
+            ("Branch", "certificates", vec![cert(None)]),
+            ("Branch", "ike-gateways", vec![peer("203.0.113.2")]),
+        ];
+        let plan = planned(&live(&FOLDERS, tenant), &snap(&FOLDERS, wanted));
+        assert!(brief(&plan).is_empty(), "{:#?}", brief(&plan));
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.contains("so this update is not planned either")),
+            "{:#?}",
+            plan.notes
+        );
+    }
+
+    /// The price of the reference: an import of a snapshot that holds
+    /// certificates reads the tenant's IKE gateways for the delete check.
+    #[test]
+    fn revike_an_import_of_certificates_reads_the_gateways_that_can_name_them() {
+        let read: Vec<&str> = collections_to_read(&["certificates"], None)
+            .iter()
+            .map(|c| c.name)
+            .collect();
+        assert!(read.contains(&"ike-gateways"), "{read:?}");
+        let read: Vec<&str> = collections_to_read(&["certificate-profiles"], None)
+            .iter()
+            .map(|c| c.name)
+            .collect();
+        assert!(read.contains(&"ike-gateways"), "{read:?}");
     }
 }
