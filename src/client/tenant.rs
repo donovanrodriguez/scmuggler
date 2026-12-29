@@ -147,9 +147,6 @@ impl ScmClient {
         if self.workers.is_none() || parents.len() < 2 {
             return Ok(Vec::new());
         }
-        if api.region_header.is_some() || !c.list.headers.is_empty() {
-            return Ok(Vec::new());
-        }
         let size = self.tenant_page_size.unwrap_or(api.page_size).to_string();
         let mut query = c.list.query.to_vec();
         match c.paging.unwrap_or(api.paging) {
@@ -164,16 +161,10 @@ impl ScmClient {
         let mut urls = Vec::new();
         for (id, _) in parents {
             let path = placed(api, c, c.list_path, Some(id))?;
-            if let Some((name, _)) = session_of(api.base_url, &path) {
-                let token = self.auth.token(self.transport.as_ref())?;
-                if self.sessions.get(name) != Some(&token) {
-                    return Ok(Vec::new());
-                }
+            if !self.may_go_ahead(Some((api, c)), api.base_url, &path)? {
+                return Ok(Vec::new());
             }
-            urls.push(match query.is_empty() {
-                true => format!("{}{path}", api.base_url),
-                false => format!("{}{path}?{}", api.base_url, http::encode_pairs(&query)),
-            });
+            urls.push(request_url(api.base_url, &path, &query));
         }
         self.keep_ahead(urls)
     }

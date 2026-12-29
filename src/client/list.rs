@@ -132,6 +132,18 @@ impl ScmClient {
         Ok(wanted)
     }
 
+    /// `keep_ahead` for the pages of one listing: at most `AHEAD_AT_ONCE`
+    /// of `urls`, from the first one on, are asked for, so the answers
+    /// that wait in memory are bounded. The caller asks again when it
+    /// reaches a page that is not kept.
+    pub(super) fn prefetch_more(
+        &mut self,
+        mut urls: Vec<String>,
+    ) -> Result<Vec<String>, ClientError> {
+        urls.truncate(AHEAD_AT_ONCE);
+        self.keep_ahead(urls)
+    }
+
     /// Drops the kept answers of `urls` that nothing took, so that what a
     /// listing fetched ahead and did not need does not stay for the run.
     pub(super) fn forget_ahead(&mut self, urls: &[String]) {
@@ -417,12 +429,69 @@ impl ScmClient {
     /// `list_paged_in` from the offset `start` on: the items the listing
     /// holds from there to its end. A listing whose total is below `start`,
     /// or that gives no total, is a pagination error when `start` is not 0.
-    fn list_paged_from(
+    ///
+    /// Once a page gave the total, the pages after a full page are fetched
+    /// ahead on the worker threads (`pages_ahead`), and each goes through
+    /// the checks here when its turn comes. A listing that reads every
+    /// page asks for the same URLs as one that is read in order. One that
+    /// fails or ends before its total (a paging error, an empty or short
+    /// page) may have asked for up to `AHEAD_AT_ONCE - 1` later pages that
+    /// it never reads; their answers are dropped when the listing returns.
+    pub(super) fn list_paged_from(
         &mut self,
         path: &str,
         base: &[(&str, &str)],
         absent: &dyn Fn(u16) -> bool,
         start: usize,
+    ) -> Result<Vec<Value>, ClientError> {
+        let mut ahead = Vec::new();
+        let listed = self.list_paged_ahead(path, base, absent, start, &mut ahead);
+        self.forget_ahead(&ahead);
+        listed
+    }
+
+    /// Fetches ahead the page at `offset` and the pages after it, when the
+    /// page at `offset` is not kept: at most `AHEAD_AT_ONCE` pages, at most
+    /// `left` (the pages the listing may still read), and none at or past
+    /// `total`. The URLs it asked for go into `ahead`.
+    fn pages_ahead(
+        &mut self,
+        path: &str,
+        base: &[(&str, &str)],
+        (offset, total, left): (usize, u64, usize),
+        ahead: &mut Vec<String>,
+    ) -> Result<(), ClientError> {
+        if self.workers.is_none() {
+            return Ok(());
+        }
+        let limit = self.page_size.to_string();
+        let url_at = |offset: usize| {
+            let off = offset.to_string();
+            request_url(BASE_URL, path, &paged_pairs(base, &limit, &off))
+        };
+        if self.prefetched.contains_key(&url_at(offset)) {
+            return Ok(());
+        }
+        let urls: Vec<String> = (0..left.min(AHEAD_AT_ONCE))
+            .map(|k| offset.saturating_add(k.saturating_mul(self.page_size)))
+            .take_while(|at| (*at as u64) < total)
+            .map(url_at)
+            .collect();
+        if urls.len() < 2 || !self.may_go_ahead(None, BASE_URL, path)? {
+            return Ok(());
+        }
+        ahead.extend(self.prefetch_more(urls)?);
+        Ok(())
+    }
+
+    /// The loop of `list_paged_from`, which drops what is left of `ahead`.
+    fn list_paged_ahead(
+        &mut self,
+        path: &str,
+        base: &[(&str, &str)],
+        absent: &dyn Fn(u16) -> bool,
+        start: usize,
+        ahead: &mut Vec<String>,
     ) -> Result<Vec<Value>, ClientError> {
         let fail = |msg: String| ClientError::Pagination {
             path: path.to_string(),
@@ -432,12 +501,18 @@ impl ScmClient {
         let mut prev: Vec<Value> = Vec::new();
         let mut first_total: Option<u64> = None;
         let mut seen_ids = std::collections::HashSet::new();
-        for _ in 0..self.max_pages {
+        // Whether the page before held as many items as were asked for:
+        // only then is it known where the next pages start.
+        let mut full = false;
+        for turn in 0..self.max_pages {
             let offset = start.saturating_add(items.len());
+            if let (true, Some(total)) = (full, first_total) {
+                let left = self.max_pages - turn;
+                self.pages_ahead(path, base, (offset, total, left), ahead)?;
+            }
             let limit = self.page_size.to_string();
             let off = offset.to_string();
-            let mut query = base.to_vec();
-            query.extend([("limit", limit.as_str()), ("offset", off.as_str())]);
+            let query = paged_pairs(base, &limit, &off);
             let mut body = match self.get_json(path, &query) {
                 Err(ClientError::Status { status, body, .. }) if offset == 0 && absent(status) => {
                     return Err(ClientError::TenantApiUnavailable {
@@ -547,6 +622,7 @@ impl ScmClient {
             if done {
                 return Ok(items);
             }
+            full = got == self.page_size;
             prev = page;
         }
         Err(fail(format!(
@@ -582,6 +658,22 @@ impl ScmClient {
             })
             .collect())
     }
+}
+
+/// How many answers `ScmClient::prefetch_more` fetches ahead in one call.
+pub(super) const AHEAD_AT_ONCE: usize = 16;
+
+/// The query of one page of a listing with `limit` and `offset`: `base`
+/// and the two paging parameters. The listing and the pages it fetches
+/// ahead both build their query here, so their URLs are the same.
+pub(super) fn paged_pairs<'a>(
+    base: &[(&'a str, &'a str)],
+    limit: &'a str,
+    offset: &'a str,
+) -> Vec<(&'a str, &'a str)> {
+    let mut query = base.to_vec();
+    query.extend([("limit", limit), ("offset", offset)]);
+    query
 }
 
 /// Sends a GET with `token` for each URL on up to `jobs` threads, each with

@@ -17,6 +17,31 @@ impl ScmClient {
         Ok(headers)
     }
 
+    /// Whether a GET of `path` on `base` may be sent ahead by a worker,
+    /// which sends `Authorization` and no other header: not a request of
+    /// an API that takes the tenant's region in a header, not one of a
+    /// collection with headers of its own (`of` names the API and the
+    /// collection of a tenant-level request), and not one of an API with
+    /// a session call before that call was made with the present token,
+    /// because the session call must come first.
+    pub(super) fn may_go_ahead(
+        &mut self,
+        of: Option<(&TenantApi, &TenantCollection)>,
+        base: &str,
+        path: &str,
+    ) -> Result<bool, ClientError> {
+        if of.is_some_and(|(api, c)| api.region_header.is_some() || !c.list.headers.is_empty()) {
+            return Ok(false);
+        }
+        if let Some((name, _)) = session_of(base, path) {
+            let token = self.auth.token(self.transport.as_ref())?;
+            if self.sessions.get(name) != Some(&token) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The headers every request of `api` carries. An API that needs the
     /// tenant's region is not asked without one.
     pub(super) fn api_headers(
@@ -134,11 +159,7 @@ impl ScmClient {
         body: Option<&Value>,
         headers: &[(&str, String)],
     ) -> Result<Response, ClientError> {
-        let url = if query.is_empty() {
-            format!("{base}{path}")
-        } else {
-            format!("{base}{path}?{}", http::encode_pairs(query))
-        };
+        let url = request_url(base, path, query);
         if (method == Method::Get || self.reading) && self.interrupt.requested() {
             return Err(ClientError::Interrupted {
                 method,
@@ -292,6 +313,16 @@ impl ScmClient {
                 }
             }
         }
+    }
+}
+
+/// The URL of a request: every request the client sends gets its URL
+/// here, and so does every URL that is fetched ahead for one, because a
+/// kept answer is found by its URL.
+pub(super) fn request_url(base: &str, path: &str, query: &[(&str, &str)]) -> String {
+    match query.is_empty() {
+        true => format!("{base}{path}"),
+        false => format!("{base}{path}?{}", http::encode_pairs(query)),
     }
 }
 
