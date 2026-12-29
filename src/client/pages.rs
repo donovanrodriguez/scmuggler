@@ -484,3 +484,276 @@ mod config_pages {
         assert_eq!(t.all_requests().len(), 2);
     }
 }
+
+mod spring_pages {
+    use super::*;
+    use crate::scope::DLP;
+
+    const PATTERNS: &str = "https://api.dlp.paloaltonetworks.com/v2/api/data-patterns";
+
+    fn patterns() -> &'static TenantCollection {
+        DLP.collection("data-patterns").unwrap()
+    }
+
+    /// Page `number` of a listing of `total` items in pages of two, with
+    /// `count` items, and the page size the server says when `echo`.
+    fn page(number: usize, count: usize, total: usize, echo: Option<usize>) -> String {
+        let items: Vec<Value> = (2 * number..2 * number + count)
+            .map(|i| json!({"id": (format!("{i}")), "name": (format!("n{i}")), "type": "custom"}))
+            .collect();
+        let mut body = json!({"content": items, "number": number, "total_elements": total});
+        if let (Some(size), Some(fields)) = (echo, body.as_object_mut()) {
+            fields.insert("size".to_string(), Value::from(size as u64));
+        }
+        body.to_string()
+    }
+
+    fn url_at(page: usize, size: usize) -> String {
+        format!("{PATTERNS}?page={page}&size={size}&sort=id%2Casc")
+    }
+
+    fn dlp_client(t: &FakeTransport, size: usize) -> ScmClient {
+        t.respond(200, &token_body("tok-1", 900));
+        let mut c = client(t, 200);
+        c.tenant_page_size = Some(size);
+        c
+    }
+
+    /// Reads the patterns whose pages, in order, are `pages`: in order,
+    /// or with the first page in order and the later ones from workers.
+    fn read(pages: &[(u16, String)], workers: bool) -> (String, Vec<String>, Vec<String>) {
+        let t = FakeTransport::default();
+        let (mut c, by_url) = match workers {
+            true => with_workers(dlp_client(&t, 2), 3),
+            false => (dlp_client(&t, 2), ByUrl::default()),
+        };
+        for (k, (status, body)) in pages.iter().enumerate() {
+            match workers && k > 0 {
+                true => by_url.answer(&url_at(k, 2), *status, body),
+                false => {
+                    t.respond_api("dlp", *status, body);
+                }
+            }
+        }
+        let listed = c.list_tenant(&DLP, patterns());
+        assert!(c.prefetched.is_empty(), "left behind: {:?}", kept(&c));
+        let main = t
+            .api_requests("dlp")
+            .iter()
+            .map(|r| r.url.clone())
+            .collect();
+        assert!(by_url.other_headers.lock().unwrap().is_empty());
+        (format!("{listed:?}"), main, by_url.seen())
+    }
+
+    fn ok(pages: &[String]) -> Vec<(u16, String)> {
+        pages.iter().map(|p| (200, p.clone())).collect()
+    }
+
+    /// The later Spring pages come from workers under the URL the loop
+    /// asks for, so the main transport sends the first page alone, and
+    /// the listing and the set of requests are the ones of a listing
+    /// that is read in order.
+    #[test]
+    fn later_spring_pages_are_fetched_ahead_under_the_url_the_listing_asks_for() {
+        for echo in [None, Some(2)] {
+            let pages = ok(&[
+                page(0, 2, 7, echo),
+                page(1, 2, 7, echo),
+                page(2, 2, 7, echo),
+                page(3, 1, 7, echo),
+            ]);
+            let (plain, in_order, none) = read(&pages, false);
+            assert!(none.is_empty());
+            let all: Vec<String> = (0..4).map(|k| url_at(k, 2)).collect();
+            assert_eq!(in_order, all);
+            let (ahead, main, workers) = read(&pages, true);
+            assert_eq!(ahead, plain);
+            assert!(ahead.starts_with("Ok(") && ahead.contains("n6"), "{ahead}");
+            assert_eq!(main, all[..1]);
+            assert_eq!(workers, all[1..]);
+        }
+    }
+
+    /// The server pages by a smaller size than was asked for and says so:
+    /// the pages that follow are counted by that size.
+    #[test]
+    fn the_pages_are_counted_by_the_size_the_server_says() {
+        let t = FakeTransport::default();
+        let (mut c, by_url) = with_workers(dlp_client(&t, 50), 2);
+        t.respond_api("dlp", 200, &page(0, 2, 5, Some(2)));
+        by_url.answer(&url_at(1, 50), 200, &page(1, 2, 5, Some(2)));
+        by_url.answer(&url_at(2, 50), 200, &page(2, 1, 5, Some(2)));
+        assert_eq!(c.list_tenant(&DLP, patterns()).unwrap().len(), 5);
+        assert_eq!(by_url.seen(), [url_at(1, 50), url_at(2, 50)]);
+        assert_eq!(t.api_requests("dlp").len(), 1);
+    }
+
+    /// A first page that holds fewer items than a page should does not
+    /// say where the next pages start: nothing is sent ahead.
+    #[test]
+    fn nothing_is_fetched_ahead_after_a_spring_page_that_is_not_full() {
+        let t = FakeTransport::default();
+        let (mut c, by_url) = with_workers(dlp_client(&t, 3), 2);
+        t.respond_api("dlp", 200, &page(0, 2, 6, None));
+        t.respond_api("dlp", 200, &page(1, 2, 6, None));
+        t.respond_api("dlp", 200, &page(2, 2, 6, None));
+        assert_eq!(c.list_tenant(&DLP, patterns()).unwrap().len(), 6);
+        assert!(by_url.seen().is_empty());
+    }
+
+    #[test]
+    fn each_spring_error_is_the_same_for_a_page_that_was_fetched_ahead() {
+        let good = |k: usize| page(k, 2, 9, Some(2));
+        let cases: Vec<(&str, Vec<(u16, String)>)> = vec![
+            (
+                "total_elements changed from 9 to 8",
+                ok(&[good(0), good(1), page(2, 2, 8, Some(2)), good(3), good(4)]),
+            ),
+            (
+                "empty page after 4 of 9",
+                ok(&[good(0), good(1), page(2, 0, 9, Some(2)), good(3), good(4)]),
+            ),
+            (
+                "requested page 2 but the response says page 3",
+                ok(&[good(0), good(1), good(3), good(3), good(4)]),
+            ),
+            (
+                "repeats the previous page",
+                ok(&[
+                    good(0),
+                    good(1),
+                    good(1).replace("\"number\":1", "\"number\":2"),
+                    good(3),
+                    good(4),
+                ]),
+            ),
+            (
+                "an item id appeared more than once",
+                ok(&[
+                    good(0),
+                    good(1),
+                    good(2).replace("\"id\":\"5\"", "\"id\":\"0\""),
+                    good(3),
+                    good(4),
+                ]),
+            ),
+            (
+                "the page size changed from 2 to 3",
+                ok(&[good(0), good(1), page(2, 2, 9, Some(3)), good(3), good(4)]),
+            ),
+            (
+                "items before the end",
+                ok(&[good(0), good(1), page(2, 1, 9, Some(2)), good(3), good(4)]),
+            ),
+            (
+                "9",
+                ok(&[good(0), good(1), good(2), good(3), page(4, 2, 9, Some(2))]),
+            ),
+            (
+                "status: 403",
+                vec![
+                    (200, good(0)),
+                    (200, good(1)),
+                    (403, "no".to_string()),
+                    (200, good(3)),
+                    (200, good(4)),
+                ],
+            ),
+        ];
+        for (text, pages) in cases {
+            let (plain, _, _) = read(&pages, false);
+            assert!(
+                plain.starts_with("Err(") && plain.contains(text),
+                "{text}: {plain}"
+            );
+            let (ahead, main, workers) = read(&pages, true);
+            assert_eq!(ahead, plain, "{text}");
+            assert_eq!(main, [url_at(0, 2)], "{text}");
+            assert_eq!(workers.len(), 4, "{text}");
+        }
+    }
+
+    /// A 401 for a Spring page that was fetched ahead: a new token and the
+    /// page again in order. It is no first page, so it is no sign of a
+    /// product the tenant lacks.
+    #[test]
+    fn a_401_for_a_kept_spring_page_gets_a_new_token_and_the_page_in_order() {
+        let t = FakeTransport::default();
+        let (mut c, by_url) = with_workers(dlp_client(&t, 2), 2);
+        t.respond_api("dlp", 200, &page(0, 2, 6, None));
+        by_url.answer(&url_at(1, 2), 401, "expired");
+        by_url.answer(&url_at(2, 2), 200, &page(2, 2, 6, None));
+        t.respond(200, &token_body("tok-2", 900));
+        t.respond_api("dlp", 200, &page(1, 2, 6, None));
+        t.respond_api("dlp", 200, &page(2, 2, 6, None));
+        assert_eq!(c.list_tenant(&DLP, patterns()).unwrap().len(), 6);
+        let sent = t.api_requests("dlp");
+        assert_eq!(sent.len(), 3);
+        assert!(sent[1..]
+            .iter()
+            .all(|r| r.header_value("authorization") == Some("Bearer tok-2")));
+        assert!(c.prefetched.is_empty());
+    }
+}
+
+mod guard {
+    use super::*;
+    use crate::scope;
+
+    /// A worker sends `Authorization` and nothing else, so a request that
+    /// needs another header never goes to one, and neither does a request
+    /// of an API with a session call before that call was made with the
+    /// token.
+    #[test]
+    fn a_request_that_needs_more_than_the_token_is_never_sent_ahead() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let mut c = client(&t, 2).with_region(Some("americas".to_string()));
+        let mut plain = 0;
+        for api in scope::TENANT_APIS {
+            for coll in api.collections.iter().filter(|c| c.within.is_none()) {
+                let may = c
+                    .may_go_ahead(Some((api, coll)), api.base_url, coll.list_path)
+                    .unwrap();
+                let needs_more = api.region_header.is_some()
+                    || !coll.list.headers.is_empty()
+                    || api.session_path.is_some();
+                assert_eq!(may, !needs_more, "{}/{}", api.name, coll.name);
+                plain += usize::from(may);
+            }
+        }
+        assert!(plain > 20, "{plain}");
+        let with_region: Vec<&str> = scope::TENANT_APIS
+            .iter()
+            .filter(|api| api.region_header.is_some())
+            .map(|api| api.name)
+            .collect();
+        assert_eq!(with_region, ["compliance", "ztna-connector"]);
+        let tags = scope::api("browser").unwrap().collection("tags").unwrap();
+        assert!(!tags.list.headers.is_empty());
+    }
+
+    /// After the session call was made with the present token, a request
+    /// of that API may go ahead; a new token takes that away again.
+    #[test]
+    fn a_session_api_goes_ahead_only_after_its_session_call_with_the_token() {
+        let api = &crate::sdwan::SDWAN;
+        let zones = api.collection("securityzones").unwrap();
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let mut c = client(&t, 2);
+        let may = |c: &mut ScmClient| {
+            c.may_go_ahead(Some((api, zones)), api.base_url, zones.list_path)
+                .unwrap()
+        };
+        assert!(!may(&mut c));
+        t.respond_api("sdwan", 200, r#"{"count": 0, "items": []}"#);
+        c.list_tenant(api, zones).unwrap();
+        assert_eq!(t.session_requests().len(), 1);
+        assert!(may(&mut c));
+        c.auth.invalidate();
+        t.respond(200, &token_body("tok-2", 900));
+        assert!(!may(&mut c));
+    }
+}

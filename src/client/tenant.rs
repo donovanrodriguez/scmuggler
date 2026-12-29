@@ -148,16 +148,19 @@ impl ScmClient {
             return Ok(Vec::new());
         }
         let size = self.tenant_page_size.unwrap_or(api.page_size).to_string();
-        let mut query = c.list.query.to_vec();
-        match c.paging.unwrap_or(api.paging) {
-            Paging::Whole | Paging::Object | Paging::Single { size: None, .. } => {}
-            Paging::Single {
-                size: Some(param), ..
-            } => query.push((param, size.as_str())),
-            Paging::Skip => query.extend([("skip", "0"), ("limit", size.as_str())]),
-            Paging::Offset { limit } => query.extend([("offset", "0"), (limit, size.as_str())]),
-            _ => return Ok(Vec::new()),
+        let paging = c.paging.unwrap_or(api.paging);
+        let known = matches!(
+            paging,
+            Paging::Whole
+                | Paging::Object
+                | Paging::Single { .. }
+                | Paging::Skip
+                | Paging::Offset { .. }
+        );
+        if !known {
+            return Ok(Vec::new());
         }
+        let query = tenant_page_query(c, paging, &size, "0", "");
         let mut urls = Vec::new();
         for (id, _) in parents {
             let path = placed(api, c, c.list_path, Some(id))?;
@@ -196,8 +199,7 @@ impl ScmClient {
             Paging::Single { size: param, count } => self.list_single(api, c, param, count, false),
             Paging::Whole => self.list_single(api, c, None, Some("count"), true),
             Paging::SpringPage => self.list_spring(api, c),
-            Paging::Offset { limit } => self.list_offset(api, c, "offset", limit),
-            Paging::Skip => self.list_offset(api, c, "skip", "limit"),
+            paging @ (Paging::Offset { .. } | Paging::Skip) => self.list_offset(api, c, paging),
             Paging::Cursor => self.list_cursor(api, c),
             Paging::Object => self.list_object(api, c),
         }
@@ -311,7 +313,8 @@ impl ScmClient {
         api: &TenantApi,
         c: &TenantCollection,
     ) -> Result<Vec<Value>, ClientError> {
-        let body = self.tenant_page(api, c, c.list.query, true)?;
+        let query = tenant_page_query(c, Paging::Object, "", "", "");
+        let body = self.tenant_page(api, c, &query, true)?;
         let Value::Object(mut fields) = body else {
             return Err(ClientError::InvalidJson {
                 method: Method::Get,
@@ -334,17 +337,15 @@ impl ScmClient {
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
-        size: Option<&str>,
-        count: Option<&str>,
+        size: Option<&'static str>,
+        count: Option<&'static str>,
         whole: bool,
     ) -> Result<Vec<Value>, ClientError> {
         let path = c.list_path;
         let limit = self.tenant_page_size.unwrap_or(api.page_size);
         let shown = limit.to_string();
-        let mut query = c.list.query.to_vec();
-        if let Some(param) = size {
-            query.push((param, shown.as_str()));
-        }
+        let shape = Paging::Single { size, count };
+        let query = tenant_page_query(c, shape, &shown, "", "");
         let mut body = self.tenant_page(api, c, &query, true)?;
         let counted = count.and_then(|k| body.get(k)).and_then(Value::as_u64);
         let total = body.get("total_count").and_then(Value::as_u64);
@@ -400,10 +401,62 @@ impl ScmClient {
     /// DLP API caps `size` at 50) and says so in `size`: that size must stay
     /// the same, no page may hold more, and a page before the last must
     /// hold exactly that many.
+    ///
+    /// Once the first page gave the total, the pages after a full page are
+    /// fetched ahead on the worker threads (`spring_ahead`), under the
+    /// conditions of `may_go_ahead`, and each goes through the checks here
+    /// when its turn comes. A listing that reads every page asks for the
+    /// same URLs as one read in order; one that fails or ends early may
+    /// have asked for up to `AHEAD_AT_ONCE - 1` later pages it never
+    /// reads, whose answers are dropped when the listing returns.
     fn list_spring(
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
+    ) -> Result<Vec<Value>, ClientError> {
+        let mut ahead = Vec::new();
+        let listed = self.list_spring_ahead(api, c, &mut ahead);
+        self.forget_ahead(&ahead);
+        listed
+    }
+
+    /// Fetches ahead the Spring pages `pages` when the first of them is
+    /// not kept: at most `AHEAD_AT_ONCE`, and none when a worker may not
+    /// send the request. The URLs it asked for go into `ahead`.
+    fn spring_ahead(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        pages: std::ops::Range<usize>,
+        (size, sort): (&str, &str),
+        ahead: &mut Vec<String>,
+    ) -> Result<(), ClientError> {
+        if self.workers.is_none() {
+            return Ok(());
+        }
+        let path = self.list_path_of(c);
+        let url_at = |page: usize| {
+            let shown = page.to_string();
+            let query = tenant_page_query(c, Paging::SpringPage, size, &shown, sort);
+            request_url(api.base_url, &path, &query)
+        };
+        if self.prefetched.contains_key(&url_at(pages.start)) {
+            return Ok(());
+        }
+        let urls: Vec<String> = pages.take(AHEAD_AT_ONCE).map(url_at).collect();
+        if urls.len() < 2 || !self.may_go_ahead(Some((api, c)), api.base_url, &path)? {
+            return Ok(());
+        }
+        ahead.extend(self.prefetch_more(urls)?);
+        Ok(())
+    }
+
+    /// The loop of `list_spring`, which drops what is left of `ahead`.
+    fn list_spring_ahead(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        ahead: &mut Vec<String>,
     ) -> Result<Vec<Value>, ClientError> {
         let path = c.list_path;
         let fail = |msg: String| ClientError::Pagination {
@@ -417,13 +470,16 @@ impl ScmClient {
         let mut first_total: Option<u64> = None;
         let mut first_size: Option<u64> = None;
         let mut ids = std::collections::HashSet::new();
+        // Where the listing ends, once a full page said how many items a
+        // page holds: only then are the pages that follow known.
+        let mut end: Option<usize> = None;
         for page_number in 0..self.max_pages {
-            let shown = page_number.to_string();
-            let mut query = c.list.query.to_vec();
-            query.extend([("page", shown.as_str()), ("size", size.as_str())]);
-            if !c.id_key.is_empty() {
-                query.push(("sort", sort.as_str()));
+            if let Some(end) = end {
+                let pages = page_number..end.min(self.max_pages);
+                self.spring_ahead(api, c, pages, (&size, &sort), ahead)?;
             }
+            let shown = page_number.to_string();
+            let query = tenant_page_query(c, Paging::SpringPage, &size, &shown, &sort);
             let mut body = self.tenant_page(api, c, &query, page_number == 0)?;
             let total = ["total_elements", "totalElements"]
                 .iter()
@@ -499,6 +555,12 @@ impl ScmClient {
                     page.len()
                 )));
             }
+            // The size the server says it pages by, or else the size that
+            // was asked for; a page that holds another number of items
+            // does not say where the next ones start.
+            let per = echoed.or_else(|| size.parse().ok()).unwrap_or(0);
+            end = (per > 0 && page.len() as u64 == per)
+                .then(|| usize::try_from(total.div_ceil(per)).unwrap_or(usize::MAX));
             prev = page;
         }
         Err(fail(format!(
@@ -517,8 +579,7 @@ impl ScmClient {
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
-        skip: &str,
-        limit: &str,
+        paging: Paging,
     ) -> Result<Vec<Value>, ClientError> {
         let path = c.list_path;
         let fail = |msg: String| ClientError::Pagination {
@@ -536,8 +597,7 @@ impl ScmClient {
         for _ in 0..self.max_pages {
             let offset = items.len();
             let off = offset.to_string();
-            let mut query = c.list.query.to_vec();
-            query.extend([(skip, off.as_str()), (limit, shown.as_str())]);
+            let query = tenant_page_query(c, paging, &shown, &off, "");
             let mut body = self.tenant_page(api, c, &query, offset == 0)?;
             let total = body.get("total").and_then(Value::as_u64).or_else(|| {
                 body.get("pagination")
@@ -631,8 +691,7 @@ impl ScmClient {
         // The first page says how many items exist, when it says so.
         let mut total: Option<u64> = None;
         for _ in 0..self.max_pages {
-            let mut query = c.list.query.to_vec();
-            query.push(("limit", size.as_str()));
+            let mut query = tenant_page_query(c, Paging::Cursor, &size, "", "");
             if let Some(cursor) = &cursor {
                 query.push(("cursor", cursor.as_str()));
             }
@@ -708,8 +767,7 @@ impl ScmClient {
         for _ in 0..self.max_pages {
             let offset = items.len();
             let off = offset.to_string();
-            let mut query = c.list.query.to_vec();
-            query.extend([("offset", off.as_str()), ("limit", limit.as_str())]);
+            let query = tenant_page_query(c, Paging::OffsetWithTotalItems, &limit, &off, "");
             let mut body = self.tenant_page(api, c, &query, offset == 0)?;
             let pagination = body.get("pagination");
             let total = pagination
@@ -1623,6 +1681,40 @@ pub(super) fn never(api: &TenantApi, c: &TenantCollection, verb: &str) -> Client
 /// never addressed without one, a collection without one never with one,
 /// and the id must have the shape of the parent collection's ids, because
 /// it becomes a path segment.
+/// The query of one page of a tenant-level listing of `c` with the list
+/// shape `paging`: the collection's fixed query and the paging parameters
+/// of the shape, with the page size `size` and the offset or page number
+/// `at` (and `sort` for a Spring page). A cursor page adds its cursor
+/// itself. Every list function and every page that is fetched ahead
+/// builds its query here, so that their URLs are the same.
+pub(super) fn tenant_page_query<'a>(
+    c: &'a TenantCollection,
+    paging: Paging,
+    size: &'a str,
+    at: &'a str,
+    sort: &'a str,
+) -> Vec<(&'a str, &'a str)> {
+    let mut query = c.list.query.to_vec();
+    match paging {
+        Paging::OffsetWithTotal => return super::list::paged_pairs(c.list.query, size, at),
+        Paging::OffsetWithTotalItems => query.extend([("offset", at), ("limit", size)]),
+        Paging::Single {
+            size: Some(param), ..
+        } => query.push((param, size)),
+        Paging::Single { size: None, .. } | Paging::Whole | Paging::Object => {}
+        Paging::SpringPage => {
+            query.extend([("page", at), ("size", size)]);
+            if !c.id_key.is_empty() {
+                query.push(("sort", sort));
+            }
+        }
+        Paging::Offset { limit } => query.extend([("offset", at), (limit, size)]),
+        Paging::Skip => query.extend([("skip", at), ("limit", size)]),
+        Paging::Cursor => query.push(("limit", size)),
+    }
+    query
+}
+
 fn placed(
     api: &TenantApi,
     c: &TenantCollection,
