@@ -93,7 +93,7 @@ impl ScmClient {
                 if c.list.answer == Answer::Paged {
                     query.extend([("limit", size.as_str()), ("offset", from.as_str())]);
                 }
-                format!("{BASE_URL}{}?{}", c.path, http::encode_pairs(&query))
+                request_url(BASE_URL, c.path, &query)
             })
             .collect();
         let answers = fetch_ahead(factory, self.jobs, &token, &urls, &self.interrupt);
@@ -507,10 +507,6 @@ impl ScmClient {
         start: usize,
         ahead: &mut Vec<String>,
     ) -> Result<Vec<Value>, ClientError> {
-        let fail = |msg: String| ClientError::Pagination {
-            path: path.to_string(),
-            msg,
-        };
         let mut items = Vec::new();
         let mut prev: Vec<Value> = Vec::new();
         let mut first_total: Option<u64> = None;
@@ -524,113 +520,33 @@ impl ScmClient {
                 let left = self.max_pages - turn;
                 self.pages_ahead(path, base, (offset, total, left), ahead)?;
             }
-            let limit = self.page_size.to_string();
-            let off = offset.to_string();
-            let query = paged_pairs(base, &limit, &off);
-            let mut body = match self.get_json(path, &query) {
-                Err(ClientError::Status { status, body, .. }) if offset == 0 && absent(status) => {
-                    return Err(ClientError::TenantApiUnavailable {
-                        path: path.to_string(),
-                        status,
-                        body,
-                    })
-                }
-                // `absent(401)` is asked only for a refused fresh token,
-                // which comes as `Unauthorized` and never as a status.
-                Err(ClientError::Unauthorized { body, .. }) if offset == 0 && absent(401) => {
-                    return Err(ClientError::TenantApiUnavailable {
-                        path: path.to_string(),
-                        status: 401,
-                        body,
-                    })
-                }
-                other => other?,
-            };
-            let total = body.get("total").and_then(Value::as_u64);
-            match (first_total, total) {
-                (None, Some(t)) => first_total = Some(t),
-                (Some(first), Some(t)) if first != t => {
-                    return Err(fail(format!(
-                        "total changed from {first} to {t} during the listing; the collection \
-                         changed while it was being read, so retry"
-                    )))
-                }
-                (Some(first), None) => {
-                    return Err(fail(format!(
-                        "the page at offset {offset} has no total, where the first page said \
-                         {first}; the listing cannot be known to be whole"
-                    )))
-                }
-                _ => {}
-            }
-            if start > 0 && total.is_none_or(|t| t < start as u64) {
-                return Err(fail(format!(
-                    "asked from offset {start} on, and the listing does not say that it holds \
-                     that many items"
-                )));
-            }
-            if let Some(echoed) = body.get("offset").and_then(Value::as_u64) {
-                if echoed != offset as u64 {
-                    return Err(fail(format!(
-                        "requested offset {offset} but the response says offset {echoed}"
-                    )));
-                }
-            }
-            let page = match body.get_mut("data").map(Value::take) {
-                Some(Value::Array(page)) => page,
-                _ => {
-                    return Err(ClientError::InvalidJson {
-                        method: Method::Get,
-                        path: path.to_string(),
-                        msg: "response has no \"data\" array".to_string(),
-                    })
-                }
-            };
+            let mut body = self.page_at(path, base, absent, offset)?;
+            let total = page_total(path, &body, &mut first_total, (start, offset))?;
+            let page = page_data(path, &mut body)?;
             if page.is_empty() {
                 return match total {
-                    Some(t) if (offset as u64) < t => Err(fail(format!(
-                        "server returned an empty page after {offset} of {t} items"
-                    ))),
+                    Some(t) if (offset as u64) < t => Err(pagination(
+                        path,
+                        format!("server returned an empty page after {offset} of {t} items"),
+                    )),
                     _ => Ok(items),
                 };
             }
-            if page == prev {
-                return Err(fail(format!(
-                    "page at offset {offset} repeats the previous page; the server may be \
-                     ignoring offset"
-                )));
-            }
-            for id in page
-                .iter()
-                .filter_map(|i| i.get("id").and_then(Value::as_str))
-            {
-                if !seen_ids.insert(id.to_string()) {
-                    return Err(fail(format!(
-                        "an item id appeared more than once by offset {offset}; the collection \
-                         changed while it was being read, so retry"
-                    )));
-                }
-            }
-            if let Some(i) = page.iter().position(|v| v.as_object().is_none()) {
-                return Err(ClientError::InvalidJson {
-                    method: Method::Get,
-                    path: path.to_string(),
-                    msg: format!("item {} in \"data\" is not an object", offset + i),
-                });
-            }
+            check_page(path, &page, &prev, &mut seen_ids, offset)?;
             let got = page.len();
             items.extend_from_slice(&page);
-            if let Some(t) = total {
-                if (start.saturating_add(items.len())) as u64 > t {
-                    return Err(fail(format!(
-                        "{} items arrived by offset {offset}, more than the total of {t}; the \
-                         count is stale and more pages may exist, so retry",
-                        start.saturating_add(items.len())
-                    )));
-                }
+            let held = start.saturating_add(items.len());
+            if let Some(t) = total.filter(|t| held as u64 > *t) {
+                return Err(pagination(
+                    path,
+                    format!(
+                        "{held} items arrived by offset {offset}, more than the total of {t}; the \
+                         count is stale and more pages may exist, so retry"
+                    ),
+                ));
             }
             let done = match total {
-                Some(total) => (start.saturating_add(items.len())) as u64 >= total,
+                Some(total) => held as u64 >= total,
                 None => got < self.page_size,
             };
             if done {
@@ -639,11 +555,48 @@ impl ScmClient {
             full = got == self.page_size;
             prev = page;
         }
-        Err(fail(format!(
-            "stopped after {} pages and {} items without reaching the end",
-            self.max_pages,
-            items.len()
-        )))
+        Err(pagination(
+            path,
+            format!(
+                "stopped after {} pages and {} items without reaching the end",
+                self.max_pages,
+                items.len()
+            ),
+        ))
+    }
+
+    /// The answer to the request for the page at `offset`. A status of
+    /// `absent` on the page at offset 0 is the product the tenant does
+    /// not have.
+    fn page_at(
+        &mut self,
+        path: &str,
+        base: &[(&str, &str)],
+        absent: &dyn Fn(u16) -> bool,
+        offset: usize,
+    ) -> Result<Value, ClientError> {
+        let limit = self.page_size.to_string();
+        let off = offset.to_string();
+        let query = paged_pairs(base, &limit, &off);
+        match self.get_json(path, &query) {
+            Err(ClientError::Status { status, body, .. }) if offset == 0 && absent(status) => {
+                Err(ClientError::TenantApiUnavailable {
+                    path: path.to_string(),
+                    status,
+                    body,
+                })
+            }
+            // `absent(401)` is asked only for a refused fresh token,
+            // which comes as `Unauthorized` and never as a status.
+            Err(ClientError::Unauthorized { body, .. }) if offset == 0 && absent(401) => {
+                Err(ClientError::TenantApiUnavailable {
+                    path: path.to_string(),
+                    status: 401,
+                    body,
+                })
+            }
+            other => other,
+        }
     }
 
     /// The values of the `secrets_by_id` keys of one object, from
@@ -672,6 +625,110 @@ impl ScmClient {
             })
             .collect())
     }
+}
+
+fn pagination(path: &str, msg: String) -> ClientError {
+    ClientError::Pagination {
+        path: path.to_string(),
+        msg,
+    }
+}
+
+/// The total a page of a paged listing states, checked against the total
+/// of the first page (`first_total`), the offset the listing started at,
+/// and the offset the page was asked for.
+fn page_total(
+    path: &str,
+    body: &Value,
+    first_total: &mut Option<u64>,
+    (start, offset): (usize, usize),
+) -> Result<Option<u64>, ClientError> {
+    let fail = |msg: String| pagination(path, msg);
+    let total = body.get("total").and_then(Value::as_u64);
+    match (*first_total, total) {
+        (None, Some(t)) => *first_total = Some(t),
+        (Some(first), Some(t)) if first != t => {
+            return Err(fail(format!(
+                "total changed from {first} to {t} during the listing; the collection \
+                 changed while it was being read, so retry"
+            )))
+        }
+        (Some(first), None) => {
+            return Err(fail(format!(
+                "the page at offset {offset} has no total, where the first page said \
+                 {first}; the listing cannot be known to be whole"
+            )))
+        }
+        _ => {}
+    }
+    if start > 0 && total.is_none_or(|t| t < start as u64) {
+        return Err(fail(format!(
+            "asked from offset {start} on, and the listing does not say that it holds \
+             that many items"
+        )));
+    }
+    if let Some(echoed) = body.get("offset").and_then(Value::as_u64) {
+        if echoed != offset as u64 {
+            return Err(fail(format!(
+                "requested offset {offset} but the response says offset {echoed}"
+            )));
+        }
+    }
+    Ok(total)
+}
+
+/// The items of one page of a paged listing, taken out of its answer.
+fn page_data(path: &str, body: &mut Value) -> Result<Vec<Value>, ClientError> {
+    match body.get_mut("data").map(Value::take) {
+        Some(Value::Array(page)) => Ok(page),
+        _ => Err(ClientError::InvalidJson {
+            method: Method::Get,
+            path: path.to_string(),
+            msg: "response has no \"data\" array".to_string(),
+        }),
+    }
+}
+
+/// The checks of a page that holds items: it does not repeat the page
+/// before it, none of its ids was seen, and every item is an object.
+fn check_page(
+    path: &str,
+    page: &[Value],
+    prev: &[Value],
+    seen_ids: &mut std::collections::HashSet<String>,
+    offset: usize,
+) -> Result<(), ClientError> {
+    if page == prev {
+        return Err(pagination(
+            path,
+            format!(
+                "page at offset {offset} repeats the previous page; the server may be \
+                 ignoring offset"
+            ),
+        ));
+    }
+    for id in page
+        .iter()
+        .filter_map(|i| i.get("id").and_then(Value::as_str))
+    {
+        if !seen_ids.insert(id.to_string()) {
+            return Err(pagination(
+                path,
+                format!(
+                    "an item id appeared more than once by offset {offset}; the collection \
+                     changed while it was being read, so retry"
+                ),
+            ));
+        }
+    }
+    if let Some(i) = page.iter().position(|v| v.as_object().is_none()) {
+        return Err(ClientError::InvalidJson {
+            method: Method::Get,
+            path: path.to_string(),
+            msg: format!("item {} in \"data\" is not an object", offset + i),
+        });
+    }
+    Ok(())
 }
 
 /// The query of one page of a listing with `limit` and `offset`: `base`

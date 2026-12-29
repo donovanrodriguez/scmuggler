@@ -514,18 +514,10 @@ impl ScmClient {
         c: &TenantCollection,
         ahead: &mut Vec<String>,
     ) -> Result<Vec<Value>, ClientError> {
-        let path = c.list_path;
-        let fail = |msg: String| ClientError::Pagination {
-            path: path.to_string(),
-            msg,
-        };
+        let fail = |msg: String| spring_failure(c, msg);
         let size = self.tenant_page_size.unwrap_or(api.page_size).to_string();
         let sort = format!("{},asc", c.id_key);
-        let mut items: Vec<Value> = Vec::new();
-        let mut prev: Vec<Value> = Vec::new();
-        let mut first_total: Option<u64> = None;
-        let mut first_size: Option<u64> = None;
-        let mut ids = std::collections::HashSet::new();
+        let mut seen = SpringSeen::default();
         // Where the listing ends, once a full page said how many items a
         // page holds: only then are the pages that follow known.
         let mut end: Option<usize> = None;
@@ -537,72 +529,27 @@ impl ScmClient {
             let shown = page_number.to_string();
             let query = tenant_page_query(c, Paging::SpringPage, &size, &shown, &sort);
             let mut body = self.tenant_page(api, c, &query, page_number == 0)?;
-            let total = ["total_elements", "totalElements"]
-                .iter()
-                .find_map(|k| body.get(k).and_then(Value::as_u64))
-                .ok_or_else(|| fail("the response has no total_elements".to_string()))?;
-            match first_total {
-                None => first_total = Some(total),
-                Some(first) if first != total => {
-                    return Err(fail(format!(
-                        "total_elements changed from {first} to {total} during the listing; the \
-                         collection changed while it was being read, so retry"
-                    )))
-                }
-                Some(_) => {}
-            }
-            if let Some(n) = body.get("number").and_then(Value::as_u64) {
-                if n != page_number as u64 {
-                    return Err(fail(format!(
-                        "requested page {page_number} but the response says page {n}"
-                    )));
-                }
-            }
-            let page = tenant_items(&mut body, c, items.len())?;
-            check_objects(&page, c, items.len())?;
+            let total = seen.total_of(c, &body, page_number)?;
+            let page = tenant_items(&mut body, c, seen.items.len())?;
+            check_objects(&page, c, seen.items.len())?;
             if page.is_empty() {
-                return match (items.len() as u64) < total {
+                return match (seen.items.len() as u64) < total {
                     true => Err(fail(format!(
                         "server returned an empty page after {} of {total} items",
-                        items.len()
+                        seen.items.len()
                     ))),
-                    false => Ok(items),
+                    false => Ok(seen.items),
                 };
             }
-            if page == prev {
-                return Err(fail(format!(
-                    "page {page_number} repeats the previous page; the server may be ignoring \
-                     the page number"
-                )));
-            }
-            check_ids(&page, c, &mut ids).map_err(fail)?;
-            let echoed = body.get("size").and_then(Value::as_u64);
-            if let Some(echoed) = echoed {
-                match first_size {
-                    None => first_size = Some(echoed),
-                    Some(first) if first != echoed => {
-                        return Err(fail(format!(
-                            "the page size changed from {first} to {echoed} during the listing"
-                        )))
-                    }
-                    Some(_) => {}
-                }
-                if page.len() as u64 > echoed {
-                    return Err(fail(format!(
-                        "page {page_number} holds {} items, but the response says size {echoed}",
-                        page.len()
-                    )));
-                }
-            }
-            items.extend_from_slice(&page);
-            let got = items.len() as u64;
+            let echoed = seen.take_page(c, &body, &page, page_number)?;
+            let got = seen.items.len() as u64;
             if got > total {
                 return Err(fail(format!(
                     "{got} items arrived, but the response says total_elements {total}"
                 )));
             }
             if got == total {
-                return Ok(items);
+                return Ok(seen.items);
             }
             if let Some(echoed) = echoed.filter(|e| (page.len() as u64) < *e) {
                 return Err(fail(format!(
@@ -617,12 +564,12 @@ impl ScmClient {
             let per = echoed.or_else(|| size.parse().ok()).unwrap_or(0);
             end = (per > 0 && page.len() as u64 == per)
                 .then(|| usize::try_from(total.div_ceil(per)).unwrap_or(usize::MAX));
-            prev = page;
+            seen.prev = page;
         }
         Err(fail(format!(
             "stopped after {} pages and {} items without reaching the end",
             self.max_pages,
-            items.len()
+            seen.items.len()
         )))
     }
 
@@ -949,20 +896,7 @@ impl ScmClient {
         items: &mut [Value],
         ahead: &mut Vec<String>,
     ) -> Result<Vec<String>, ClientError> {
-        if let Some((segment, key)) = c.detail.download {
-            for item in items.iter_mut() {
-                let id = item.get(c.id_key).and_then(Value::as_str);
-                let Some(id) = id.and_then(|id| id_segment(c, id).ok()) else {
-                    continue;
-                };
-                let path = format!("{}/{id}/{segment}", c.list_path);
-                let resp = self.send_to(api.base_url, Method::Get, &path, &[], None)?;
-                let text = String::from_utf8_lossy(&resp.body).into_owned();
-                if let Some(fields) = item.as_object_mut() {
-                    fields.insert(key.to_string(), Value::from(text));
-                }
-            }
-        }
+        self.download_details(api, c, items)?;
         if c.detail.keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -973,168 +907,127 @@ impl ScmClient {
             ],
             None => Vec::new(),
         };
-        let paths: Vec<Option<String>> = items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| {
-                if !c.reads_detail(item) {
-                    return Ok(None);
-                }
-                let id = item
-                    .get(c.id_key)
-                    .and_then(Value::as_str)
-                    .and_then(|id| id_segment(c, id).ok());
-                // A folder the listing gives without an id keeps what the
-                // listing says of it; discovery reads the same listing.
-                if id.is_none() && c.identity.is_folders {
-                    return Ok(None);
-                }
-                let id = id.ok_or_else(|| ClientError::InvalidJson {
-                    method: Method::Get,
-                    path: c.list_path.to_string(),
-                    msg: format!(
-                        "item {i} has no `{}` of the form the collection's ids have, so it \
-                             cannot be read by id for {}",
-                        c.id_key,
-                        c.detail.keys.join(", ")
-                    ),
-                })?;
-                let below = match c.detail.path {
-                    "" => c.list_path,
-                    path => path,
-                };
-                Ok(Some(format!("{below}/{id}")))
-            })
-            .collect::<Result<_, ClientError>>()?;
-        let query_text = |query: &[(&str, String)]| -> String {
-            let pairs: Vec<String> = query.iter().map(|(k, v)| format!("{k}={v}")).collect();
-            match pairs.is_empty() {
-                true => String::new(),
-                false => format!("?{}", pairs.join("&")),
-            }
-        };
+        let first_query: Vec<(&str, &str)> =
+            first_query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let paths = detail_paths(c, items)?;
         let urls: Vec<String> = paths
             .iter()
             .flatten()
-            .map(|path| format!("{}{path}{}", api.base_url, query_text(&first_query)))
+            .map(|path| request_url(api.base_url, path, &first_query))
             .collect();
         ahead.extend(self.keep_ahead(urls)?);
         let mut partial = Vec::new();
         for (item, path) in items.iter_mut().zip(&paths) {
             let Some(path) = path else { continue };
-            let unreadable = |reason: String| ClientError::InvalidJson {
-                method: Method::Get,
-                path: path.clone(),
-                msg: reason,
-            };
-            let borrowed: Vec<(&str, &str)> =
-                first_query.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let resp = self.send_to(api.base_url, Method::Get, path, &borrowed, None)?;
+            let resp = self.send_to(api.base_url, Method::Get, path, &first_query, None)?;
             let detail = parse_body(Method::Get, path, &resp)?;
-            c.merge_detail(item, detail).map_err(unreadable)?;
-            let Some(pages) = c.detail.pages else {
-                continue;
-            };
-            // The first page is in the item now. The pages after it are
-            // read until the list holds as many entries as its total.
-            let page_of = |item: &Value| -> Option<(usize, u64)> {
-                let list = item.get(pages.key)?;
-                let entries = list.get(pages.items)?.as_array()?.len();
-                Some((entries, list.get(pages.total)?.as_u64()?))
-            };
-            let Some((mut read, total)) = page_of(item) else {
-                return Err(unreadable(format!(
-                    "`{}` is no page with `{}` and a numeric `{}`",
-                    pages.key, pages.items, pages.total
-                )));
-            };
-            let name = c.name_of(item).unwrap_or_default().to_string();
-            let mut prev: Option<Value> = item
-                .get(pages.key)
-                .and_then(|list| list.get(pages.items))
-                .cloned();
-            let mut why: Option<String> = None;
-            let mut requests = 1;
-            while (read as u64) < total && why.is_none() {
-                if requests >= self.max_pages {
-                    why = Some(format!("stopped after {requests} pages"));
-                    break;
-                }
-                requests += 1;
-                let offset = read.to_string();
-                let size = pages.limit.1.to_string();
-                let query = [
-                    (pages.limit.0, size.as_str()),
-                    (pages.offset, offset.as_str()),
-                ];
-                let next = self
-                    .send_to(api.base_url, Method::Get, path, &query, None)
-                    .and_then(|resp| parse_body(Method::Get, path, &resp));
-                let next = match next {
-                    Ok(next) => next,
-                    // The connection, the token, and the rate limit are
-                    // failures of the export as everywhere.
-                    Err(
-                        e @ ClientError::Status {
-                            status: 401 | 429, ..
-                        },
-                    ) => return Err(e),
-                    Err(e @ (ClientError::Status { .. } | ClientError::InvalidJson { .. })) => {
-                        why = Some(e.to_string());
-                        break;
-                    }
-                    Err(e) => return Err(e),
-                };
-                let mut page = Value::Object(json::Map::new());
-                let more = c
-                    .merge_detail(&mut page, next)
-                    .ok()
-                    .and_then(|()| page_of(&page));
-                match more {
-                    Some((0, _)) => why = Some("a page before the total was empty".to_string()),
-                    Some((_, other)) if other != total => {
-                        why = Some(format!("the total changed from {total} to {other}"));
-                    }
-                    Some((entries, _)) if (read + entries) as u64 > total => {
-                        why = Some("the pages hold more entries than the total".to_string());
-                    }
-                    Some((_, _))
-                        if page.get(pages.key).and_then(|list| list.get(pages.items))
-                            == prev.as_ref() =>
-                    {
-                        why = Some("a page repeats the one before it".to_string());
-                    }
-                    Some((entries, _)) => {
-                        let added = page
-                            .get_mut(pages.key)
-                            .and_then(|list| list.get_mut(pages.items))
-                            .map(Value::take);
-                        prev = added.clone();
-                        let held = item
-                            .get_mut(pages.key)
-                            .and_then(|list| list.get_mut(pages.items));
-                        if let (Some(Value::Array(held)), Some(Value::Array(mut added))) =
-                            (held, added)
-                        {
-                            held.append(&mut added);
-                        }
-                        read += entries;
-                    }
-                    None => why = Some("a page had another shape".to_string()),
-                }
-            }
-            if let Some(why) = why {
-                partial.push(format!(
-                    "`{}` of {} `{}` holds {read} of {total} entries, because a later page could \
-                     not be read ({})",
-                    pages.key,
-                    c.noun,
-                    crate::text::printable(&name),
-                    crate::text::printable(&why)
-                ));
+            c.merge_detail(item, detail)
+                .map_err(|reason| unreadable_detail(path, reason))?;
+            if let Some(pages) = c.detail.pages {
+                partial.extend(self.later_detail_pages(api, c, pages, item, path)?);
             }
         }
         Ok(partial)
+    }
+
+    /// The text each item has behind `GET <list_path>/<id>/<segment>`
+    /// (`DetailSpec::download`), put under its key.
+    fn download_details(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        items: &mut [Value],
+    ) -> Result<(), ClientError> {
+        let Some((segment, key)) = c.detail.download else {
+            return Ok(());
+        };
+        for item in items.iter_mut() {
+            let id = item.get(c.id_key).and_then(Value::as_str);
+            let Some(id) = id.and_then(|id| id_segment(c, id).ok()) else {
+                continue;
+            };
+            let path = format!("{}/{id}/{segment}", c.list_path);
+            let resp = self.send_to(api.base_url, Method::Get, &path, &[], None)?;
+            let text = String::from_utf8_lossy(&resp.body).into_owned();
+            if let Some(fields) = item.as_object_mut() {
+                fields.insert(key.to_string(), Value::from(text));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the pages of a list inside `item` after the first, which the
+    /// item holds, until the list has as many entries as its total. The
+    /// result is the line about a list that could not be read to its end.
+    fn later_detail_pages(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        pages: crate::scope::DetailPages,
+        item: &mut Value,
+        path: &str,
+    ) -> Result<Option<String>, ClientError> {
+        let Some((mut read, total)) = detail_page_of(pages, item) else {
+            return Err(unreadable_detail(
+                path,
+                format!(
+                    "`{}` is no page with `{}` and a numeric `{}`",
+                    pages.key, pages.items, pages.total
+                ),
+            ));
+        };
+        let name = c.name_of(item).unwrap_or_default().to_string();
+        let mut prev: Option<Value> = item
+            .get(pages.key)
+            .and_then(|list| list.get(pages.items))
+            .cloned();
+        let mut why: Option<String> = None;
+        let mut requests = 1;
+        while (read as u64) < total && why.is_none() {
+            if requests >= self.max_pages {
+                why = Some(format!("stopped after {requests} pages"));
+                break;
+            }
+            requests += 1;
+            let offset = read.to_string();
+            let size = pages.limit.1.to_string();
+            let query = [
+                (pages.limit.0, size.as_str()),
+                (pages.offset, offset.as_str()),
+            ];
+            let next = self
+                .send_to(api.base_url, Method::Get, path, &query, None)
+                .and_then(|resp| parse_body(Method::Get, path, &resp));
+            let next = match next {
+                Ok(next) => next,
+                // The connection, the token, and the rate limit are
+                // failures of the export as everywhere.
+                Err(
+                    e @ ClientError::Status {
+                        status: 401 | 429, ..
+                    },
+                ) => return Err(e),
+                Err(e @ (ClientError::Status { .. } | ClientError::InvalidJson { .. })) => {
+                    why = Some(e.to_string());
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            match add_detail_page(c, pages, item, next, (read, total), &mut prev) {
+                Ok(entries) => read += entries,
+                Err(reason) => why = Some(reason),
+            }
+        }
+        Ok(why.map(|why| {
+            format!(
+                "`{}` of {} `{}` holds {read} of {total} entries, because a later page could \
+                 not be read ({})",
+                pages.key,
+                c.noun,
+                crate::text::printable(&name),
+                crate::text::printable(&why)
+            )
+        }))
     }
 
     /// Creates an object in a tenant-level collection: `POST <create_path>`
@@ -2195,4 +2088,197 @@ fn check_ids(
         }
     }
     Ok(())
+}
+
+fn spring_failure(c: &TenantCollection, msg: String) -> ClientError {
+    ClientError::Pagination {
+        path: c.list_path.to_string(),
+        msg,
+    }
+}
+
+/// What a Spring listing read so far, to check each page against the
+/// pages before it.
+#[derive(Default)]
+struct SpringSeen {
+    items: Vec<Value>,
+    prev: Vec<Value>,
+    first_total: Option<u64>,
+    first_size: Option<u64>,
+    ids: std::collections::HashSet<String>,
+}
+
+impl SpringSeen {
+    /// The total the page states, which must be the total of the first
+    /// page, on the page that was asked for.
+    fn total_of(
+        &mut self,
+        c: &TenantCollection,
+        body: &Value,
+        page_number: usize,
+    ) -> Result<u64, ClientError> {
+        let fail = |msg: String| spring_failure(c, msg);
+        let total = ["total_elements", "totalElements"]
+            .iter()
+            .find_map(|k| body.get(k).and_then(Value::as_u64))
+            .ok_or_else(|| fail("the response has no total_elements".to_string()))?;
+        match self.first_total {
+            None => self.first_total = Some(total),
+            Some(first) if first != total => {
+                return Err(fail(format!(
+                    "total_elements changed from {first} to {total} during the listing; the \
+                     collection changed while it was being read, so retry"
+                )))
+            }
+            Some(_) => {}
+        }
+        if let Some(n) = body.get("number").and_then(Value::as_u64) {
+            if n != page_number as u64 {
+                return Err(fail(format!(
+                    "requested page {page_number} but the response says page {n}"
+                )));
+            }
+        }
+        Ok(total)
+    }
+
+    /// Checks a page that holds items against the pages before it and the
+    /// size the server says it pages by, and adds its items. The result is
+    /// that size, when the answer has one.
+    fn take_page(
+        &mut self,
+        c: &TenantCollection,
+        body: &Value,
+        page: &[Value],
+        page_number: usize,
+    ) -> Result<Option<u64>, ClientError> {
+        let fail = |msg: String| spring_failure(c, msg);
+        if page == self.prev {
+            return Err(fail(format!(
+                "page {page_number} repeats the previous page; the server may be ignoring \
+                 the page number"
+            )));
+        }
+        check_ids(page, c, &mut self.ids).map_err(fail)?;
+        let echoed = body.get("size").and_then(Value::as_u64);
+        if let Some(echoed) = echoed {
+            match self.first_size {
+                None => self.first_size = Some(echoed),
+                Some(first) if first != echoed => {
+                    return Err(fail(format!(
+                        "the page size changed from {first} to {echoed} during the listing"
+                    )))
+                }
+                Some(_) => {}
+            }
+            if page.len() as u64 > echoed {
+                return Err(fail(format!(
+                    "page {page_number} holds {} items, but the response says size {echoed}",
+                    page.len()
+                )));
+            }
+        }
+        self.items.extend_from_slice(page);
+        Ok(echoed)
+    }
+}
+
+fn unreadable_detail(path: &str, reason: String) -> ClientError {
+    ClientError::InvalidJson {
+        method: Method::Get,
+        path: path.to_string(),
+        msg: reason,
+    }
+}
+
+/// The path each item is read by id from, or `None` for an item that is
+/// not read by id.
+fn detail_paths(c: &TenantCollection, items: &[Value]) -> Result<Vec<Option<String>>, ClientError> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            if !c.reads_detail(item) {
+                return Ok(None);
+            }
+            let id = item
+                .get(c.id_key)
+                .and_then(Value::as_str)
+                .and_then(|id| id_segment(c, id).ok());
+            // A folder the listing gives without an id keeps what the
+            // listing says of it; discovery reads the same listing.
+            if id.is_none() && c.identity.is_folders {
+                return Ok(None);
+            }
+            let id = id.ok_or_else(|| ClientError::InvalidJson {
+                method: Method::Get,
+                path: c.list_path.to_string(),
+                msg: format!(
+                    "item {i} has no `{}` of the form the collection's ids have, so it \
+                             cannot be read by id for {}",
+                    c.id_key,
+                    c.detail.keys.join(", ")
+                ),
+            })?;
+            let below = match c.detail.path {
+                "" => c.list_path,
+                path => path,
+            };
+            Ok(Some(format!("{below}/{id}")))
+        })
+        .collect()
+}
+
+/// How many entries the paged list of `item` holds, and its total.
+fn detail_page_of(pages: crate::scope::DetailPages, item: &Value) -> Option<(usize, u64)> {
+    let list = item.get(pages.key)?;
+    let entries = list.get(pages.items)?.as_array()?.len();
+    Some((entries, list.get(pages.total)?.as_u64()?))
+}
+
+/// Adds the entries of the later page `next` to the list of `item`, which
+/// holds `read` of `total` entries, and gives their number; or says why
+/// the page does not fit the pages before it.
+fn add_detail_page(
+    c: &TenantCollection,
+    pages: crate::scope::DetailPages,
+    item: &mut Value,
+    next: Value,
+    (read, total): (usize, u64),
+    prev: &mut Option<Value>,
+) -> Result<usize, String> {
+    let mut page = Value::Object(json::Map::new());
+    let more = c
+        .merge_detail(&mut page, next)
+        .ok()
+        .and_then(|()| detail_page_of(pages, &page));
+    match more {
+        Some((0, _)) => Err("a page before the total was empty".to_string()),
+        Some((_, other)) if other != total => {
+            Err(format!("the total changed from {total} to {other}"))
+        }
+        Some((entries, _)) if (read + entries) as u64 > total => {
+            Err("the pages hold more entries than the total".to_string())
+        }
+        Some((_, _))
+            if page.get(pages.key).and_then(|list| list.get(pages.items)) == prev.as_ref() =>
+        {
+            Err("a page repeats the one before it".to_string())
+        }
+        Some((entries, _)) => {
+            let added = page
+                .get_mut(pages.key)
+                .and_then(|list| list.get_mut(pages.items))
+                .map(Value::take);
+            *prev = added.clone();
+            let held = item
+                .get_mut(pages.key)
+                .and_then(|list| list.get_mut(pages.items));
+            if let (Some(Value::Array(held)), Some(Value::Array(mut added))) = (held, added) {
+                held.append(&mut added);
+            }
+            Ok(entries)
+        }
+        None => Err("a page had another shape".to_string()),
+    }
 }

@@ -846,3 +846,101 @@ mod first_pages {
         assert_eq!(by_url.seen().len(), wanted.len());
     }
 }
+
+/// The exact URLs that are fetched ahead for the first pages of folder
+/// and snippet listings and for the reads by id of a tenant-level
+/// collection. A kept answer is found by its URL, so these are the URLs
+/// the requests themselves have.
+mod first_urls {
+    use super::*;
+    use crate::scope;
+
+    fn named(name: &str) -> &'static Collection {
+        collection_named(name).unwrap().1
+    }
+
+    #[test]
+    fn the_first_pages_of_folder_and_snippet_listings_have_these_urls() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let (mut c, by_url) = with_workers(client(&t, 200), 3);
+        let listings = [
+            (named("addresses"), Container::Folder("Prisma Access")),
+            (named("security-rules-post"), Container::Folder("All")),
+            (named("service-settings"), Container::Folder("a&b=c/d é")),
+            (named("tags"), Container::Snippet("s 1")),
+            (named("applications"), Container::Snippet("s+2")),
+        ];
+        c.prefetch_in(&listings).unwrap();
+        let mut wanted = vec![
+            format!("{API}/config/objects/v1/addresses?folder=Prisma%20Access&limit=200&offset=0"),
+            format!(
+                "{API}/config/security/v1/security-rules?folder=All&position=post&limit=200&offset=0"
+            ),
+            format!("{API}/config/device/v1/service-settings?folder=a%26b%3Dc%2Fd%20%C3%A9"),
+            format!("{API}/config/objects/v1/tags?snippet=s%201&limit=200&offset=0"),
+            format!("{API}/config/objects/v1/applications?snippet=s%2B2&limit=1000&offset=0"),
+        ];
+        wanted.sort();
+        assert_eq!(by_url.seen(), wanted);
+    }
+
+    #[test]
+    fn the_reads_by_id_of_a_tenant_collection_have_these_urls() {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let (mut c, by_url) = with_workers(client(&t, 200), 3);
+        let adns = scope::api("adns").unwrap();
+        let lists = adns.collection("custom-fqdns").unwrap();
+        let mut items = vec![
+            json!({"id": "7", "name": "a"}),
+            json!({"id": "8", "name": "b"}),
+        ];
+        let _ = c.tenant_details(adns, lists, &mut items);
+        let base = adns.base_url;
+        assert_eq!(
+            by_url.seen(),
+            vec![
+                format!("{base}/adns-resolver/v1/custom-fqdns/7?fqdn-limit=1000&fqdn-offset=0"),
+                format!("{base}/adns-resolver/v1/custom-fqdns/8?fqdn-limit=1000&fqdn-offset=0"),
+            ]
+        );
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let (mut c, by_url) = with_workers(client(&t, 200), 3);
+        let folders = scope::SETUP.collection("folders").unwrap();
+        let id = |n: u8| format!("00000000-0000-0000-0000-0000000000{n:02}");
+        let mut items = vec![
+            json!({"id": (id(1)), "name": "A", "parent": "All", "type": "container"}),
+            json!({"id": (id(2)), "name": "B", "parent": "All", "type": "container"}),
+        ];
+        let _ = c.tenant_details(&scope::SETUP, folders, &mut items);
+        assert_eq!(
+            by_url.seen(),
+            vec![
+                format!("{API}/config/setup/v1/folders/{}", id(1)),
+                format!("{API}/config/setup/v1/folders/{}", id(2)),
+            ]
+        );
+    }
+
+    /// The paging parameters of a read by id need no encoding, so the
+    /// query of the first page is the same text with and without it.
+    #[test]
+    fn no_paging_parameter_of_a_read_by_id_needs_encoding() {
+        let mut checked = 0;
+        for api in scope::TENANT_APIS {
+            for c in api.collections {
+                let Some(pages) = c.detail.pages else {
+                    continue;
+                };
+                let size = pages.limit.1.to_string();
+                let plain = format!("{}={size}&{}=0", pages.limit.0, pages.offset);
+                let pairs = [(pages.limit.0, size.as_str()), (pages.offset, "0")];
+                assert_eq!(http::encode_pairs(&pairs), plain, "{}/{}", api.name, c.name);
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+    }
+}
