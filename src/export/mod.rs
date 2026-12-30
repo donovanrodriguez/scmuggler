@@ -209,8 +209,8 @@ fn export_into(
     // The directory is read again here, right before the swap, also when
     // the first check found no snapshot in it: an entry that appeared while
     // the tenant was read is kept like any other the snapshot does not own.
-    let keep = match out.exists() {
-        true => entries_to_keep(out, previous.as_ref(), &staging.path)?,
+    let owned = match out.exists() {
+        true => owned_entries(out, previous.as_ref(), &staging.path)?,
         false => Vec::new(),
     };
     // A stop that came after the last request: the snapshot is whole, but
@@ -221,7 +221,7 @@ fn export_into(
             crate::text::printable(&out.display().to_string())
         );
     }
-    replace_dir(&staging.path, out, &keep)?;
+    replace_dir(&staging.path, out, &owned)?;
     staging.keep = true;
     Ok(ids)
 }
@@ -250,8 +250,8 @@ pub fn write_built(
     let mut manifest = manifest.clone();
     manifest.files = Some(write_nonempty(&staging.path, files)?);
     snapshot::write_manifest(&staging.path, &manifest)?;
-    let keep = match out.exists() {
-        true => entries_to_keep(out, previous.as_ref(), &staging.path)?,
+    let owned = match out.exists() {
+        true => owned_entries(out, previous.as_ref(), &staging.path)?,
         false => Vec::new(),
     };
     // A stop that was asked for while the files were written.
@@ -261,7 +261,7 @@ pub fn write_built(
             crate::text::printable(&out.display().to_string())
         );
     }
-    replace_dir(&staging.path, out, &keep)?;
+    replace_dir(&staging.path, out, &owned)?;
     staging.keep = true;
     Ok(())
 }
@@ -824,6 +824,9 @@ fn quoted(names: &[String]) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod inplace;
 
 /// Security review of the fix pass of 2026-12-17 (fix34-sec). Each test
 /// fails as long as the finding it names stands.

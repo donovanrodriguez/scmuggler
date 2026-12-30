@@ -441,7 +441,7 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
   a snapshot directory, are refused (see [Snapshot
   format](snapshot-format.md#reading-a-snapshot)).
 - An export stops while `<out>.old-<pid>` holds entries from an earlier
-  swap that failed; move what you need out of it and remove it.
+  run that stopped half way; move them back or out of it and remove it.
 - An object of a folder or snippet listing that carries a `device` key is
   left out of every snapshot, with a warning that counts it.
 - A `diff` of two directories, one of which holds only named snippets,

@@ -697,3 +697,82 @@ mod rev51_sec {
         );
     }
 }
+
+/// A shell that stands in `--out` must still stand in the snapshot when the
+/// command ends, so the directory itself is filled and never swapped for
+/// another one.
+#[cfg(unix)]
+#[test]
+fn the_working_directory_as_out_is_filled_in_place() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = scratch("out-dot");
+    let held = std::fs::File::open(&dir).unwrap();
+    let inode = held.metadata().unwrap().ino();
+    let from = fixture();
+    let empty = Path::new(env!("CARGO_TARGET_TMPDIR")).join("convert-cli-no-config");
+    std::fs::create_dir_all(&empty).unwrap();
+    let convert = |prefix: &str| {
+        Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+            .args(["convert", "--from", from.to_str().unwrap(), "--out", "."])
+            .args(["--device-group-prefix", prefix])
+            .current_dir(&dir)
+            .env("XDG_CONFIG_HOME", &empty)
+            .env("HOME", &empty)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run scmuggler")
+    };
+    // What a process that stood in the directory before the run sees.
+    let seen = || {
+        let listed = Command::new("ls")
+            .current_dir(format!("/proc/self/fd/{}", {
+                use std::os::fd::AsRawFd;
+                held.as_raw_fd()
+            }))
+            .output();
+        listed.map(|o| text(&o.stdout)).unwrap_or_default()
+    };
+
+    let first = convert("one-");
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
+    assert_eq!(std::fs::metadata(&dir).unwrap().ino(), inode);
+    assert!(dir.join("manifest.yaml").is_file());
+    assert!(dir.join("one-DG-STORE").is_dir());
+    std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+
+    let second = convert("two-");
+    assert_eq!(second.status.code(), Some(0), "{}", text(&second.stderr));
+    assert_eq!(std::fs::metadata(&dir).unwrap().ino(), inode);
+    assert!(held.metadata().unwrap().nlink() > 0);
+    assert!(dir.join("two-DG-STORE").is_dir());
+    assert!(!dir.join("one-DG-STORE").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
+        "mine"
+    );
+    let manifest = std::fs::read_to_string(dir.join("manifest.yaml")).unwrap();
+    assert!(manifest.contains("two-DG-STORE"), "{manifest}");
+    let parent = dir.parent().unwrap();
+    for entry in std::fs::read_dir(parent).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with("convert-cli-out-dot."),
+            "left behind: {name}"
+        );
+    }
+    if cfg!(target_os = "linux") {
+        let listing = seen();
+        assert!(listing.contains("manifest.yaml"), "{listing}");
+        assert!(listing.contains("two-DG-STORE"), "{listing}");
+    }
+
+    let diff = Command::new(env!("CARGO_BIN_EXE_scmuggler"))
+        .args(["diff", ".", "."])
+        .current_dir(&dir)
+        .env("XDG_CONFIG_HOME", &empty)
+        .env("HOME", &empty)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run scmuggler");
+    assert_eq!(diff.status.code(), Some(0), "{}", text(&diff.stderr));
+}

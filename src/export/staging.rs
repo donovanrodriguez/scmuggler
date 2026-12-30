@@ -25,8 +25,8 @@ impl Staging {
     /// it cannot be removed the export ends: `create_dir` fails on anything
     /// that is still there, so no file is written through a link another
     /// user put in a shared directory. When `out` exists the directory is
-    /// created for the owner only, because `out` may be private; it gets the
-    /// permissions of `out` in `replace_dir`.
+    /// created for the owner only, because `out` may be private; its entries
+    /// are moved into `out` in `replace_dir`.
     pub(super) fn create(out: &Path) -> Result<Staging> {
         let path = sibling(out, "partial")?;
         let unwritable = "the directory that holds --out must be writable";
@@ -120,23 +120,24 @@ pub(super) fn resolve_out(out: &Path) -> Result<PathBuf> {
     Ok(out.to_path_buf())
 }
 
-/// Paths under `out` that the snapshot described by `previous` does not own:
-/// everything except the manifest files, the folder directories the manifest
-/// lists, the snippet directories it lists under `snippets/`, and the API
-/// directories it lists under `tenant/`. The `snippets` and `tenant`
-/// directories themselves are shared, so their other entries are kept one by
-/// one. A listed name counts as owned only when the entry is a real
-/// directory, so a file or symbolic link with that name is kept. Without a
-/// previous snapshot nothing is owned. Fails if the new snapshot in
-/// `staging` has an entry with one of those names, because replacing it would
-/// delete something the old snapshot never wrote.
-pub(super) fn entries_to_keep(
+/// Paths under `out` that the snapshot described by `previous` owns and the
+/// new snapshot replaces: the manifest files, the folder directories the
+/// manifest lists, the snippet directories it lists under `snippets/`, and
+/// the API directories it lists under `tenant/`. Every other entry is kept
+/// where it is. The `snippets` and `tenant` directories themselves are
+/// shared, so their entries are judged one by one. A listed name counts as
+/// owned only when the entry is a real directory, so a file or symbolic link
+/// with that name is kept. Without a previous snapshot nothing is owned.
+/// Fails if the new snapshot in `staging` has an entry with the name of a
+/// kept one, because replacing it would delete something the old snapshot
+/// never wrote.
+pub(super) fn owned_entries(
     out: &Path,
     previous: Option<&Manifest>,
     staging: &Path,
 ) -> Result<Vec<PathBuf>> {
     let read = || format!("read {}", out.display());
-    let mut keep = Vec::new();
+    let mut owned_paths = Vec::new();
     let mut seen: Vec<(PathBuf, bool)> = Vec::new();
     for entry in std::fs::read_dir(out).with_context(read)? {
         let entry = entry.with_context(read)?;
@@ -174,6 +175,7 @@ pub(super) fn entries_to_keep(
             }
         });
         if owned {
+            owned_paths.push(path);
             continue;
         }
         // A file or link in the place of a directory the snapshot writes
@@ -190,10 +192,9 @@ pub(super) fn entries_to_keep(
                 text::printable(&path.to_string_lossy())
             );
         }
-        keep.push(path);
     }
-    keep.sort();
-    Ok(keep)
+    owned_paths.sort();
+    Ok(owned_paths)
 }
 
 /// The snapshot files in `out` are replaced, so it must be absent, empty, or
@@ -221,8 +222,8 @@ pub(super) fn ensure_replaceable(out: &Path, tsg_id: &str) -> Result<Option<Mani
     }
     if !owner_can_write(out) {
         bail!(
-            "{} is not writable by its owner, so the entries it keeps could not be moved into \
-             the new snapshot; the previous snapshot is unchanged (make the directory writable, \
+            "{} is not writable by its owner, so the new snapshot could not be moved into \
+             it; the previous snapshot is unchanged (make the directory writable, \
              or export to another one)",
             out.display()
         );
@@ -258,27 +259,28 @@ pub(super) fn ensure_replaceable(out: &Path, tsg_id: &str) -> Result<Option<Mani
 }
 
 /// A directory with entries at `<out>.old-<pid>` is what an earlier swap
-/// left when a kept entry could not be moved, and its message told the user
-/// to recover the entries from there. An export never removes it, so it
-/// stops before the token request when it finds one.
+/// left when it stopped half way: the entries of the previous snapshot that
+/// were moved out of `out`. An export never removes it, so it stops before
+/// the token request when it finds one.
 fn ensure_no_backup(out: &Path) -> Result<()> {
     let backup = sibling(out, "old")?;
     let holds_entries = std::fs::symlink_metadata(&backup).is_ok_and(|m| m.is_dir())
         && std::fs::read_dir(&backup).map_or(true, |mut d| d.next().is_some());
     if holds_entries {
         bail!(
-            "{} is there and not empty; an earlier export left the previous snapshot's entries \
-             in it when it could not move them into the new snapshot. Move what you need out of \
-             it and remove it, then export again; the previous snapshot is unchanged",
-            backup.display()
+            "{} is there and not empty; an earlier run that stopped half way left entries of \
+             the previous snapshot in it. When {} holds no {}, move them back to restore that \
+             snapshot; otherwise move what you need out of it. Then remove it and run again",
+            backup.display(),
+            out.display(),
+            snapshot::MANIFEST
         );
     }
     Ok(())
 }
 
-/// False when the directory's mode has no write bit for its owner. The swap
-/// gives the new directory the mode of the old one, and then nothing could
-/// be moved into it or removed from the old one.
+/// False when the directory's mode has no write bit for its owner. Then
+/// nothing could be moved into it or out of it.
 #[cfg(unix)]
 fn owner_can_write(dir: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -301,60 +303,147 @@ pub(super) fn sibling(out: &Path, tag: &str) -> Result<PathBuf> {
     )))
 }
 
-/// Swaps `staging` into the place of `out`, then moves the entries named in
-/// `keep` from the old directory into the new one and deletes the old one.
-/// The new directory gets the permissions of the old one before the swap, so
-/// a snapshot directory that only its owner can read stays that way. When
-/// the old directory cannot be moved aside, the staging directory is removed.
-/// If a move fails, the old directory is left next to `out` and the error
-/// names it, so nothing in `keep` is lost.
-pub(super) fn replace_dir(staging: &Path, out: &Path, keep: &[PathBuf]) -> Result<()> {
+/// True for the manifest files, whose presence says that a directory holds
+/// a whole snapshot.
+fn is_manifest(path: &Path) -> bool {
+    path == Path::new(snapshot::MANIFEST) || path == Path::new(snapshot::OLD_MANIFEST)
+}
+
+/// Puts the snapshot in `staging` into `out`. A new `out` is made by one
+/// rename of the staging directory. An existing `out` stays the directory it
+/// is (a shell that stands in it keeps standing in the snapshot) and keeps
+/// its permissions: the entries in `owned`, which the previous snapshot
+/// wrote, are moved to `<out>.old-<pid>`, the staged entries are moved in
+/// one by one, and the backup and the staging directory are removed. The
+/// old manifest leaves first and the new one arrives last, so `out` holds a
+/// manifest only while it holds a whole snapshot. A move that fails is
+/// undone, and the error then says that the previous snapshot is unchanged;
+/// when the undoing fails too, the error names the backup directory.
+pub(super) fn replace_dir(staging: &Path, out: &Path, owned: &[PathBuf]) -> Result<()> {
     if !out.exists() {
         return std::fs::rename(staging, out)
             .with_context(|| format!("move {} to {}", staging.display(), out.display()));
     }
     let backup = sibling(out, "old")?;
     let _ = std::fs::remove_dir(&backup);
-    let prepared = std::fs::metadata(out)
-        .and_then(|old| std::fs::set_permissions(staging, old.permissions()))
+    let swapped = make_staging_dir(&backup, true)
         .with_context(|| {
             format!(
-                "give the new snapshot the permissions of {}; the previous snapshot is unchanged",
-                out.display()
-            )
-        })
-        .and_then(|()| {
-            std::fs::rename(out, &backup).with_context(|| {
-                format!(
-                    "move {} to {}; the previous snapshot is unchanged",
-                    out.display(),
-                    backup.display()
-                )
-            })
-        });
-    if let Err(e) = prepared {
-        let _ = std::fs::remove_dir_all(staging);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(staging, out) {
-        let _ = std::fs::rename(&backup, out);
-        let _ = std::fs::remove_dir_all(staging);
-        return Err(e).with_context(|| format!("move {} to {}", staging.display(), out.display()));
-    }
-    for name in keep {
-        let parent = name.parent().map(|p| out.join(p));
-        let moved = parent
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::rename(backup.join(name), out.join(name)));
-        moved.with_context(|| {
-            format!(
-                "the new snapshot is in {}, but moving `{}` into it failed; it and the rest \
-                 of the previous directory are in {}",
-                out.display(),
-                text::printable(&name.to_string_lossy()),
+                "create {}; the previous snapshot is unchanged",
                 backup.display()
             )
-        })?;
+        })
+        .and_then(|()| swap_entries(staging, out, &backup, owned));
+    let _ = std::fs::remove_dir_all(staging);
+    swapped?;
+    // A shared directory that lost its last entry goes; `remove_dir` leaves
+    // one that still holds something.
+    for parent in owned.iter().filter_map(|path| path.parent()) {
+        if parent != Path::new("") {
+            let _ = std::fs::remove_dir(out.join(parent));
+        }
     }
     std::fs::remove_dir_all(&backup).with_context(|| format!("remove {}", backup.display()))
+}
+
+fn swap_entries(staging: &Path, out: &Path, backup: &Path, owned: &[PathBuf]) -> Result<()> {
+    let mut parked: Vec<&PathBuf> = Vec::new();
+    let mut placed: Vec<PathBuf> = Vec::new();
+    let failed = park(out, backup, owned, &mut parked)
+        .and_then(|()| place(staging, out, &mut placed))
+        .err();
+    let Some(failed) = failed else {
+        return Ok(());
+    };
+    let undone = placed
+        .iter()
+        .rev()
+        .try_for_each(|path| move_entry(out, staging, path))
+        .and_then(|()| {
+            parked
+                .iter()
+                .rev()
+                .try_for_each(|path| move_entry(backup, out, path))
+        })
+        .and_then(|()| std::fs::remove_dir_all(backup));
+    match undone {
+        Ok(()) => Err(failed).with_context(|| {
+            format!(
+                "put the new snapshot into {}; the previous snapshot is unchanged",
+                out.display()
+            )
+        }),
+        Err(_) => Err(failed).with_context(|| {
+            format!(
+                "put the new snapshot into {}; the swap stopped half way and could not be \
+                 undone, so {} holds no whole snapshot. The entries of the previous snapshot \
+                 that were moved away are in {}; move them back to restore it",
+                out.display(),
+                out.display(),
+                backup.display()
+            )
+        }),
+    }
+}
+
+/// Moves the owned entries of `out` into `backup`, the manifest files first.
+pub(super) fn park<'a>(
+    out: &Path,
+    backup: &Path,
+    owned: &'a [PathBuf],
+    parked: &mut Vec<&'a PathBuf>,
+) -> Result<()> {
+    let manifests = owned.iter().filter(|p| is_manifest(p));
+    for path in manifests.chain(owned.iter().filter(|p| !is_manifest(p))) {
+        move_entry(out, backup, path).with_context(|| {
+            format!(
+                "move `{}` out of {}",
+                text::printable(&path.to_string_lossy()),
+                out.display()
+            )
+        })?;
+        parked.push(path);
+    }
+    Ok(())
+}
+
+/// Moves the staged entries into `out`, the manifest last. A staged
+/// directory whose name `out` still holds is a shared one (`snippets`,
+/// `tenant`), and its entries are moved one by one.
+pub(super) fn place(staging: &Path, out: &Path, placed: &mut Vec<PathBuf>) -> Result<()> {
+    let read = || format!("read {}", staging.display());
+    let mut staged = Vec::new();
+    for entry in std::fs::read_dir(staging).with_context(read)? {
+        let name = PathBuf::from(entry.with_context(read)?.file_name());
+        if out.join(&name).is_dir() && staging.join(&name).is_dir() {
+            for child in std::fs::read_dir(staging.join(&name)).with_context(read)? {
+                staged.push(name.join(child.with_context(read)?.file_name()));
+            }
+        } else {
+            staged.push(name);
+        }
+    }
+    staged.sort_by_key(|path| (is_manifest(path), path.clone()));
+    for path in staged {
+        let moved = match out.join(&path).symlink_metadata() {
+            Ok(_) => Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+            Err(_) => move_entry(staging, out, &path),
+        };
+        moved.with_context(|| {
+            format!(
+                "move `{}` into {}",
+                text::printable(&path.to_string_lossy()),
+                out.display()
+            )
+        })?;
+        placed.push(path);
+    }
+    Ok(())
+}
+
+fn move_entry(from: &Path, to: &Path, path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(to.join(parent))?;
+    }
+    std::fs::rename(from.join(path), to.join(path))
 }

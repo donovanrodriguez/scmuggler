@@ -305,17 +305,25 @@ Exporting into a directory that already holds a snapshot follows these rules:
 - Missing parent directories of a new `--out` are created before the tenant
   is read and removed again when the export fails.
 - An existing snapshot directory that its owner cannot write to (mode 555,
-  for example) is refused before the tenant is read, because the entries it
-  keeps could not be moved into the new snapshot.
+  for example) is refused before the tenant is read, because the new
+  snapshot could not be moved into it.
+- An existing `--out` stays the directory it is, also `--out .`: the staged
+  entries are moved into it one by one, and it keeps its permissions. The
+  entries of the previous snapshot are parked in `<out>.old-<pid>` during
+  that step and removed after it. The old manifest leaves first and the new
+  one arrives last, so the directory holds a `manifest.yaml` only while it
+  holds a whole snapshot. A move that fails is undone and the previous
+  snapshot stays as it was.
 - An export that is killed leaves `<out>.partial-<pid>` behind with tenant
   config in it, and a later run does not remove it, so delete it by hand.
   The `.gitignore` of this repository covers `*.partial-*/` and
   `*.old-*/`.
-- When a swap could not move a kept entry into the new snapshot, the
-  previous entries stay in `<out>.old-<pid>` and the error names it. A later
-  export into the same `--out` stops before it asks for a token while that
-  directory exists and is not empty, so nothing you still need is removed.
-  Move what you need out of it and remove it. An empty one is removed.
+- When a run was killed while the entries were moved, or a failed move
+  could not be undone, `--out` holds no `manifest.yaml` and the entries of
+  the previous snapshot that were moved away are in `<out>.old-<pid>`;
+  move them back to restore it. A later export into the same `--out` stops
+  before it asks for a token while that directory exists and is not empty,
+  so nothing you still need is removed. An empty one is removed.
 
 ### Predefined content
 
