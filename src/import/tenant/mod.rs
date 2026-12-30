@@ -67,6 +67,7 @@ pub(super) fn plan_tenant(
     (live, tree): (&Snapshot, &Tree),
     snap: &Snapshot,
     ids: &IdMap,
+    compared: bool,
     notes: &mut Vec<String>,
     problems: &mut Vec<String>,
 ) -> Result<TenantPlan> {
@@ -85,6 +86,7 @@ pub(super) fn plan_tenant(
         tree,
         snap,
         ids,
+        compared,
         listings: Listings::new(live, snap),
     };
     let mut out = Outputs {
@@ -177,6 +179,8 @@ struct Inputs<'a> {
     snap: &'a Snapshot,
     /// The ids the tenant listed its objects with.
     ids: &'a IdMap,
+    /// True when the comparison looked at the tenant level.
+    compared: bool,
     /// The tenant-level listings of both sides, each read once.
     listings: Listings<'a>,
 }
@@ -246,6 +250,7 @@ fn plan_tenant_api(api: &'static TenantApi, inputs: &Inputs, out: &mut Outputs) 
         tree: pulled_tree,
         snap,
         ids,
+        compared,
         ref listings,
     } = *inputs;
     let tenant_folder_names = folder_names(api, live, pulled_tree, listings)?;
@@ -253,8 +258,9 @@ fn plan_tenant_api(api: &'static TenantApi, inputs: &Inputs, out: &mut Outputs) 
     // what the vendor ships.
     let resets = resets_of(api, report);
     let pushed = pushed_down(api, report, listings)?;
-    let resent = secrets_to_resend(api, report, listings, snap)?;
-    let changes = changes_of(api, report, &resets, &pushed, &resent, out);
+    let resend = secrets_to_resend(api, report, listings, (live, snap), compared)?;
+    out.notes.extend(resend.notes);
+    let changes = changes_of(api, report, &resets, &pushed, &resend.updates, out);
     let (held, elsewhere) = holdings(api, listings, ids, out.plan)?;
     let cx = ApiCx {
         api,

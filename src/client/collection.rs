@@ -975,7 +975,8 @@ fn fields_at<'a>(body: &'a mut Value, path: &str) -> Option<&'a mut crate::json:
 }
 
 /// Removes the value at a path of keys joined with `.` when `goes` says
-/// so. Top-level keys are taken as one key, as the registry writes them.
+/// so. Every `.` of the path is a step down, also in a path of one part
+/// that a registry list of top-level keys gives: no such key holds a `.`.
 fn remove_at(body: &mut Value, path: &str, goes: impl Fn(&Value) -> bool) {
     let (above, key) = path.rsplit_once('.').unwrap_or(("", path));
     if let Some(fields) = fields_at(body, above) {

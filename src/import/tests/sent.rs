@@ -21,6 +21,15 @@ fn pair(
     ours: Value,
     missing: diff::MissingSecrets,
 ) -> Plan {
+    pair_of(collection, theirs, ours, std::sync::Arc::new(missing))
+}
+
+fn pair_of(
+    collection: &'static str,
+    theirs: Value,
+    ours: Value,
+    missing: std::sync::Arc<diff::MissingSecrets>,
+) -> Plan {
     let mut m = manifest("tsg-lab", &["Shared"]);
     m.secrets_kept = true;
     let (tenant, ids) = side_with("tenant:lab", m, vec![("Shared", collection, vec![theirs])]);
@@ -35,7 +44,7 @@ fn pair(
     let wanted = side_with("snap", kept, vec![("Shared", collection, vec![ours])])
         .0
         .secrets_as(true)
-        .with_missing_secrets(std::sync::Arc::new(missing));
+        .with_missing_secrets(missing);
     planned(&(tenant, ids), &wanted)
 }
 
@@ -116,12 +125,64 @@ fn ldap_pair(value: &str, sent: Option<diff::SentBefore>) -> Plan {
     )
 }
 
-/// A value of the file that was never sent to this tenant is sent to an
+/// A value of the file for which nothing is recorded is not sent to an
+/// object that exists: the tenant's secret may have been set or changed
+/// in the product. The plan says once that the value was noted, and the
+/// place is marked for the record.
+#[test]
+fn a_value_without_a_record_is_noted_and_not_sent() {
+    let mut missing = file(&[(LDAP_KEY, "hunter2hunter2")]);
+    missing.sent = Some(record(&[]));
+    let missing = std::sync::Arc::new(missing);
+    let mut m = manifest("tsg-lab", &["Shared"]);
+    m.secrets_kept = true;
+    let theirs = vec![(
+        "Shared",
+        "ldap-server-profiles",
+        vec![ldap("dc=x", STORED_B)],
+    )];
+    let (tenant, ids) = side_with("tenant:lab", m, theirs);
+    let tenant = tenant
+        .secrets_as(true)
+        .with_missing_secrets(std::sync::Arc::new(diff::MissingSecrets {
+            foreign: true,
+            ..Default::default()
+        }));
+    let mut kept = manifest("tsg-src", &["Shared"]);
+    kept.secrets_kept = true;
+    let ours = vec![(
+        "Shared",
+        "ldap-server-profiles",
+        vec![ldap("dc=x", STORED_A)],
+    )];
+    let wanted = side_with("snap", kept, ours)
+        .0
+        .secrets_as(true)
+        .with_missing_secrets(missing.clone());
+    let plan = planned(&(tenant, ids), &wanted);
+    assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
+    assert_eq!(noted(&plan, REPLACES), 0, "{:#?}", plan.notes);
+    assert_eq!(noted(&plan, UNSEEN), 1, "{:#?}", plan.notes);
+    assert_eq!(noted(&plan, "this run noted"), 1, "{:#?}", plan.notes);
+    // The first time is worth a look: the note is not a quiet one.
+    assert!(plan.quiet.is_empty(), "{:#?}", plan.quiet);
+    let baseline = missing.baseline.lock().unwrap();
+    let places: Vec<&str> = baseline.keys().map(String::as_str).collect();
+    assert_eq!(places, [LDAP_KEY]);
+    for text in [render(&plan), render_brief(&plan)] {
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+}
+
+/// A value of the file that differs from the recorded one is sent to an
 /// object that exists, and the plan says that the update replaces a
 /// secret and why, never the value.
 #[test]
-fn a_value_that_was_never_sent_updates_an_object_that_exists() {
-    let plan = ldap_pair("hunter2hunter2", Some(record(&[])));
+fn a_value_that_differs_from_the_recorded_one_updates_an_object_that_exists() {
+    let plan = ldap_pair(
+        "hunter2hunter2",
+        Some(record(&[(LDAP_KEY, "an-older-value")])),
+    );
     assert_eq!(brief(&plan), ["update Shared/ldap-server-profiles/dir"]);
     let Some(Op::Update { body, .. }) = plan.ops.first() else {
         panic!("{:#?}", plan.ops);
@@ -132,11 +193,12 @@ fn a_value_that_was_never_sent_updates_an_object_that_exists() {
     );
     assert_eq!(noted(&plan, REPLACES), 1, "{:#?}", plan.notes);
     assert_eq!(
-        noted(&plan, "was not sent to this tenant before"),
+        noted(&plan, "differs from the one recorded for this tenant"),
         1,
         "{:#?}",
         plan.notes
     );
+    assert_eq!(noted(&plan, "(the update stays planned)"), 1);
     assert_eq!(noted(&plan, UNSEEN), 0);
     assert!(plan.quiet.is_empty(), "{:#?}", plan.quiet);
     for text in [render(&plan), render_brief(&plan)] {
@@ -155,17 +217,19 @@ fn the_value_that_was_sent_last_plans_nothing() {
     assert_eq!(noted(&plan, UNSEEN), 1, "{:#?}", plan.notes);
     assert_eq!(noted(&plan, REPLACES), 0);
     assert_eq!(plan.notes.len(), plan.quiet.len());
+    // The note says how the secret is changed now.
+    assert_eq!(noted(&plan, "change that value"), 1, "{:#?}", plan.notes);
 }
 
 /// A value the user corrected in the file is sent, and the note says
-/// that it differs from the one sent before.
+/// that it differs from the recorded one.
 #[test]
 fn a_corrected_value_updates_the_object() {
     let sent = record(&[(LDAP_KEY, "hunter2hunter2")]);
     let plan = ldap_pair("hunter3hunter3", Some(sent));
     assert_eq!(brief(&plan), ["update Shared/ldap-server-profiles/dir"]);
     assert_eq!(
-        noted(&plan, "differs from the one sent to this tenant before"),
+        noted(&plan, "differs from the one recorded for this tenant"),
         1,
         "{:#?}",
         plan.notes
@@ -207,6 +271,8 @@ fn without_a_record_nothing_is_planned() {
     let plan = ldap_pair("hunter2hunter2", None);
     assert_eq!(brief(&plan), Vec::<String>::new());
     assert_eq!(noted(&plan, UNSEEN), 1, "{:#?}", plan.notes);
+    assert_eq!(noted(&plan, "set it in the product"), 1);
+    assert_eq!(plan.notes.len(), plan.quiet.len());
 }
 
 fn radius(servers: &[(&str, &str)]) -> Value {
@@ -235,9 +301,36 @@ fn a_new_value_next_to_a_secret_the_file_lacks_plans_nothing() {
     let plan = pair("radius-server-profiles", theirs.clone(), ours.clone(), half);
     assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
     assert_eq!(noted(&plan, REPLACES), 0, "{:#?}", plan.notes);
-    // With both, one value that was sent and one that was not: the
-    // update goes out with both.
+    // The same with a recorded value that differs: the update would
+    // remove the secret the file does not give.
+    let half = file_with(
+        &[(RAD_A, "secret-a-secret-a")],
+        record(&[(RAD_A, "an-older-value")]),
+    );
+    let plan = pair("radius-server-profiles", theirs.clone(), ours.clone(), half);
+    assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
+    assert_eq!(noted(&plan, REPLACES), 0, "{:#?}", plan.notes);
+    // With both, one value that is recorded and one that is not:
+    // nothing is known to have changed, so nothing is sent, and only the
+    // place without a record is noted.
     let sent = record(&[(RAD_A, "secret-a-secret-a")]);
+    let both = std::sync::Arc::new(file_with(
+        &[(RAD_A, "secret-a-secret-a"), (RAD_B, "secret-b-secret-b")],
+        sent,
+    ));
+    let plan = pair_of(
+        "radius-server-profiles",
+        theirs.clone(),
+        ours.clone(),
+        both.clone(),
+    );
+    assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
+    assert_eq!(noted(&plan, "this run noted"), 1, "{:#?}", plan.notes);
+    let noted_places: Vec<String> = both.baseline.lock().unwrap().keys().cloned().collect();
+    assert_eq!(noted_places, [RAD_B]);
+    // One value that differs from its record and one without a record:
+    // the update goes out with both.
+    let sent = record(&[(RAD_A, "an-older-value")]);
     let both = file_with(
         &[(RAD_A, "secret-a-secret-a"), (RAD_B, "secret-b-secret-b")],
         sent,
@@ -317,7 +410,8 @@ fn a_converted_snapshot_sends_no_secret_to_an_object_that_exists() {
 /// the object whose body holds the value, and no other.
 #[test]
 fn only_a_value_that_a_request_carries_is_recorded() {
-    let mut plan = ldap_pair("hunter2hunter2", Some(record(&[])));
+    let other = record(&[(LDAP_KEY, "an-older-value")]);
+    let mut plan = ldap_pair("hunter2hunter2", Some(other));
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/snap_a");
     let snap = Snapshot::open(&dir).unwrap();
     let given = file_with(&[(LDAP_KEY, "hunter2hunter2")], record(&[]));

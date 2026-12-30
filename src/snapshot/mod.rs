@@ -512,3 +512,7 @@ mod unseen;
 /// Final review of the fix pass before 1.0.0-rc1.
 #[cfg(test)]
 mod revfin;
+
+/// Review of the one rule for an unseen secret (release review 5).
+#[cfg(test)]
+mod rev5b;

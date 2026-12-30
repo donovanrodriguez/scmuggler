@@ -262,6 +262,63 @@ pub(super) struct ItemPlanner<'c, 'a, 'r> {
     plan: ItemPlan,
 }
 
+/// The note of an update that is not planned because the two objects
+/// differ only in what a write of the collection leaves out.
+fn unsent_fields_note(c: &Collection, label: &str) -> String {
+    let empties = c
+        .write
+        .unsent_when_empty
+        .iter()
+        .chain(c.write.unsent_empty_objects)
+        .map(|k| format!("{k} (when empty)"))
+        .chain(
+            c.write
+                .unsent_when_false
+                .iter()
+                .map(|k| format!("{k} (when false)")),
+        );
+    let left_out: Vec<String> = NOT_WRITTEN
+        .iter()
+        .chain(snapshot::STRIP_KEYS)
+        .chain(c.canon.strip)
+        .chain(c.write.server_kept)
+        .map(|k| k.to_string())
+        .chain(empties)
+        .chain(
+            c.write
+                .unsent_defaults
+                .iter()
+                .map(|(k, text)| format!("{k} (when it is `{text}`)")),
+        )
+        .chain(
+            c.write
+                .unsent_words
+                .iter()
+                .map(|(k, word)| format!("{k} (when it is `{word}` alone)")),
+        )
+        .chain(c.write.sent_entries.map(
+            |client::SentEntries {
+                 path,
+                 names,
+                 noun: what,
+             }| { format!("the {what} under {path} but {}", names.join(", ")) },
+        ))
+        .chain((!c.write.only_sends.is_empty()).then(|| {
+            let sent: Vec<&str> = c.write.only_sends.iter().map(|(k, _)| *k).collect();
+            format!("every field but {}", sent.join(", "))
+        }))
+        .collect();
+    format!(
+        "{label}: differs only in fields a write does not send ({}){}; not \
+         planned",
+        left_out.join(", "),
+        match c.canon.sets.is_empty() {
+            true => "",
+            false => " or in the order of set members",
+        }
+    )
+}
+
 impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// A planner over the index of one report. `unplanned` holds what the
     /// first walk of the report counted already.
@@ -1413,20 +1470,43 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         Ok(Some(draft))
     }
 
-    /// Why a secret of `after` that came from the file of missing secrets
-    /// is to be sent to an object the tenant has: the record of what
-    /// earlier imports sent does not hold its value. `None` when every
-    /// such value is the one sent last, when no secret came from the
-    /// file, and when nothing records what was sent.
-    fn unsent_file_secret(&self, s: &Subject, after: &Value) -> Option<&'static str> {
+    /// Whether an update that only replaces a secret the tenant keeps to
+    /// itself is due: the file of missing secrets gives a value for
+    /// every secret of the tenant's object (`covered`) and one of those
+    /// values differs from the one recorded for the tenant. Otherwise
+    /// the object gets a note, and a place without a record has the
+    /// file's value noted for the record, which sends nothing.
+    fn file_secret_is_due(
+        &self,
+        s: &Subject,
+        after: &Value,
+        covered: bool,
+        st: &mut PassState,
+    ) -> bool {
+        use crate::import::{unsent_note, Unsent};
         let snap = self.pass.inp.snap;
-        let states = snap.file_secrets_sent(s.c.name, &s.loc.place.folder, after)?;
-        if states.contains(&diff::Sent::Other) {
-            return Some("that value differs from the one sent to this tenant before");
+        let states = match covered {
+            true => snap.file_secrets_sent(s.c.name, &s.loc.place.folder, after),
+            false => None,
+        };
+        let why = match states.filter(|s| !s.is_empty()).map(diff::FileSecrets::of) {
+            Some(diff::FileSecrets::Changed) => return true,
+            Some(diff::FileSecrets::Unrecorded(places)) => {
+                snap.note_baseline(&places, &s.label);
+                Unsent::Noted
+            }
+            Some(diff::FileSecrets::Settled) => Unsent::Settled,
+            None => Unsent::NoValue,
+        };
+        // The first time a value of the file is noted and not sent is
+        // worth a look; after that the note asks nothing.
+        let quiet = !matches!(why, Unsent::Noted);
+        let note = unsent_note(&s.label, why);
+        if quiet {
+            st.quiet.insert(note.clone(), Quiet::NotCompared);
         }
-        states
-            .contains(&diff::Sent::Never)
-            .then_some("that value was not sent to this tenant before")
+        st.note_once(note);
+        false
     }
 
     /// The bodies of an update as the tenant has the object and as the
@@ -1468,60 +1548,12 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             }
         }
         if old == new {
-            let empties = c
-                .write
-                .unsent_when_empty
-                .iter()
-                .chain(c.write.unsent_empty_objects)
-                .map(|k| format!("{k} (when empty)"))
-                .chain(
-                    c.write
-                        .unsent_when_false
-                        .iter()
-                        .map(|k| format!("{k} (when false)")),
-                );
-            let left_out: Vec<String> = NOT_WRITTEN
-                .iter()
-                .chain(snapshot::STRIP_KEYS)
-                .chain(c.canon.strip)
-                .chain(c.write.server_kept)
-                .map(|k| k.to_string())
-                .chain(empties)
-                .chain(
-                    c.write
-                        .unsent_defaults
-                        .iter()
-                        .map(|(k, text)| format!("{k} (when it is `{text}`)")),
-                )
-                .chain(
-                    c.write
-                        .unsent_words
-                        .iter()
-                        .map(|(k, word)| format!("{k} (when it is `{word}` alone)")),
-                )
-                .chain(c.write.sent_entries.map(
-                    |client::SentEntries {
-                         path,
-                         names,
-                         noun: what,
-                     }| {
-                        format!("the {what} under {path} but {}", names.join(", "))
-                    },
-                ))
-                .chain((!c.write.only_sends.is_empty()).then(|| {
-                    let sent: Vec<&str> = c.write.only_sends.iter().map(|(k, _)| *k).collect();
-                    format!("every field but {}", sent.join(", "))
-                }))
-                .collect();
-            st.note_once(format!(
-                "{label}: differs only in fields a write does not send ({}){}; not \
-                 planned",
-                left_out.join(", "),
-                match c.canon.sets.is_empty() {
-                    true => "",
-                    false => " or in the order of set members",
-                }
-            ));
+            // A pair the comparison handed on only for a secret of the
+            // file is no difference when no write sends that secret.
+            if !diff::seen_to_differ(s.loc.place, before, after) {
+                return None;
+            }
+            st.note_once(unsent_fields_note(c, label));
             return None;
         }
         // An update is a PUT of the whole object, so a body without
@@ -1552,32 +1584,13 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             snapshot::Unseen::OnFirst,
         ) {
             // The tenant never gives such a secret back, so the only
-            // thing that tells a value the user corrected in the file
-            // from the one the tenant has is the record of what was
-            // sent. The update is planned when the file covers every
-            // secret of the tenant's object and one of its values is not
-            // the one sent last.
-            let news = match c.secret.keyed.is_none() && carried(&old) {
-                true => self.unsent_file_secret(s, after),
-                false => None,
-            };
-            let Some(why) = news else {
-                let note = format!(
-                    "{label}: differs at most in a secret the tenant does not give out, so \
-                     whether the secret changed cannot be seen; not planned (to change the \
-                     secret, set it in the product)"
-                );
-                st.quiet.insert(note.clone(), Quiet::NotCompared);
-                st.note_once(note);
+            // thing that tells a value the user changed in the file is
+            // the record. The note of an update that goes on from here
+            // is written from the finished plan.
+            let covered = c.secret.keyed.is_none() && carried(&old);
+            if !self.file_secret_is_due(s, after, covered, st) {
                 return None;
-            };
-            st.note_once(format!(
-                "{label}: {}, which does not give \
-                 it out, with the value in {} of the snapshot, because {why}; nothing else \
-                 of the object differs (the update stays planned)",
-                crate::import::REPLACES_A_SECRET,
-                snapshot::MISSING_SECRETS_FILE
-            ));
+            }
         }
         if let Some(note) = unwritable(&new) {
             st.note_unwritable(c.holds_unsendable_secret(&new), note);

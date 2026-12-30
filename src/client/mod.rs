@@ -720,3 +720,7 @@ mod revmig;
 /// Second review of the write requests of items 60 to 72 (2c).
 #[cfg(test)]
 mod rev2c;
+
+/// Review of the split of what a write leaves out (release review 5).
+#[cfg(test)]
+mod rev5b;

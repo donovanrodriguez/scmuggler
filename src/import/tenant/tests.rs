@@ -114,6 +114,7 @@ fn tenant_listings_are_read_once_per_collection_and_pass() {
         (&live, &tree),
         &snap,
         &ids,
+        true,
         &mut notes,
         &mut problems,
     )
@@ -257,6 +258,7 @@ fn revten2_a_delete_that_is_a_problem_plans_no_operation() {
         (&live, &tree),
         &snap,
         &ids,
+        true,
         &mut notes,
         &mut problems,
     )
@@ -303,6 +305,7 @@ fn revten2_a_listing_that_cannot_be_read_ends_the_plan_and_is_not_kept() {
         (&broken, &tree),
         &snap,
         &ids,
+        true,
         &mut notes,
         &mut problems,
     );
@@ -370,6 +373,7 @@ fn revten2_what_stays_with_a_parent_is_counted_per_collection() {
         (&live, &tree),
         &snap,
         &ids,
+        true,
         &mut notes,
         &mut problems,
     )
@@ -410,4 +414,226 @@ fn revten2_no_view_is_the_folders_or_the_snippets_collection() {
             );
         }
     }
+}
+
+/// A side in memory that holds the APN profiles of Prisma SD-WAN alone.
+fn apn_side(shown: &str, tsg: &str, profiles: Vec<Value>) -> Snapshot {
+    let airs = side(shown, tsg, Vec::new(), Vec::new());
+    let mut manifest = airs.manifest().clone();
+    manifest.tenant = Some(vec![TenantEntry {
+        api: "sdwan".to_string(),
+        collections: vec!["apnprofiles".to_string()],
+        unavailable: Vec::new(),
+    }]);
+    Snapshot::pulled(
+        shown,
+        Pulled {
+            device_scoped: Vec::new(),
+            manifest,
+            files: vec![(snapshot::tenant_dir("sdwan"), "apnprofiles", profiles)],
+            ids: IdMap::default(),
+            tree: Tree::default(),
+            warnings: Vec::new(),
+            tenant_warnings: Vec::new(),
+            refused_parents: Vec::new(),
+            unread: Default::default(),
+            unserved: Default::default(),
+            left_out: Default::default(),
+        },
+    )
+}
+
+/// An update only for a secret of the file is planned for an object the
+/// comparison compared and found alike, and for no other: not when the
+/// comparison did not look at the tenant level, not for a collection or
+/// an object it reports as left out, and nothing is noted for the record
+/// of such an object either.
+#[test]
+fn a_secret_of_the_file_goes_only_to_an_object_that_was_compared() {
+    const PLACE: &str = "tenant sdwan/apnprofiles/apn/password";
+    let apn = || json!({"name": "apn", "apn": "internet", "password": "listed-masked"});
+    let live = apn_side("tenant:lab", "tsg-lab", vec![apn()]);
+    let mut ids = IdMap::default();
+    ids.record_tenant(
+        "sdwan",
+        "apnprofiles",
+        scope::Listed {
+            name: "apn".to_string(),
+            id: "123456789012345".to_string(),
+            revision: None,
+            names: Vec::new(),
+        },
+    );
+    let tree = Tree::default();
+    let planned = |recorded: Option<&str>, compared: bool, left_out: Option<diff::Item>| {
+        let mut sent = diff::SentBefore {
+            key: [7; 32],
+            tsg_id: "tsg-lab".to_string(),
+            digests: Default::default(),
+        };
+        if let Some(value) = recorded {
+            let digest = sent.digest(PLACE, value);
+            sent.digests.insert(PLACE.to_string(), digest);
+        }
+        let missing = std::sync::Arc::new(diff::MissingSecrets {
+            values: [(PLACE.to_string(), "given by the user".to_string())].into(),
+            records: true,
+            sent: Some(sent),
+            ..Default::default()
+        });
+        let snap = apn_side("snap", "tsg-lab", vec![apn()]).with_missing_secrets(missing.clone());
+        let mut report = diff::compare(&live, &snap, &[]).unwrap();
+        assert!(report.items.is_empty(), "the two are alike");
+        report.items.extend(left_out);
+        let (mut notes, mut problems) = (Vec::new(), Vec::new());
+        let plan = plan_tenant(
+            &report,
+            (&live, &tree),
+            &snap,
+            &ids,
+            compared,
+            &mut notes,
+            &mut problems,
+        )
+        .unwrap();
+        assert_eq!(problems, Vec::<String>::new());
+        let noted = missing.baseline.lock().unwrap().len();
+        (plan.writes.len(), noted, notes)
+    };
+    // The control: a value that differs from the recorded one is sent.
+    let (writes, noted, notes) = planned(Some("an older value"), true, None);
+    assert_eq!((writes, noted), (1, 0), "{notes:?}");
+    // Nothing recorded: noted, not sent. The recorded value: neither.
+    let (writes, noted, notes) = planned(None, true, None);
+    assert_eq!((writes, noted), (0, 1), "{notes:?}");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("this run noted"), "{notes:?}");
+    let (writes, noted, notes) = planned(Some("given by the user"), true, None);
+    assert_eq!((writes, noted, notes.len()), (0, 0, 0), "{notes:?}");
+    // The comparison did not look at the tenant level.
+    for recorded in [Some("an older value"), None] {
+        let (writes, noted, notes) = planned(recorded, false, None);
+        assert_eq!((writes, noted, notes.len()), (0, 0, 0), "{notes:?}");
+    }
+    // The comparison left the API, the collection, or the object out.
+    let whole = |collection| diff::Item::TenantNotCompared {
+        api: "sdwan".to_string(),
+        collection,
+        why: diff::Why::TenantOlderForm(diff::Which::B),
+    };
+    let one_sided = |subject: &str| diff::Item::ShippedOnOneSide {
+        subject: subject.to_string(),
+        why: diff::OneSided::Locked {
+            holder: diff::Which::B,
+        },
+    };
+    for left_out in [
+        whole(None),
+        whole(Some("apnprofiles")),
+        one_sided("tenant sdwan/apnprofiles"),
+        one_sided("tenant sdwan/apnprofiles/apn"),
+    ] {
+        for recorded in [Some("an older value"), None] {
+            let shown = format!("{left_out:?}");
+            let (writes, noted, notes) = planned(recorded, true, Some(left_out.clone()));
+            assert_eq!((writes, noted), (0, 0), "{shown}: {notes:?}");
+        }
+    }
+    // A line about another collection or object keeps nothing back.
+    for other in [
+        whole(Some("ipsecprofiles")),
+        one_sided("tenant sdwan/apnprofiles/other"),
+    ] {
+        let (writes, _, notes) = planned(Some("an older value"), true, Some(other));
+        assert_eq!(writes, 1, "{notes:?}");
+    }
+}
+
+/// An update the comparison asks for whose request would differ from the
+/// tenant's object only in a secret the tenant keeps to itself follows
+/// the same rule: it is sent for a value of the file that differs from
+/// the recorded one, and for no other.
+#[test]
+fn an_update_that_would_only_replace_a_secret_needs_a_changed_value() {
+    const PLACE: &str = "tenant sdwan/apnprofiles/apn/password";
+    let apn = |description: &str| {
+        json!({"name": "apn", "apn": "internet", "description": description,
+               "password": "listed-masked"})
+    };
+    let live = apn_side("tenant:lab", "tsg-lab", vec![apn("theirs")]);
+    let mut ids = IdMap::default();
+    ids.record_tenant(
+        "sdwan",
+        "apnprofiles",
+        scope::Listed {
+            name: "apn".to_string(),
+            id: "123456789012345".to_string(),
+            revision: None,
+            names: Vec::new(),
+        },
+    );
+    let tree = Tree::default();
+    let planned = |recorded: Option<&str>, alike: bool| {
+        let mut sent = diff::SentBefore {
+            key: [7; 32],
+            tsg_id: "tsg-lab".to_string(),
+            digests: Default::default(),
+        };
+        if let Some(value) = recorded {
+            let digest = sent.digest(PLACE, value);
+            sent.digests.insert(PLACE.to_string(), digest);
+        }
+        let missing = std::sync::Arc::new(diff::MissingSecrets {
+            values: [(PLACE.to_string(), "given by the user".to_string())].into(),
+            records: true,
+            sent: Some(sent),
+            ..Default::default()
+        });
+        let snap =
+            apn_side("snap", "tsg-lab", vec![apn("ours")]).with_missing_secrets(missing.clone());
+        let mut report = diff::compare(&live, &snap, &[]).unwrap();
+        // A difference that no request carries: the item stays, and what
+        // the tenant holds equals what the snapshot holds.
+        if alike {
+            let Some(diff::Item::Modified { before, after, .. }) = report.items.first_mut() else {
+                panic!("{:?}", report.items);
+            };
+            *before = after.clone();
+        }
+        let (mut notes, mut problems) = (Vec::new(), Vec::new());
+        let plan = plan_tenant(
+            &report,
+            (&live, &tree),
+            &snap,
+            &ids,
+            true,
+            &mut notes,
+            &mut problems,
+        )
+        .unwrap();
+        assert_eq!(problems, Vec::<String>::new());
+        let noted = missing.baseline.lock().unwrap().len();
+        (plan.writes.len(), noted, notes)
+    };
+    // Something a request carries differs: the update goes out with the
+    // secret of the file, whatever the record says.
+    for recorded in [None, Some("given by the user"), Some("an older value")] {
+        let (writes, noted, notes) = planned(recorded, false);
+        assert_eq!((writes, noted), (1, 0), "{recorded:?}: {notes:?}");
+    }
+    // Only the secret would differ.
+    let (writes, noted, notes) = planned(Some("an older value"), true);
+    assert_eq!((writes, noted), (1, 0), "{notes:?}");
+    let (writes, noted, notes) = planned(None, true);
+    assert_eq!((writes, noted), (0, 1), "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("this run noted")),
+        "{notes:?}"
+    );
+    let (writes, noted, notes) = planned(Some("given by the user"), true);
+    assert_eq!((writes, noted), (0, 0), "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("change that value")),
+        "{notes:?}"
+    );
 }

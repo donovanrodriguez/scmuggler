@@ -455,7 +455,14 @@ pub fn run_saving(
         tenant_secrets,
     } = read_tenant(tenant_name, &snap, (&reading, &wanted), connect)?;
     let secrets = (tsg_id.as_str(), tenant_secrets);
-    let sent = read_sent(&snap, &tsg_id, client.sent_key())?;
+    let SentRead {
+        sent,
+        restarted,
+        distrusted,
+    } = read_sent_saying(&snap, &tsg_id, client.sent_key())?;
+    if let Some(why) = &distrusted {
+        let _ = writeln!(notices, "warning: {why}");
+    }
     let sides = pair_sides((live, snap), secrets, sent, &renames, &mut mode, notices)?;
     let (live, snap, given) = sides;
     // `--tenant-api` limits the tenant side through its client; the snapshot
@@ -511,6 +518,27 @@ pub fn run_saving(
     note_new_passwords(&mut plan);
     plan.sent = secrets_to_record(&plan, &snap, &given);
     note_sent_secrets(&mut plan);
+    if restarted {
+        plan.info.push(format!(
+            "{} of the snapshot holds entries for this tenant that were not made with the \
+             credentials of this run (a client secret that changed), so they are not used: \
+             the record is started again, and no secret of {} is sent to an object the \
+             tenant already has only because of them",
+            snapshot::SENT_SECRETS_FILE,
+            snapshot::MISSING_SECRETS_FILE
+        ));
+    }
+    // The values the file gives for objects the tenant already has are
+    // noted and not sent. A record that cannot be written changes no
+    // plan: the next import notes them again.
+    if let Err(e) = record_baseline(&snap, &given) {
+        let _ = writeln!(
+            notices,
+            "warning: the record of the values in {} could not be written ({e:#}); the next \
+             import of this snapshot notes them again and sends none of them",
+            snapshot::MISSING_SECRETS_FILE
+        );
+    }
     for w in &plan.warnings {
         let _ = writeln!(notices, "warning: {w}");
     }
@@ -711,14 +739,14 @@ fn finish(
         let _ = notices.write_all(unseen_report(plan, &applied, &text).as_bytes());
     }
     // The tenant was changed by now, so a record that cannot be written
-    // is said and never fails the run: the next import then sends those
-    // secrets once more.
-    if let Err(e) = record_sent(plan, applied.applied) {
+    // is said and never fails the run.
+    if let Err(e) = record_sent(plan, applied.applied, client.sent_key()) {
         let _ = writeln!(
             notices,
             "warning: the record of the secrets that were sent could not be written ({e:#}); \
-             the next import of this snapshot plans an update for each object that got a \
-             secret from {} in this run",
+             the record keeps what it held for the objects that got a secret from {} in \
+             this run, so a later import may send such a secret once more, or take the \
+             value the file has then for the one that was sent",
             snapshot::MISSING_SECRETS_FILE
         );
     }
@@ -798,6 +826,7 @@ pub use report::*;
 #[cfg(test)]
 pub(crate) use secrets::passwords_into;
 use secrets::*;
+pub(crate) use sent::is_digest;
 pub use sent::SentSecrets;
 use sent::*;
 use tenant::*;
