@@ -111,22 +111,37 @@ pub fn shipped_on_one_side<'a>(item: &Item, shown: &dyn Fn(&Which) -> &'a str) -
             printable(parent),
             shown(&other_side(*side))
         ),
-        OneSided::ParentOnlyUnread { side, parent } => format!(
-            "{subject}: {} did not read this collection for `{}` (the API refused that listing \
-             while it answered for other objects, which may be a passing failure), and {} has \
-             no `{}`, so what belongs to it here is missing from {} and is neither compared \
-             nor created; export {} again",
+        OneSided::ParentOnlyUnread {
+            side, collections, ..
+        } => format!(
+            "{subject}: only {} holds it, and the API refused to list {} for it when {} was \
+             read, while it answered for other objects (which may be a passing failure), so \
+             what belongs to it there is not known: it is not compared, an import from {} \
+             does not create it, and an import into {} leaves this object alone; read {} again",
             shown(side),
-            printable(parent),
-            shown(&other_side(*side)),
-            printable(parent),
+            collections.join(", "),
+            shown(side),
+            shown(side),
             shown(side),
             shown(side)
         ),
         OneSided::NamesUnread { side, collection } => format!(
-            "{subject}: names an object of `{collection}`, which {} did not read for every \
-             object it belongs to (the API refused a listing), so the sides differ there only \
-             in what was read; not compared",
+            "{subject}: names an object of `{collection}` that {} holds only by its id, because \
+             {} did not read `{collection}` for every object it belongs to (the API refused a \
+             listing), where {} names an object that was not read there, so the sides cannot be \
+             compared in that reference; the object is not compared, also not in what else it \
+             holds",
+            shown(side),
+            shown(side),
+            shown(&other_side(*side))
+        ),
+        OneSided::OnlyNamesUnread { side, collection } => format!(
+            "{subject}: only {} holds it, and it names an object of `{collection}` by an id \
+             where a name belongs, because {} did not read `{collection}` for every object it \
+             belongs to (the API refused a listing), so it is not compared, and an import \
+             neither creates nor deletes it; read {} again",
+            shown(side),
+            shown(side),
             shown(side)
         ),
     })

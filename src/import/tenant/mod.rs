@@ -188,6 +188,30 @@ struct Outputs<'s> {
     plan: &'s mut TenantPlan,
 }
 
+/// The objects of `api` that only the tenant holds and for which the
+/// report has the line about the collections the tenant read did not list
+/// for them.
+fn said_unread(
+    api: &TenantApi,
+    report: &diff::Report,
+) -> BTreeMap<(&'static str, String), Vec<&'static str>> {
+    let lines = report.items.iter().filter_map(|item| match item {
+        diff::Item::ShippedOnOneSide {
+            why:
+                diff::OneSided::ParentOnlyUnread {
+                    side: diff::Which::A,
+                    api: of_api,
+                    of,
+                    parent,
+                    collections,
+                },
+            ..
+        } if *of_api == api.name => Some(((*of, parent.clone()), collections.clone())),
+        _ => None,
+    });
+    lines.collect()
+}
+
 /// Plans the changes of one API: the changes of the report, what the
 /// tenant holds and what is locked, then the writes of each collection in
 /// registry order, and then the deletes in reverse order.
@@ -219,6 +243,7 @@ fn plan_tenant_api(api: &'static TenantApi, inputs: &Inputs, out: &mut Outputs) 
         held,
         locked: find_locked(api, listings)?,
         member_locked: find_member_locked(api, snap, listings)?,
+        said_unread: said_unread(api, report),
     };
     // Writes, collection by collection, so that a reference is checked
     // against what the earlier collections will hold after the plan.
