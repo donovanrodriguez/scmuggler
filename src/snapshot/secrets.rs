@@ -724,6 +724,11 @@ pub fn hide_stored_anywhere(v: &mut Value) {
 /// cannot carry in a form a tenant takes, by the place of each.
 pub const MISSING_SECRETS_FILE: &str = "missing-secrets.yaml";
 
+/// The file of a snapshot directory that records, for each tenant and
+/// place, a keyed digest of the secret of `MISSING_SECRETS_FILE` that an
+/// import last sent there. It holds no secret.
+pub const SENT_SECRETS_FILE: &str = "sent-secrets.yaml";
+
 /// Puts one text the API listed for a secret into the plain form (see
 /// `encode_listed_secrets`).
 fn encode_listed(v: &mut Value) {
@@ -810,6 +815,73 @@ pub fn secret_values(v: &Value, secrets: &[&str]) -> Vec<Value> {
     let mut found = Vec::new();
     secret_places(v, secrets, &mut |at| found.push(at.clone()));
     found
+}
+
+/// Which secret places of a pair count as a secret that cannot be
+/// compared: the side that holds the placeholder does not have the secret,
+/// so nothing shows whether the two differ there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unseen {
+    /// The placeholder on either side against a text in the plain form on
+    /// the other: a comparison of two sides, of which either can be the
+    /// one that was not given the secret.
+    AgainstPlain,
+    /// The placeholder on the first side against whatever the second
+    /// holds: the first is the tenant, which keeps the secret to itself,
+    /// and the second is what a write would send.
+    OnFirst,
+}
+
+impl Unseen {
+    fn hides(self, first: &Value, second: &Value) -> bool {
+        let hidden = |v: &Value| v.as_str() == Some(SECRET_PLACEHOLDER);
+        match self {
+            Unseen::AgainstPlain => {
+                (hidden(first) && plain_text(second).is_some())
+                    || (hidden(second) && plain_text(first).is_some())
+            }
+            Unseen::OnFirst => hidden(first),
+        }
+    }
+}
+
+/// True when the secret places of `first` and `second` are seen to
+/// differ: the two do not have the same places, or a pair of values is
+/// unequal and is no secret that cannot be compared (`unseen`).
+pub fn secrets_seen_to_differ(
+    first: &Value,
+    second: &Value,
+    secrets: &[&str],
+    unseen: Unseen,
+) -> bool {
+    let (at_first, at_second) = (
+        secret_values(first, secrets),
+        secret_values(second, secrets),
+    );
+    at_first.len() != at_second.len()
+        || at_first
+            .iter()
+            .zip(&at_second)
+            .any(|(x, y)| x != y && !unseen.hides(x, y))
+}
+
+/// True when `first` and `second` are the same but for secrets that
+/// cannot be compared (`unseen`): equal outside the secret places, and
+/// not seen to differ in them.
+pub fn differ_at_most_in_unseen_secrets(
+    first: &Value,
+    second: &Value,
+    secrets: &[&str],
+    unseen: Unseen,
+) -> bool {
+    let hidden = |v: &Value| {
+        let mut v = v.clone();
+        hide_secret_values(&mut v, secrets);
+        v
+    };
+    !secrets.is_empty()
+        && hidden(first) == hidden(second)
+        && !secrets_seen_to_differ(first, second, secrets, unseen)
 }
 
 /// Puts `SECRET_PLACEHOLDER` in place of every value at a `secrets` path of

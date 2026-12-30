@@ -178,6 +178,9 @@ pub struct Plan {
     /// others under a heading of their own; a note without an entry is
     /// listed among the other notes.
     pub quiet: BTreeMap<String, Quiet>,
+    /// The secrets of the file of missing secrets that the operations
+    /// carry, which an apply records once they were sent.
+    pub sent: SentSecrets,
 }
 
 /// What kind of note a note of a plan is, where the planner recorded one
@@ -448,7 +451,9 @@ pub fn run_saving(
         tenant_secrets,
     } = read_tenant(tenant_name, &snap, (&reading, &wanted), connect)?;
     let secrets = (tsg_id.as_str(), tenant_secrets);
-    let (live, snap, given) = pair_sides((live, snap), secrets, &renames, &mut mode, notices)?;
+    let sent = read_sent(&snap, &tsg_id, client.sent_key())?;
+    let sides = pair_sides((live, snap), secrets, sent, &renames, &mut mode, notices)?;
+    let (live, snap, given) = sides;
     // `--tenant-api` limits the tenant side through its client; the snapshot
     // drops the other APIs the same way, so they get no note.
     let snap = snap.with_tenant_apis(client.tenant_apis());
@@ -501,6 +506,8 @@ pub fn run_saving(
         issuer_absent(body, place, &arrivals).unwrap_or(false)
     });
     note_new_passwords(&mut plan);
+    plan.sent = secrets_to_record(&plan, &snap, &given);
+    note_sent_secrets(&mut plan);
     for w in &plan.warnings {
         let _ = writeln!(notices, "warning: {w}");
     }
@@ -700,6 +707,18 @@ fn finish(
     {
         let _ = notices.write_all(unseen_report(plan, &applied, &text).as_bytes());
     }
+    // The tenant was changed by now, so a record that cannot be written
+    // is said and never fails the run: the next import then sends those
+    // secrets once more.
+    if let Err(e) = record_sent(plan, applied.applied) {
+        let _ = writeln!(
+            notices,
+            "warning: the record of the secrets that were sent could not be written ({e:#}); \
+             the next import of this snapshot plans an update for each object that got a \
+             secret from {} in this run",
+            snapshot::MISSING_SECRETS_FILE
+        );
+    }
     match &applied.failure {
         None => Ok(()),
         Some(failure) => bail!(
@@ -753,6 +772,7 @@ mod refs;
 mod render;
 mod report;
 mod secrets;
+mod sent;
 mod tenant;
 mod tenant_text;
 
@@ -775,6 +795,8 @@ pub use report::*;
 #[cfg(test)]
 pub(crate) use secrets::passwords_into;
 use secrets::*;
+pub use sent::SentSecrets;
+use sent::*;
 use tenant::*;
 use tenant_text::*;
 

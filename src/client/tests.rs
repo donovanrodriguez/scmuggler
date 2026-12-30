@@ -6595,11 +6595,11 @@ mod other_shapes {
         }
         // A value that is no object is left as it is and is no panic.
         let mut text = json!("x");
-        routing.drop_refused_empties(&mut text);
+        routing.drop_unsent(&mut text);
         assert_eq!(text, json!("x"));
         // A collection without the field sends its empty lists.
         let mut group = json!({"name": "g", "static": [], "outbound_routes_for_services": []});
-        of("address-groups").drop_refused_empties(&mut group);
+        of("address-groups").drop_unsent(&mut group);
         assert_eq!(
             group,
             json!({"name": "g", "static": [], "outbound_routes_for_services": []})
@@ -6940,7 +6940,7 @@ mod other_shapes {
                 {"name": "tunnel-mtu", "value": ["1400"]},
             ]},
         });
-        profiles.drop_refused_empties(&mut body);
+        profiles.drop_unsent(&mut body);
         assert_eq!(
             body,
             json!({
@@ -6953,10 +6953,10 @@ mod other_shapes {
         );
         // Another value of `os` is sent.
         let mut named = json!({"name": "p", "os": ["Windows"]});
-        profiles.drop_refused_empties(&mut named);
+        profiles.drop_unsent(&mut named);
         assert_eq!(named["os"], json!(["Windows"]));
         let mut two = json!({"name": "p", "os": ["any", "Mac"]});
-        profiles.drop_refused_empties(&mut two);
+        profiles.drop_unsent(&mut two);
         assert_eq!(two["os"], json!(["any", "Mac"]));
         // No other collection has either rule.
         let with: Vec<&str> = all_collections()
@@ -11440,22 +11440,22 @@ mod rev72_mut {
         for name in ["ipsec-tunnels", "ike-gateways"] {
             let c = of(name);
             let mut body = json!({"name": "t", "ipv6": false});
-            c.drop_refused_empties(&mut body);
+            c.drop_unsent(&mut body);
             assert_eq!(body, json!({"name": "t"}), "{name}");
             let mut body = json!({"name": "t", "ipv6": true});
-            c.drop_refused_empties(&mut body);
+            c.drop_unsent(&mut body);
             assert_eq!(body, json!({"name": "t", "ipv6": true}), "{name}");
         }
         let c = of("ike-gateways");
         let mut body =
             json!({"name": "g", "protocol": {"version": "ikev2-preferred", "ikev2": {}}});
-        c.drop_refused_empties(&mut body);
+        c.drop_unsent(&mut body);
         assert_eq!(body, json!({"name": "g", "protocol": {"ikev2": {}}}));
         let mut body = json!({"name": "g", "protocol": {"version": "ikev1"}});
-        c.drop_refused_empties(&mut body);
+        c.drop_unsent(&mut body);
         assert_eq!(body, json!({"name": "g", "protocol": {"version": "ikev1"}}));
         let mut body = json!({"name": "t", "ipv6": false});
-        of("addresses").drop_refused_empties(&mut body);
+        of("addresses").drop_unsent(&mut body);
         assert_eq!(body, json!({"name": "t", "ipv6": false}));
         let c = of("ssl-decryption-settings");
         let mut body = json!({"ssl_decrypt": {
@@ -11463,7 +11463,7 @@ mod rev72_mut {
             "forward_untrust_certificate": {"rsa": "ca"},
             "trusted_root_CA": [],
         }});
-        c.drop_refused_empties(&mut body);
+        c.drop_unsent(&mut body);
         assert_eq!(
             body,
             json!({"ssl_decrypt": {
@@ -11472,7 +11472,7 @@ mod rev72_mut {
             }})
         );
         let mut body = json!({"folder": "f"});
-        c.drop_refused_empties(&mut body);
+        c.drop_unsent(&mut body);
         assert_eq!(body, json!({"folder": "f"}));
     }
 }

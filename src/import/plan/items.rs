@@ -1413,6 +1413,22 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
         Ok(Some(draft))
     }
 
+    /// Why a secret of `after` that came from the file of missing secrets
+    /// is to be sent to an object the tenant has: the record of what
+    /// earlier imports sent does not hold its value. `None` when every
+    /// such value is the one sent last, when no secret came from the
+    /// file, and when nothing records what was sent.
+    fn unsent_file_secret(&self, s: &Subject, after: &Value) -> Option<&'static str> {
+        let snap = self.pass.inp.snap;
+        let states = snap.file_secrets_sent(s.c.name, &s.loc.place.folder, after)?;
+        if states.contains(&diff::Sent::Other) {
+            return Some("that value differs from the one sent to this tenant before");
+        }
+        states
+            .contains(&diff::Sent::Never)
+            .then_some("that value was not sent to this tenant before")
+    }
+
     /// The bodies of an update as the tenant has the object and as the
     /// snapshot has it. `None` when the update is not planned: a rule without
     /// content, a difference no write sends, a body no request carries, a
@@ -1508,20 +1524,6 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             ));
             return None;
         }
-        if only_unseen_secrets_differ(&old, &new, c.secret.paths) {
-            let note = format!(
-                "{label}: differs at most in a secret the tenant does not give out, so \
-                 whether the secret changed cannot be seen; not planned (to change the \
-                 secret, set it in the product)"
-            );
-            st.quiet.insert(note.clone(), Quiet::NotCompared);
-            st.note_once(note);
-            return None;
-        }
-        if let Some(note) = unwritable(&new) {
-            st.note_unwritable(c.holds_unsendable_secret(&new), note);
-            return None;
-        }
         // An update is a PUT of the whole object, so a body without
         // the secret would remove the one the tenant holds.
         // An import of a certificate leaves the key as it is.
@@ -1543,6 +1545,44 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             let blocked = |v: &Value| c.holds_unsendable_secret(v);
             snapshot::carries_secrets_of(old, &given, c.secret.paths, &blocked)
         };
+        if snapshot::differ_at_most_in_unseen_secrets(
+            &old,
+            &new,
+            c.secret.paths,
+            snapshot::Unseen::OnFirst,
+        ) {
+            // The tenant never gives such a secret back, so the only
+            // thing that tells a value the user corrected in the file
+            // from the one the tenant has is the record of what was
+            // sent. The update is planned when the file covers every
+            // secret of the tenant's object and one of its values is not
+            // the one sent last.
+            let news = match c.secret.keyed.is_none() && carried(&old) {
+                true => self.unsent_file_secret(s, after),
+                false => None,
+            };
+            let Some(why) = news else {
+                let note = format!(
+                    "{label}: differs at most in a secret the tenant does not give out, so \
+                     whether the secret changed cannot be seen; not planned (to change the \
+                     secret, set it in the product)"
+                );
+                st.quiet.insert(note.clone(), Quiet::NotCompared);
+                st.note_once(note);
+                return None;
+            };
+            st.note_once(format!(
+                "{label}: {}, which does not give \
+                 it out, with the value in {} of the snapshot, because {why}; nothing else \
+                 of the object differs (the update stays planned)",
+                crate::import::REPLACES_A_SECRET,
+                snapshot::MISSING_SECRETS_FILE
+            ));
+        }
+        if let Some(note) = unwritable(&new) {
+            st.note_unwritable(c.holds_unsendable_secret(&new), note);
+            return None;
+        }
         if c.secret.keyed.is_none() && c.holds_unsendable_secret(&old) && !carried(&old) {
             st.note_once(format!(
                 "{label}: the tenant's object holds a secret and the snapshot's does \
@@ -1926,7 +1966,7 @@ pub(in crate::import) fn body(c: &Collection, value: &Value) -> Option<Value> {
             fields.remove(*key);
         }
     }
-    c.drop_refused_empties(&mut body);
+    c.drop_unsent(&mut body);
     c.keep_sent(&mut body);
     Some(body)
 }
@@ -2085,25 +2125,4 @@ fn not_compared_texts<'s>(item: &Item, shown: &dyn Fn(&Which) -> &'s str) -> Vec
             .collect(),
         _ => diff::shipped_on_one_side(item, shown).into_iter().collect(),
     }
-}
-
-/// True when `old` and `new` are the same but for secret places where the
-/// tenant's object holds no text that can be compared (the placeholder),
-/// so nothing shows that the two differ.
-fn only_unseen_secrets_differ(old: &Value, new: &Value, secrets: &[&str]) -> bool {
-    let hidden = |v: &Value| {
-        let mut v = v.clone();
-        snapshot::hide_secret_values(&mut v, secrets);
-        v
-    };
-    if secrets.is_empty() || hidden(old) != hidden(new) {
-        return false;
-    }
-    let theirs = snapshot::secret_values(old, secrets);
-    let ours = snapshot::secret_values(new, secrets);
-    theirs.len() == ours.len()
-        && theirs
-            .iter()
-            .zip(&ours)
-            .all(|(t, o)| t == o || t.as_str() == Some(snapshot::SECRET_PLACEHOLDER))
 }

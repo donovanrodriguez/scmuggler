@@ -61,6 +61,7 @@ pub(super) fn finish(
         notes: st.notes,
         warnings: report.warnings,
         tenant_ids: tenant.ids,
+        sent: Default::default(),
         info: {
             let mut info = tenant.info;
             info.append(&mut order_info);

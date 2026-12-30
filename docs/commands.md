@@ -537,8 +537,6 @@ Each key is the folder (or `snippet <name>`), the collection, the object,
 and the field. Write the secret between the quotes and run the import
 again: the object is then created with it, and the plan shows `<secret>` in
 its place and names the objects that get a secret from the file. An object
-the tenant already has is updated when the file gives a secret for every
-secret field the tenant's object holds, so the update removes none. An object
 whose line is still empty is left out with a `?` line, and so is what names
 it. The file also takes the path of each training
 file of a DLP document type and of each file a Prisma Access Browser rule
@@ -562,9 +560,44 @@ for such an object starts with `tenant <api>/`:
 tenant sdwan/apnprofiles/branch-apn/password: ""
 ```
 
-A new object is created once every one of its lines has a value. An
-object the tenant has is updated only when it differs in another field,
-and the update then carries the values of the file.
+A new object is created once every one of its lines has a value.
+
+A tenant never gives such a secret back, so an import cannot see whether an
+object the tenant already has holds the value of the file. scmuggler
+therefore remembers what it sent: an apply writes `sent-secrets.yaml` (mode
+600) next to `missing-secrets.yaml`, with one line per tenant and place and
+a digest of the value that was sent. The digest is keyed with the tenant's
+client secret, so the file holds no secret and does not let anyone test a
+guess of one without that client secret.
+
+```
+"1234567890 context-collectors/ike-gateways/branch-gw/authentication.pre_shared_key.key": 5f0c...
+```
+
+An object the tenant already has, and that differs in nothing else, is
+updated when the file gives a value for every secret field the tenant's
+object holds (an update is a write of the whole object, so it removes no
+secret this way) and one of those values is not the one recorded as sent to
+that tenant. So to correct a secret, change its line in
+`missing-secrets.yaml` and run the import again: the plan has one update for
+the object, a `?` line that says the update replaces a secret of the tenant
+and whether the value was never sent or differs from the one sent before,
+and never the value. After the apply the record holds the new digest and
+the next run plans nothing. An object that differs in another field is
+updated as always, with the values of the file.
+
+A dry run never writes the record. `--apply-plan` writes it for the plan it
+sends. Only an operation that was applied is recorded. When the record
+cannot be written after an apply (a snapshot directory that is read-only),
+the apply still succeeds with a warning, and the next import plans those
+updates once more. The same happens once for each such object on the first
+import after the record is deleted, after the tenant's client secret
+changed, and with a snapshot whose secrets were applied by a version from
+before the record existed: the value in the file is sent again. Two tenants
+that are fed from one snapshot directory have their own lines. An import of
+a converted snapshot only creates, so it sends no secret to an object that
+exists. The password of a local user and the key of an SD-WAN IPsec profile
+of the tenant are never replaced from the file.
 
 A snapshot from an earlier version holds `<secret not exported>` in those
 places and is read as before. A scmuggler from before this change refuses a
@@ -682,6 +715,16 @@ compare as equal. The same holds for the stored secrets of two different
 tenants: each tenant stores a secret in a form of its own, so the two forms
 differ also when the secrets are equal, and `diff` says on stderr that it
 did not compare them.
+
+What the server adds on its own to an object that was written without it is
+no difference either, as `import` plans nothing for it: `ipv6: false` of an
+IPsec tunnel or an IKE gateway, the IKE version `ikev2-preferred` of a
+gateway, the two forward trust objects of decryption settings when they are
+empty, and `override: true` of an object that a folder above also defines.
+A pair that differs elsewhere is an `M` line, and its body shows these lines
+as the two sides hold them. What an object overrides (`override_loc`,
+`override_type`) is compared, and so is what the API lists and a request
+cannot carry, such as an empty list.
 
 `A` is an object only the second side has, `D` one only the first side has,
 and `M` one that differs, followed by a unified diff of its YAML. By default

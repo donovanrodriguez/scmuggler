@@ -722,7 +722,7 @@ fn write_body_in(
         }
     }
     let mut body = Value::from(map);
-    collection.drop_refused_empties(&mut body);
+    collection.drop_unsent(&mut body);
     Ok(body)
 }
 

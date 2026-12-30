@@ -132,10 +132,18 @@ fn revset_ok_the_state_after_an_apply_plans_nothing_and_has_one_note() {
     assert_eq!(plan.notes.len(), 1, "{:#?}", plan.notes);
     assert!(!render(&plan).contains("hunter2"));
     // Without the file both sides hold the placeholder.
-    let plan = pair("ike-gateways", theirs, ours, true, &[]);
+    let plan = pair("ike-gateways", theirs.clone(), ours.clone(), true, &[]);
     assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
     assert_eq!(noted(&plan, UNSEEN), 0, "{:#?}", plan.notes);
-    assert_eq!(noted(&plan, UNSENT), 1, "{:#?}", plan.notes);
+    // The default alone is the same object for the comparison, so the
+    // pair is no item and gets no note.
+    assert_eq!(noted(&plan, UNSENT), 0, "{:#?}", plan.notes);
+    assert!(plan.notes.is_empty(), "{:#?}", plan.notes);
+    // Next to a key that is shown and never sent, the note names the
+    // default.
+    let marked = with(theirs.clone(), json!({"override_loc": "All"}));
+    let plan = pair("ike-gateways", marked, ours.clone(), true, &[]);
+    assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
     assert_eq!(
         noted(&plan, "protocol.version (when it is `ikev2-preferred`)"),
         1,
@@ -337,7 +345,9 @@ fn revset_ok_keys_and_new_secrets_get_no_note_about_an_unseen_secret() {
 
 /// Control that pins a limit of the change: a value the user corrects in
 /// the file of missing secrets for an object the tenant already has is
-/// never sent while nothing else differs; the note is all the plan says.
+/// not sent while nothing else differs and nothing records what was sent
+/// before (a snapshot without a directory); the note is all the plan
+/// says. With the record of `sent-secrets.yaml` it is sent (`sent.rs`).
 #[test]
 fn revset_ok_a_corrected_value_of_the_file_is_not_sent_to_an_object_that_exists() {
     let theirs = with(ldap("dc=x", json!(STORED_B)), json!({"override": true}));

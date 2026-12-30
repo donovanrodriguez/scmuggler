@@ -504,3 +504,7 @@ mod rev66_mut;
 /// Review of the fixes of 2026-12-29.
 #[cfg(test)]
 mod revrel;
+
+/// The one definition of a secret that cannot be compared (`Unseen`).
+#[cfg(test)]
+mod unseen;

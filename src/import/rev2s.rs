@@ -41,6 +41,7 @@ fn plan_of_a_target_update() -> Plan {
         notes: Vec::new(),
         warnings: Vec::new(),
         tenant_ids: TenantIds::new(),
+        sent: Default::default(),
         info: Vec::new(),
         quiet: BTreeMap::new(),
     }

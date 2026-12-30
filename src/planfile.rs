@@ -22,7 +22,7 @@ use std::path::Path;
 
 use crate::client;
 use crate::error::{bail, Context, Result};
-use crate::import::{Anchor, LeftOut, Op, Plan, Quiet, Target, TenantAt, TenantIds};
+use crate::import::{Anchor, LeftOut, Op, Plan, Quiet, SentSecrets, Target, TenantAt, TenantIds};
 use crate::json::{self, Map, Value};
 use crate::scope;
 use crate::sha256;
@@ -204,7 +204,54 @@ fn plan_value(plan: &Plan, planned_at: u64) -> Value {
         ("quiet", Value::Array(quiet)),
         ("info", strings(&plan.info)),
         ("tenant_ids", Value::Array(ids)),
+        ("sent", sent_value(&plan.sent)),
     ])
+}
+
+/// The secrets of the file of missing secrets a plan carries: the record
+/// file and, for each, the index of its operation, its entry, and the
+/// digest of its value.
+fn sent_value(sent: &SentSecrets) -> Value {
+    let entries = sent
+        .entries
+        .iter()
+        .map(|(index, entry, digest)| {
+            object(vec![
+                ("op", Value::from(*index as u64)),
+                ("entry", Value::from(entry.as_str())),
+                ("digest", Value::from(digest.as_str())),
+            ])
+        })
+        .collect();
+    object(vec![
+        ("file", Value::from(sent.file.as_str())),
+        ("entries", Value::Array(entries)),
+    ])
+}
+
+fn sent_of(body: &Value, ops: usize) -> Result<SentSecrets> {
+    // A plan from before the record existed carries nothing to record.
+    let Some(sent) = body.get("sent") else {
+        return Ok(SentSecrets::default());
+    };
+    let what = "`sent` of the plan";
+    let mut entries = Vec::new();
+    for entry in list(sent, "entries", what)? {
+        let what = "an entry of `sent`";
+        let index = entry.get("op").and_then(Value::as_u64);
+        let Some(index) = index.map(|i| i as usize).filter(|i| *i < ops) else {
+            return bad("an entry of `sent` names no operation of the plan");
+        };
+        let digest = text_of(entry, "digest", what)?;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return bad("an entry of `sent` holds no digest");
+        }
+        entries.push((index, text_of(entry, "entry", what)?, digest));
+    }
+    Ok(SentSecrets {
+        file: text_of(sent, "file", what)?,
+        entries,
+    })
 }
 
 /// The signature of a plan's JSON text under `key`, as hex.
@@ -649,8 +696,10 @@ pub fn decode(text: &str, key: &[u8]) -> Result<Saved> {
         };
         quiet.insert(text_of(entry, "note", what)?, kind);
     }
+    let sent = sent_of(body, ops.len())?;
     Ok(Saved {
         plan: Plan {
+            sent,
             source: pair(body, "source")?,
             target: pair(body, "target")?,
             ops,
@@ -825,6 +874,7 @@ mod tests {
             ],
             warnings: Vec::new(),
             tenant_ids: TenantIds::new(),
+            sent: Default::default(),
             info: vec!["an info line".to_string()],
             quiet: BTreeMap::new(),
         };
@@ -888,6 +938,48 @@ mod tests {
 
     fn refused(text: &str) -> String {
         format!("{:#}", decode(text, KEY).unwrap_err())
+    }
+
+    /// The secrets a plan is to record come back with it, a plan without
+    /// the key carries none, and an entry that names no operation or
+    /// holds no digest is refused.
+    #[test]
+    fn the_secrets_to_record_come_back_and_are_checked() {
+        let mut plan = plan();
+        let digest = "0f".repeat(32);
+        plan.sent = SentSecrets {
+            file: "/snap/sent-secrets.yaml".to_string(),
+            entries: vec![(0, "tsg-lab Shared/x/y/z".to_string(), digest.clone())],
+        };
+        let saved = decode(&encode(&plan, 1_000, KEY), KEY).unwrap();
+        assert_eq!(saved.plan.sent, plan.sent);
+        let without = edited(|b| {
+            b.as_object_mut().unwrap().remove("sent");
+        });
+        assert_eq!(
+            decode(&without, KEY).unwrap().plan.sent,
+            SentSecrets::default()
+        );
+        let entry = |op: u64, digest: &str| {
+            let digest = digest.to_string();
+            edited(move |b| {
+                let entry = object(vec![
+                    ("op", Value::from(op)),
+                    ("entry", Value::from("tsg-lab Shared/x/y/z")),
+                    ("digest", Value::from(digest.as_str())),
+                ]);
+                let sent = object(vec![
+                    ("file", Value::from("/snap/sent-secrets.yaml")),
+                    ("entries", Value::Array(vec![entry])),
+                ]);
+                b.as_object_mut().unwrap().insert("sent".to_string(), sent);
+            })
+        };
+        assert!(decode(&entry(0, &digest), KEY).is_ok());
+        let far = decode(&entry(99, &digest), KEY).unwrap_err().to_string();
+        assert!(far.contains("names no operation"), "{far}");
+        let short = decode(&entry(0, "abc"), KEY).unwrap_err().to_string();
+        assert!(short.contains("holds no digest"), "{short}");
     }
 
     #[test]
@@ -1345,6 +1437,7 @@ mod tests {
                 notes: Vec::new(),
                 warnings: Vec::new(),
                 tenant_ids: TenantIds::new(),
+                sent: Default::default(),
                 info: Vec::new(),
                 quiet: BTreeMap::new(),
             }
@@ -1407,6 +1500,7 @@ mod tests {
                 notes: Vec::new(),
                 warnings: Vec::new(),
                 tenant_ids: TenantIds::new(),
+                sent: Default::default(),
                 info: Vec::new(),
                 quiet: BTreeMap::new(),
             }

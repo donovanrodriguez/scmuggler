@@ -425,72 +425,70 @@ impl Collection {
         self
     }
 
-    /// Removes from a write body the keys the API refuses with an empty
-    /// array (`unsent_when_empty`).
-    pub fn drop_refused_empties(&self, body: &mut Value) {
-        if let Some(fields) = body.as_object_mut() {
-            for key in self.write.unsent_when_empty {
-                if matches!(fields.get(*key), Some(Value::Array(items)) if items.is_empty()) {
-                    fields.remove(*key);
-                }
-            }
-            for key in self.write.unsent_when_false {
-                if fields.get(*key) == Some(&Value::Bool(false)) {
-                    fields.remove(*key);
-                }
-            }
-            for (key, word) in self.write.unsent_words {
-                let only_the_word = matches!(
-                    fields.get(*key),
-                    Some(Value::Array(items)) if items.len() == 1 && items[0].as_str() == Some(word)
-                );
-                if only_the_word {
-                    fields.remove(*key);
-                }
-            }
+    /// Takes out of a body what a write leaves out: what the server adds on
+    /// its own (`drop_server_added`), what the API lists and refuses in a
+    /// request (`drop_refused`), and the entries a request does not take
+    /// (`keep_sent_entries`).
+    pub fn drop_unsent(&self, body: &mut Value) {
+        self.drop_refused(body);
+        self.drop_server_added(body);
+        self.keep_sent_entries(body);
+    }
+
+    /// Takes out what the server adds on its own to an object that was
+    /// written without it, so that an object with it and one without it
+    /// are the same object: a `false` flag (`unsent_when_false`), an empty
+    /// object (`unsent_empty_objects`), and a default written out
+    /// (`unsent_defaults`).
+    pub fn drop_server_added(&self, body: &mut Value) {
+        for key in self.write.unsent_when_false {
+            remove_at(body, key, |v| v == &Value::Bool(false));
         }
         for path in self.write.unsent_empty_objects {
-            let (above, key) = path.rsplit_once('.').unwrap_or(("", path));
-            let mut at = Some(&mut *body);
-            for part in above.split('.').filter(|p| !p.is_empty()) {
-                at = at
-                    .and_then(|v| v.as_object_mut())
-                    .and_then(|o| o.get_mut(part));
-            }
-            if let Some(fields) = at.and_then(|v| v.as_object_mut()) {
-                if matches!(fields.get(key), Some(Value::Object(o)) if o.is_empty()) {
-                    fields.remove(key);
-                }
-            }
+            remove_at(
+                body,
+                path,
+                |v| matches!(v, Value::Object(o) if o.is_empty()),
+            );
         }
         for (path, default) in self.write.unsent_defaults {
-            let (above, key) = path.rsplit_once('.').unwrap_or(("", path));
-            let mut at = Some(&mut *body);
-            for part in above.split('.').filter(|p| !p.is_empty()) {
-                at = at
-                    .and_then(|v| v.as_object_mut())
-                    .and_then(|o| o.get_mut(part));
-            }
-            if let Some(fields) = at.and_then(|v| v.as_object_mut()) {
-                if fields.get(key).and_then(Value::as_str) == Some(default) {
-                    fields.remove(key);
-                }
-            }
+            remove_at(body, path, |v| v.as_str() == Some(default));
         }
-        if let Some(SentEntries { path, names, .. }) = self.write.sent_entries {
-            let mut at = Some(&mut *body);
-            for part in path.split('.') {
-                at = at
-                    .and_then(|v| v.as_object_mut())
-                    .and_then(|o| o.get_mut(part));
-            }
-            if let Some(Value::Array(entries)) = at {
-                entries.retain(|e| {
-                    e.get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|n| names.contains(&n))
-                });
-            }
+    }
+
+    /// Takes out what the API lists and refuses in a write: an empty array
+    /// (`unsent_when_empty`) and a list of one word (`unsent_words`).
+    fn drop_refused(&self, body: &mut Value) {
+        for key in self.write.unsent_when_empty {
+            remove_at(
+                body,
+                key,
+                |v| matches!(v, Value::Array(items) if items.is_empty()),
+            );
+        }
+        for (key, word) in self.write.unsent_words {
+            remove_at(
+                body,
+                key,
+                |v| matches!(v, Value::Array(items) if items.len() == 1 && items[0].as_str() == Some(word)),
+            );
+        }
+    }
+
+    /// Keeps of a list of name and value entries only the entries a write
+    /// takes (`sent_entries`).
+    fn keep_sent_entries(&self, body: &mut Value) {
+        let Some(SentEntries { path, names, .. }) = self.write.sent_entries else {
+            return;
+        };
+        let (above, key) = path.rsplit_once('.').unwrap_or(("", path));
+        let entries = fields_at(body, above).and_then(|fields| fields.get_mut(key));
+        if let Some(Value::Array(entries)) = entries {
+            entries.retain(|e| {
+                e.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| names.contains(&n))
+            });
         }
     }
 
@@ -962,6 +960,27 @@ impl Rulebase {
         match self {
             Rulebase::Pre => "pre",
             Rulebase::Post => "post",
+        }
+    }
+}
+
+/// The fields of the object at a path of keys joined with `.` below
+/// `body`; the empty path is `body` itself.
+fn fields_at<'a>(body: &'a mut Value, path: &str) -> Option<&'a mut crate::json::Map> {
+    let mut at = body;
+    for part in path.split('.').filter(|p| !p.is_empty()) {
+        at = at.as_object_mut()?.get_mut(part)?;
+    }
+    at.as_object_mut()
+}
+
+/// Removes the value at a path of keys joined with `.` when `goes` says
+/// so. Top-level keys are taken as one key, as the registry writes them.
+fn remove_at(body: &mut Value, path: &str, goes: impl Fn(&Value) -> bool) {
+    let (above, key) = path.rsplit_once('.').unwrap_or(("", path));
+    if let Some(fields) = fields_at(body, above) {
+        if fields.get(key).is_some_and(goes) {
+            fields.remove(key);
         }
     }
 }

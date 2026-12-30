@@ -337,7 +337,8 @@ pub fn compare_selected(
                 pair_copies(&mut la, &mut lb);
             }
             let recorded = |s: &Snapshot| c.is_ordered() && s.manifest.keeps_order_of(c.name);
-            diff_collection(&place, &la, &lb, (recorded(a), recorded(b)), &mut items);
+            let kept = (recorded(a), recorded(b));
+            diff_collection_with(&place, &la, &lb, kept, Some(b), &mut items);
             if !c.is_ordered() {
                 continue;
             }
@@ -681,11 +682,11 @@ fn compare_snippets(
             let mut la = a.load_kept(&of(&rules_a, c), None, &place, false, warnings)?;
             let mut lb = b.load_kept(&of(&rules_b, c), None, &place, false, warnings)?;
             if !c.is_ordered() {
-                diff_collection(&place, &la, &lb, (false, false), items);
+                diff_collection_with(&place, &la, &lb, (false, false), Some(b), items);
                 continue;
             }
             pair_copies(&mut la, &mut lb);
-            diff_collection(&place, &la, &lb, (true, true), items);
+            diff_collection_with(&place, &la, &lb, (true, true), Some(b), items);
             diff_order(&place, &la, &lb, items);
         }
     }
@@ -1647,6 +1648,44 @@ pub(super) fn differ(place: &Place, a: &Value, b: &Value) -> bool {
     if a == b {
         return false;
     }
+    // What the server adds on its own to an object of folder config does
+    // not make two objects differ.
+    match (
+        without_server_added(place, a),
+        without_server_added(place, b),
+    ) {
+        (Some(a), Some(b)) => differ_as_listed(place, &a, &b),
+        _ => differ_as_listed(place, a, b),
+    }
+}
+
+/// `value` without what the server adds on its own to an object that was
+/// written without it: the registry's `Collection::drop_server_added`
+/// (a `false` flag, an empty object, a default written out) and the
+/// top-level `override: true` of an object that a folder above also
+/// defines. An object with these and one without them are the same
+/// object. `None` for a tenant-level place and an unknown collection,
+/// which have no such rule.
+fn without_server_added(place: &Place, value: &Value) -> Option<Value> {
+    if matches!(place.scope, Scope::Tenant) {
+        return None;
+    }
+    let (_, c) = client::collection_named(place.collection)?;
+    let mut value = value.clone();
+    c.drop_server_added(&mut value);
+    if let Some(fields) = value.as_object_mut() {
+        if fields.get(OVERRIDE_MARK) == Some(&Value::Bool(true)) {
+            fields.remove(OVERRIDE_MARK);
+        }
+    }
+    Some(value)
+}
+
+/// `differ` for two objects as they are.
+fn differ_as_listed(place: &Place, a: &Value, b: &Value) -> bool {
+    if a == b {
+        return false;
+    }
     // A secret a converted snapshot holds as plain text cannot be compared
     // with what a tenant lists in its place, so the secret fields are no
     // part of the comparison of such a pair.
@@ -1655,21 +1694,7 @@ pub(super) fn differ(place: &Place, a: &Value, b: &Value) -> bool {
     let plain = |v: &Value| snapshot::plain_outside_secrets(v, &[]);
     if plain(a) || plain(b) {
         let secrets = secret_paths(place);
-        let (at_a, at_b) = (
-            snapshot::secret_values(a, secrets),
-            snapshot::secret_values(b, secrets),
-        );
-        let hidden = |v: &Value| v.as_str() == Some(snapshot::SECRET_PLACEHOLDER);
-        let unknown = |x: &Value, y: &Value| {
-            (hidden(x) && snapshot::plain_text(y).is_some())
-                || (hidden(y) && snapshot::plain_text(x).is_some())
-        };
-        if at_a.len() != at_b.len()
-            || at_a
-                .iter()
-                .zip(&at_b)
-                .any(|(x, y)| x != y && !unknown(x, y))
-        {
+        if snapshot::secrets_seen_to_differ(a, b, secrets, snapshot::Unseen::AgainstPlain) {
             return true;
         }
         let (mut a, mut b) = (a.clone(), b.clone());
@@ -1678,7 +1703,7 @@ pub(super) fn differ(place: &Place, a: &Value, b: &Value) -> bool {
         if plain(&a) || plain(&b) {
             return true;
         }
-        return differ(place, &a, &b);
+        return differ_as_listed(place, &a, &b);
     }
     let keyed = match place.scope {
         Scope::Tenant => None,
@@ -1705,6 +1730,30 @@ fn diff_collection(
     recorded: (bool, bool),
     items: &mut Vec<Item>,
 ) {
+    diff_collection_with(place, a, b, recorded, None, items)
+}
+
+/// `diff_collection` for folder and snippet config of the side `second`
+/// that `b` was loaded from: a pair whose second object holds a secret
+/// from the file of missing secrets is handed on as modified also when
+/// nothing shows a difference, so that an import can decide whether to
+/// send that secret.
+fn diff_collection_with(
+    place: &Place,
+    a: &Loaded,
+    b: &Loaded,
+    recorded: (bool, bool),
+    second: Option<&Snapshot>,
+    items: &mut Vec<Item>,
+) {
+    // Only where the first side keeps a secret to itself: a side that
+    // lists the secret was compared.
+    let from_file = |va: &Value, vb: &Value| {
+        second.is_some_and(|s| s.holds_secret_from_file(place.collection, place.listed(), vb))
+            && snapshot::secret_values(va, secret_paths(place))
+                .iter()
+                .any(|v| v.as_str() == Some(snapshot::SECRET_PLACEHOLDER))
+    };
     let position = |side: &Loaded, recorded: bool, k: &Key| {
         recorded.then(|| side.position(k, place.listed())).flatten()
     };
@@ -1716,7 +1765,7 @@ fn diff_collection(
                 value: Value::clone(vb),
                 position: position(b, recorded.1, k),
             }),
-            Some(va) if differ(place, va, vb) => items.push(Item::Modified {
+            Some(va) if differ(place, va, vb) || from_file(va, vb) => items.push(Item::Modified {
                 place: place.clone(),
                 key: k.clone(),
                 before: Value::clone(va),

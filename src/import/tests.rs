@@ -3410,6 +3410,7 @@ fn plan_of(ops: Vec<Op>) -> Plan {
         notes: Vec::new(),
         warnings: Vec::new(),
         tenant_ids: TenantIds::new(),
+        sent: Default::default(),
         info: Vec::new(),
         quiet: BTreeMap::new(),
     }
@@ -17311,6 +17312,7 @@ mod item_20 {
             notes: Vec::new(),
             warnings: Vec::new(),
             tenant_ids: TenantIds::new(),
+            sent: Default::default(),
             info: Vec::new(),
             quiet: BTreeMap::new(),
         };
@@ -22509,6 +22511,13 @@ mod item_27 {
         assert!(body.contains("given by the user"), "{body}");
         assert!(!body.contains(snapshot::PLAIN_PREFIX), "{body}");
         assert!(!body.contains(snapshot::SECRET_PLACEHOLDER), "{body}");
+        // The apply records that these secrets were sent, by their
+        // tenant-level places and without their text.
+        let record = std::fs::read_to_string(snap.join(snapshot::SENT_SECRETS_FILE)).unwrap();
+        assert_eq!(record.lines().count(), places.len(), "{record}");
+        let at = " tenant sdwan/apnprofiles/example-apnprofiles/";
+        assert!(record.lines().all(|l| l.contains(at)), "{record}");
+        assert!(!record.contains("given by the user"), "{record}");
     }
 
     /// A new IPsec profile that authenticates with a certificate is
@@ -23446,6 +23455,76 @@ mod item_27 {
                 .expect("an update");
             assert_eq!(update.2["description"], "changed in the source");
             assert_eq!(update.2["password"], GIVEN, "{:?}", update.2);
+        }
+
+        /// A tenant-level object that equals the tenant's gets an update
+        /// only for its secret when the file gives a value that was not
+        /// the one sent last: the first run sends it and records it, the
+        /// next run has nothing to do, and a corrected value is sent
+        /// again.
+        #[test]
+        fn a_tenant_level_secret_of_the_file_reaches_an_object_that_exists() {
+            let base = Scratch::new("sent-tenant-update");
+            let snap = exported(&base, "sdwan", &[]);
+            let at = "tenant sdwan/apnprofiles/example-apnprofiles";
+            let file = snap.join(snapshot::MISSING_SECRETS_FILE);
+            let give = |value: &str| {
+                std::fs::write(&file, format!("{at}/password: \"{value}\"\n")).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::Permissions::from_mode(0o600);
+                    std::fs::set_permissions(&file, mode).unwrap();
+                }
+            };
+            let apply = |value: &str| {
+                let (importer, t) = lab("sdwan", &[]);
+                t.respond_api(
+                    "sdwan",
+                    200,
+                    r#"{"id": "a-1", "_etag": 3, "name": "example-apnprofiles",
+                        "password": null}"#,
+                )
+                .respond_api("sdwan", 200, r#"{"id": "a-1", "_etag": 4}"#);
+                let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                has(&out, &[&format!("update {at}\n")]);
+                assert!(
+                    out.contains("the update replaces a secret of the tenant"),
+                    "{out}"
+                );
+                assert!(!out.contains(value), "{out}");
+                let sent = writes_after(&t, "sdwan", listings("sdwan", &[]));
+                let update = sent
+                    .iter()
+                    .find(|(method, _, _)| *method == Method::Put)
+                    .expect("an update");
+                assert_eq!(update.2["password"], value, "{:?}", update.2);
+                out
+            };
+            let dry = || {
+                let (importer, _t) = lab("sdwan", &[]);
+                let (result, out, _) = run_with(&snap, &[], false, Some(importer));
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                out
+            };
+            give(GIVEN);
+            let out = apply(GIVEN);
+            assert!(out.contains("was not sent to this tenant before"), "{out}");
+            let record = snap.join(snapshot::SENT_SECRETS_FILE);
+            let first = std::fs::read_to_string(&record).unwrap();
+            assert!(first.contains(&format!(" {at}/password: ")), "{first}");
+            let out = dry();
+            assert!(!out.contains(&format!("update {at}")), "{out}");
+            assert!(!out.contains("replaces a secret"), "{out}");
+            give("corrected by the user");
+            let out = apply("corrected by the user");
+            assert!(
+                out.contains("differs from the one sent to this tenant before"),
+                "{out}"
+            );
+            assert_ne!(std::fs::read_to_string(&record).unwrap(), first);
+            assert!(!dry().contains(&format!("update {at}")));
         }
 
         /// A new object whose URL holds a credential (the placeholder
@@ -29999,6 +30078,7 @@ mod rev56_mut {
             notes: Vec::new(),
             warnings: Vec::new(),
             tenant_ids: TenantIds::new(),
+            sent: Default::default(),
             info: Vec::new(),
             quiet: BTreeMap::new(),
         }
@@ -34255,3 +34335,7 @@ mod unread2;
 
 /// Copies of one name that name each other.
 mod copies2;
+
+/// A secret of `missing-secrets.yaml` for an object the tenant has, and
+/// the record of what was sent.
+mod sent;

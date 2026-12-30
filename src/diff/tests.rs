@@ -521,7 +521,7 @@ fn memory(shown: &str, tags: Vec<Value>) -> Snapshot {
 }
 
 /// A side held in memory with one folder, `Shared`, and one collection.
-fn memory_of(shown: &str, collection: &'static str, tags: Vec<Value>) -> Snapshot {
+pub(super) fn memory_of(shown: &str, collection: &'static str, tags: Vec<Value>) -> Snapshot {
     let entries = vec![FolderEntry {
         name: "Shared".to_string(),
         dir: "Shared".to_string(),

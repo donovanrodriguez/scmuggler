@@ -938,6 +938,10 @@ mod tests;
 #[cfg(test)]
 mod rev35;
 
+/// What the server adds on its own to an object is no difference.
+#[cfg(test)]
+mod same_object;
+
 /// Mutation review of item 52 (stored secrets): the print sites of a
 /// provided object.
 #[cfg(test)]
