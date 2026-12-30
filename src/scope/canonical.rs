@@ -120,14 +120,12 @@ impl TenantCollection {
     }
 
     /// A rank for each object of `raw` that tells apart objects of one name
-    /// and one text in `seen` by what they name of their own collection:
-    /// `seen` is `raw` with the name in the place of every such id, so the
-    /// two differ exactly there. An object that names itself is told from
-    /// one that names another, and then, round by round until nothing new
-    /// is told, objects are told apart by the ranks of what they name. No
-    /// id decides a rank, so the same objects get the same ranks in every
-    /// tenant, and the order of the ranks keeps the order of the texts.
-    /// Objects that are still tied are alike in every such respect.
+    /// and one text in `seen` by what they name of their own collection
+    /// and by what names them: `seen` is `raw` with the name in the place
+    /// of every such id, so the two differ exactly there. No id decides a
+    /// rank (`ranks::ranks`), so the same objects get the same ranks in
+    /// every tenant, and the order of the ranks keeps the order of the
+    /// texts.
     fn ranks_by_own_names(&self, raw: &[Value], seen: &[Value]) -> Vec<usize> {
         let plain = |v: &Value| match v {
             Value::String(s) => Some(s.clone()),
@@ -149,11 +147,6 @@ impl TenantCollection {
                 ids.iter().map(|id| by_id.get(id).copied()).collect()
             })
             .collect();
-        fn dense<T: Ord>(of: &[T]) -> Vec<usize> {
-            let distinct: BTreeSet<&T> = of.iter().collect();
-            let place: BTreeMap<&T, usize> = distinct.into_iter().zip(0..).collect();
-            of.iter().map(|one| place[one]).collect()
-        }
         let texts: Vec<(Option<String>, String)> = raw
             .iter()
             .zip(seen)
@@ -162,30 +155,11 @@ impl TenantCollection {
                 (self.key_without_copy(item), text)
             })
             .collect();
-        let mut ranks = dense(&texts);
-        // Each round that tells more splits at least one group, so there
-        // are fewer rounds than objects.
-        for _ in 0..raw.len() {
-            // 0 for the object itself, 1 for an object that is not listed.
-            let told: Vec<(usize, Vec<usize>)> = (0..raw.len())
-                .map(|i| {
-                    let of = |to: &Option<usize>| match to {
-                        Some(to) if *to == i => 0,
-                        Some(to) => ranks[*to] + 2,
-                        None => 1,
-                    };
-                    (ranks[i], named[i].iter().map(of).collect())
-                })
-                .collect();
-            let next = dense(&told);
-            let groups = |ranks: &[usize]| ranks.iter().max().copied();
-            let settled = groups(&next) == groups(&ranks);
-            ranks = next;
-            if settled {
-                break;
-            }
-        }
-        ranks
+        let distinct: BTreeSet<&(Option<String>, String)> = texts.iter().collect();
+        let place: BTreeMap<&(Option<String>, String), usize> =
+            distinct.into_iter().zip(0..).collect();
+        let first: Vec<usize> = texts.iter().map(|one| place[one]).collect();
+        super::ranks::ranks(&first, &named)
     }
 
     fn key_without_copy(&self, v: &Value) -> Option<String> {

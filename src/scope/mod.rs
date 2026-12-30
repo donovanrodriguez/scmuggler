@@ -34,6 +34,7 @@ mod canonical;
 mod collection;
 mod locks;
 mod paths;
+mod ranks;
 mod refs;
 mod request;
 mod urls;
