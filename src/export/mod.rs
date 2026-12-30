@@ -833,6 +833,12 @@ mod inplace;
 mod rev5a;
 #[cfg(test)]
 mod rev6a;
+/// Review of the fixes after release review 6.
+#[cfg(test)]
+mod rev7;
+/// Review of the fixes after release review 7.
+#[cfg(test)]
+mod rev8;
 
 /// Security review of the fix pass of 2026-12-17 (fix34-sec). Each test
 /// fails as long as the finding it names stands.

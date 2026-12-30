@@ -161,19 +161,7 @@ pub(super) fn owned_entries(
         seen.push((PathBuf::from(name), is_dir));
     }
     for (path, is_dir) in seen {
-        let name = path.file_name().unwrap_or_default();
-        let parent = path.parent().filter(|p| *p != Path::new(""));
-        let owned = previous.is_some_and(|previous| match parent {
-            Some(parent) if parent == Path::new(snapshot::TENANT_DIR) => {
-                is_dir && owned_tenant_dirs(previous).any(|dir| name == dir)
-            }
-            Some(_) => is_dir && owned_snippet_dirs(previous).any(|dir| name == dir),
-            None => {
-                name == snapshot::MANIFEST
-                    || name == snapshot::OLD_MANIFEST
-                    || (is_dir && previous.folders.iter().any(|f| name == f.dir.as_str()))
-            }
-        });
+        let owned = previous.is_some_and(|previous| owns(previous, &path, is_dir));
         if owned {
             owned_paths.push(path);
             continue;
@@ -258,6 +246,23 @@ pub(super) fn ensure_replaceable(out: &Path, tsg_id: &str) -> Result<Option<Mani
     Ok(Some(manifest))
 }
 
+/// True when the snapshot `previous` describes owns the entry `path` of its
+/// directory (see `owned_entries`).
+fn owns(previous: &Manifest, path: &Path, is_dir: bool) -> bool {
+    let name = path.file_name().unwrap_or_default();
+    match path.parent().filter(|p| *p != Path::new("")) {
+        Some(parent) if parent == Path::new(snapshot::TENANT_DIR) => {
+            is_dir && owned_tenant_dirs(previous).any(|dir| name == dir)
+        }
+        Some(_) => is_dir && owned_snippet_dirs(previous).any(|dir| name == dir),
+        None => {
+            name == snapshot::MANIFEST
+                || name == snapshot::OLD_MANIFEST
+                || (is_dir && previous.folders.iter().any(|f| name == f.dir.as_str()))
+        }
+    }
+}
+
 /// A directory with entries at `<out>.old-<digits>` is what an earlier run
 /// left when it stopped while it moved entries: the entries of the previous
 /// snapshot that were moved out of `out`. The digits are the process id of
@@ -283,12 +288,30 @@ fn ensure_no_backup(out: &Path) -> Result<()> {
                     named(&both)
                 ),
             };
+            let unlisted = match entries_not_listed(first, out, &both) {
+                (rest, _) if rest.is_empty() => String::new(),
+                (rest, listed) => format!(
+                    " {} also holds {}. {}",
+                    shown(out),
+                    named(&rest),
+                    match listed {
+                        true =>
+                            "The previous snapshot does not list these, so remove the ones \
+                             that are not yours.",
+                        false =>
+                            "The manifest in the backup cannot be read, so look at each \
+                             before you keep or remove it.",
+                    }
+                ),
+            };
             format!(
                 "{} holds no {}, so the previous snapshot is in there: {clear}move them back to \
-                 restore it, entries whose name starts with a dot included, then remove the \
-                 directory and run again",
+                 restore it, entries whose name starts with a dot included{}.{unlisted} Then \
+                 remove {} and run again",
                 shown(out),
                 snapshot::MANIFEST,
+                shared_one_by_one(out),
+                shown(first)
             )
         }
         true => {
@@ -302,10 +325,11 @@ fn ensure_no_backup(out: &Path) -> Result<()> {
             };
             format!(
                 "{} holds a whole snapshot, and what is in there belongs to the one before it \
-                 and may be incomplete, so do not move it over {}.{lacking} Then remove the \
-                 directory and run again",
+                 and may be incomplete, so do not move it over {}.{lacking} Then remove {} \
+                 and run again",
                 shown(out),
-                shown(out)
+                shown(out),
+                shown(first)
             )
         }
     };
@@ -330,20 +354,44 @@ fn ensure_no_backup(out: &Path) -> Result<()> {
     );
 }
 
-/// The entries of a backup, relative to it: the ones `out` holds too, and
-/// the ones it lacks. The two directories a snapshot shares with the user
-/// are looked into, because a run moves their entries one by one.
-pub(super) fn compare_entries(backup: &Path, out: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let names = |dir: &Path| -> Vec<std::ffi::OsString> {
-        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-        entries.map(|entry| entry.file_name()).collect()
-    };
-    let is_dir = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_dir());
+/// What an advice to move entries back says of the two directories whose
+/// entries a run moves one by one, when `out` still holds one of them:
+/// `mv` refuses to put a directory over one that is not empty.
+fn shared_one_by_one(out: &Path) -> String {
+    let dirs = [snapshot::SNIPPETS_DIR, snapshot::TENANT_DIR];
+    let held: Vec<PathBuf> = dirs
+        .iter()
+        .filter(|dir| is_dir_itself(&out.join(dir)))
+        .map(PathBuf::from)
+        .collect();
+    match held.is_empty() {
+        true => String::new(),
+        false => format!(
+            " (what is below {} one by one, because {} still holds such a directory)",
+            named(&held),
+            shown(out)
+        ),
+    }
+}
+
+fn is_dir_itself(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+fn names_in(dir: &Path) -> Vec<std::ffi::OsString> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.map(|entry| entry.file_name()).collect()
+}
+
+/// The entries of `dir`, relative to it and sorted. The two directories a
+/// snapshot shares with the user are looked into where `into` says so,
+/// because a run moves their entries one by one.
+fn entries_of(dir: &Path, into: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut entries: Vec<PathBuf> = Vec::new();
-    for name in names(backup) {
+    for name in names_in(dir) {
         let shared = name == snapshot::SNIPPETS_DIR || name == snapshot::TENANT_DIR;
-        if shared && [backup, out].iter().all(|dir| is_dir(&dir.join(&name))) {
-            let below = names(&backup.join(&name));
+        if shared && is_dir_itself(&dir.join(&name)) && into(Path::new(&name)) {
+            let below = names_in(&dir.join(&name));
             entries.extend(below.iter().map(|child| Path::new(&name).join(child)));
         } else {
             entries.push(PathBuf::from(name));
@@ -351,8 +399,35 @@ pub(super) fn compare_entries(backup: &Path, out: &Path) -> (Vec<PathBuf>, Vec<P
     }
     entries.sort();
     entries
+}
+
+/// The entries of a backup, relative to it: the ones `out` holds too, and
+/// the ones it lacks.
+pub(super) fn compare_entries(backup: &Path, out: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    entries_of(backup, |shared| is_dir_itself(&out.join(shared)))
         .into_iter()
         .partition(|path| out.join(path).symlink_metadata().is_ok())
+}
+
+/// The entries of `out` that the snapshot in `backup` does not list and
+/// that are not among `both`: what a stopped run already put there, and
+/// the user's own. False with them means that the backup has no readable
+/// manifest, so some may be of the previous snapshot.
+fn entries_not_listed(backup: &Path, out: &Path, both: &[PathBuf]) -> (Vec<PathBuf>, bool) {
+    let previous = snapshot::read_manifest(backup).ok();
+    let listed = |path: &Path| {
+        let is_dir = is_dir_itself(&out.join(path));
+        previous.as_ref().is_some_and(|p| {
+            // A folder without objects is listed and has no directory.
+            let had_files = p.files.is_none() || p.lists_files_in(&path.to_string_lossy());
+            owns(p, path, is_dir) && (!is_dir || had_files)
+        })
+    };
+    // The files an import keeps next to a snapshot are never of a run.
+    let kept = [snapshot::MISSING_SECRETS_FILE, snapshot::SENT_SECRETS_FILE].map(Path::new);
+    let mut entries = entries_of(out, |_| true);
+    entries.retain(|path| !both.contains(path) && !listed(path) && !kept.contains(&path.as_path()));
+    (entries, previous.is_some())
 }
 
 /// Up to twenty paths, each escaped and in backticks.
@@ -566,7 +641,10 @@ pub(super) fn undone_message(
         shown(backup)
     );
     if new.is_empty() {
-        return format!("{half}. {restore}; move them back to restore it");
+        return format!(
+            "{half}. {restore}; move them back to restore it{}",
+            shared_one_by_one(out)
+        );
     }
     format!(
         "{half}. Entries of the new snapshot are still in {}: {}. {restore}; to restore it, \
