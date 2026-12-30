@@ -177,6 +177,7 @@ pub(super) fn read_tenant(
 pub(super) fn pair_sides(
     (mut live, snap): (Snapshot, Snapshot),
     (tsg_id, tenant_secrets): (&str, bool),
+    sent: Option<diff::SentBefore>,
     renames: &[(String, String)],
     mode: &mut Mode,
     notices: &mut dyn Write,
@@ -198,6 +199,7 @@ pub(super) fn pair_sides(
         values,
         foreign,
         records: true,
+        sent,
         ..Default::default()
     });
     if foreign {

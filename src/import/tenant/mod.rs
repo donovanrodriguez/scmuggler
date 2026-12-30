@@ -22,7 +22,7 @@ use crate::import::{at_of, target_label, Op, TenantIds};
 use crate::scope::{self, TenantApi};
 use crate::snapshot::IdMap;
 use crate::text::printable;
-use changes::{changes_of, pushed_down, resets_of};
+use changes::{changes_of, pushed_down, resets_of, secrets_to_resend};
 use cx::{find_locked, find_member_locked, folder_names, holdings, ApiCx, ApiState, Listings};
 use delete::plan_deletes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -201,7 +201,8 @@ fn plan_tenant_api(api: &'static TenantApi, inputs: &Inputs, out: &mut Outputs) 
     // what the vendor ships.
     let resets = resets_of(api, report);
     let pushed = pushed_down(api, report, listings)?;
-    let changes = changes_of(api, report, &resets, &pushed, out);
+    let resent = secrets_to_resend(api, report, listings, snap)?;
+    let changes = changes_of(api, report, &resets, &pushed, &resent, out);
     let (held, elsewhere) = holdings(api, listings, ids, out.plan)?;
     let cx = ApiCx {
         api,

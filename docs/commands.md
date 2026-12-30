@@ -525,8 +525,6 @@ Each key is the folder (or `snippet <name>`), the collection, the object,
 and the field. Write the secret between the quotes and run the import
 again: the object is then created with it, and the plan shows `<secret>` in
 its place and names the objects that get a secret from the file. An object
-the tenant already has is updated when the file gives a secret for every
-secret field the tenant's object holds, so the update removes none. An object
 whose line is still empty is left out with a `?` line, and so is what names
 it. The file also takes the path of each training
 file of a DLP document type and of each file a Prisma Access Browser rule
@@ -550,9 +548,44 @@ for such an object starts with `tenant <api>/`:
 tenant sdwan/apnprofiles/branch-apn/password: ""
 ```
 
-A new object is created once every one of its lines has a value. An
-object the tenant has is updated only when it differs in another field,
-and the update then carries the values of the file.
+A new object is created once every one of its lines has a value.
+
+A tenant never gives such a secret back, so an import cannot see whether an
+object the tenant already has holds the value of the file. scmuggler
+therefore remembers what it sent: an apply writes `sent-secrets.yaml` (mode
+600) next to `missing-secrets.yaml`, with one line per tenant and place and
+a digest of the value that was sent. The digest is keyed with the tenant's
+client secret, so the file holds no secret and does not let anyone test a
+guess of one without that client secret.
+
+```
+"1234567890 context-collectors/ike-gateways/branch-gw/authentication.pre_shared_key.key": 5f0c...
+```
+
+An object the tenant already has, and that differs in nothing else, is
+updated when the file gives a value for every secret field the tenant's
+object holds (an update is a write of the whole object, so it removes no
+secret this way) and one of those values is not the one recorded as sent to
+that tenant. So to correct a secret, change its line in
+`missing-secrets.yaml` and run the import again: the plan has one update for
+the object, a `?` line that says the update replaces a secret of the tenant
+and whether the value was never sent or differs from the one sent before,
+and never the value. After the apply the record holds the new digest and
+the next run plans nothing. An object that differs in another field is
+updated as always, with the values of the file.
+
+A dry run never writes the record. `--apply-plan` writes it for the plan it
+sends. Only an operation that was applied is recorded. When the record
+cannot be written after an apply (a snapshot directory that is read-only),
+the apply still succeeds with a warning, and the next import plans those
+updates once more. The same happens once for each such object on the first
+import after the record is deleted, after the tenant's client secret
+changed, and with a snapshot whose secrets were applied by a version from
+before the record existed: the value in the file is sent again. Two tenants
+that are fed from one snapshot directory have their own lines. An import of
+a converted snapshot only creates, so it sends no secret to an object that
+exists. The password of a local user and the key of an SD-WAN IPsec profile
+of the tenant are never replaced from the file.
 
 A snapshot from an earlier version holds `<secret not exported>` in those
 places and is read as before. A scmuggler from before this change refuses a

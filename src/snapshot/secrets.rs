@@ -724,6 +724,11 @@ pub fn hide_stored_anywhere(v: &mut Value) {
 /// cannot carry in a form a tenant takes, by the place of each.
 pub const MISSING_SECRETS_FILE: &str = "missing-secrets.yaml";
 
+/// The file of a snapshot directory that records, for each tenant and
+/// place, a keyed digest of the secret of `MISSING_SECRETS_FILE` that an
+/// import last sent there. It holds no secret.
+pub const SENT_SECRETS_FILE: &str = "sent-secrets.yaml";
+
 /// Puts one text the API listed for a secret into the plain form (see
 /// `encode_listed_secrets`).
 fn encode_listed(v: &mut Value) {

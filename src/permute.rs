@@ -98,6 +98,10 @@ impl Imported {
     }
 }
 
+/// The record of the secrets of `missing-secrets.yaml` that an apply sent
+/// (`sent-secrets.yaml`), against the model.
+mod sent_secrets;
+
 /// Runs `import --tenant x --from <dir>`, with `--apply --yes` when
 /// `apply` is set.
 /// Makes a file of secrets a test wrote readable by its owner alone, as

@@ -196,6 +196,73 @@ pub struct MissingSecrets {
     /// run, by container and name: the plan is made again with them, so
     /// that what uses such a certificate is written in the same run.
     pub(crate) keyed: std::sync::Mutex<BTreeSet<(String, String)>>,
+    /// What earlier imports sent to this tenant for the places of the
+    /// file, when the snapshot has a directory to record it in.
+    pub sent: Option<SentBefore>,
+}
+
+/// The record of the secrets of the file of missing secrets that imports
+/// sent to one tenant: a keyed digest by place. The tenant never gives
+/// such a secret back, so the record is the only thing that tells a value
+/// the user corrected in the file from the one the tenant already has.
+#[derive(Clone, Default)]
+pub struct SentBefore {
+    /// The key of the digests, derived from the tenant's client secret.
+    pub key: [u8; 32],
+    /// The tenant the digests are of.
+    pub tsg_id: String,
+    /// The digest that was recorded for each place.
+    pub digests: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for SentBefore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SentBefore")
+            .field("tsg_id", &self.tsg_id)
+            .field("digests", &self.digests.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether the value the file gives for a place was sent to the tenant
+/// before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    /// This value was the last one sent.
+    Same,
+    /// Another value was the last one sent.
+    Other,
+    /// Nothing is recorded for the place.
+    Never,
+}
+
+impl SentBefore {
+    /// The key a place of this tenant has in the record file.
+    pub fn entry(&self, place: &str) -> String {
+        format!("{} {place}", self.tsg_id)
+    }
+
+    /// The digest of `value` at `place`: HMAC-SHA256 under the tenant's
+    /// key, over the tenant, the place, and the value, so that equal
+    /// values at two places or in two tenants do not show as equal.
+    pub fn digest(&self, place: &str, value: &str) -> String {
+        let message = format!("{}\0{place}\0{value}", self.tsg_id);
+        crate::sha256::hex(&crate::sha256::hmac(&self.key, message.as_bytes()))
+    }
+
+    /// Whether `value` is what was last sent for `place`.
+    pub fn state(&self, place: &str, value: &str) -> Sent {
+        match self.digests.get(place) {
+            None => Sent::Never,
+            Some(recorded) => {
+                let now = self.digest(place, value);
+                match crate::sha256::same(recorded.as_bytes(), now.as_bytes()) {
+                    true => Sent::Same,
+                    false => Sent::Other,
+                }
+            }
+        }
+    }
 }
 
 impl MissingSecrets {
@@ -453,6 +520,15 @@ impl Snapshot {
         }
     }
 
+    /// The place key of the secret at `path` of `item`, an object of the
+    /// collection `name` listed in `listed`, as the file of missing
+    /// secrets names it.
+    fn secret_key(&self, c: &Collection, listed: &str, item: &Value, path: &str) -> String {
+        let (place, _) = self.secret_place(listed, item);
+        let object = c.key_of(item).unwrap_or_default();
+        format!("{place}/{}/{object}/{path}", c.name)
+    }
+
     /// True when the secret at `path` of `item`, an object of the
     /// collection `name` listed in `listed`, got its value from the file
     /// of missing secrets in this run.
@@ -460,21 +536,44 @@ impl Snapshot {
         let (Some(missing), Some((_, c))) = (&self.missing, client::collection_named(name)) else {
             return false;
         };
-        let (place, _) = self.secret_place(listed, item);
-        let object = c.key_of(item).unwrap_or_default();
         let filled = missing.filled.lock().unwrap_or_else(|e| e.into_inner());
-        filled.contains_key(&format!("{place}/{name}/{object}/{path}"))
+        filled.contains_key(&self.secret_key(c, listed, item, path))
+    }
+
+    /// For each secret of `item` that got its value from the file of
+    /// missing secrets in this run, whether that value was sent to the
+    /// tenant before. `None` when nothing records what was sent (a
+    /// snapshot without a directory), so that nothing can be told.
+    pub fn file_secrets_sent(&self, name: &str, listed: &str, item: &Value) -> Option<Vec<Sent>> {
+        let (missing, (_, c)) = (self.missing.as_ref()?, client::collection_named(name)?);
+        let sent = missing.sent.as_ref()?;
+        let mut states = Vec::new();
+        snapshot::each_secret_mut(&mut item.clone(), c.secret.paths, &[], &mut |path, _| {
+            let key = self.secret_key(c, listed, item, path);
+            let filled = missing.filled.lock().unwrap_or_else(|e| e.into_inner());
+            if filled.contains_key(&key) {
+                if let Some(value) = missing.values.get(&key) {
+                    states.push(sent.state(&key, value));
+                }
+            }
+            None
+        });
+        Some(states)
     }
 
     /// True when a secret of `item`, an object of the collection `name`
     /// listed in `listed`, got its value from the file of missing secrets
     /// in this run. Such an object is one a comparison hands on also when
     /// nothing shows that it differs, because the other side does not
-    /// give its secret out.
+    /// give its secret out. Never for a converted snapshot, whose import
+    /// only creates.
     pub fn holds_secret_from_file(&self, name: &str, listed: &str, item: &Value) -> bool {
         let (Some(missing), Some((_, c))) = (&self.missing, client::collection_named(name)) else {
             return false;
         };
+        if self.manifest.converted_from.is_some() {
+            return false;
+        }
         if missing
             .filled
             .lock()

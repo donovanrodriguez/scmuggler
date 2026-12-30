@@ -82,3 +82,267 @@ fn an_object_whose_only_difference_is_a_secret_of_the_file_is_noted() {
     assert_eq!(brief(&plan), Vec::<String>::new());
     assert_eq!(noted(&plan, UNSEEN), 0, "{:#?}", plan.notes);
 }
+
+const REPLACES: &str = "the update replaces a secret of the tenant";
+
+fn record(of: &[(&str, &str)]) -> diff::SentBefore {
+    let mut sent = diff::SentBefore {
+        key: [7; 32],
+        tsg_id: "tsg-lab".to_string(),
+        digests: BTreeMap::new(),
+    };
+    for (place, value) in of {
+        let digest = sent.digest(place, value);
+        sent.digests.insert(place.to_string(), digest);
+    }
+    sent
+}
+
+fn file_with(values: &[(&str, &str)], sent: diff::SentBefore) -> diff::MissingSecrets {
+    diff::MissingSecrets {
+        sent: Some(sent),
+        ..file(values)
+    }
+}
+
+fn ldap_pair(value: &str, sent: Option<diff::SentBefore>) -> Plan {
+    let mut missing = file(&[(LDAP_KEY, value)]);
+    missing.sent = sent;
+    pair(
+        "ldap-server-profiles",
+        ldap("dc=x", STORED_B),
+        ldap("dc=x", STORED_A),
+        missing,
+    )
+}
+
+/// A value of the file that was never sent to this tenant is sent to an
+/// object that exists, and the plan says that the update replaces a
+/// secret and why, never the value.
+#[test]
+fn a_value_that_was_never_sent_updates_an_object_that_exists() {
+    let plan = ldap_pair("hunter2hunter2", Some(record(&[])));
+    assert_eq!(brief(&plan), ["update Shared/ldap-server-profiles/dir"]);
+    let Some(Op::Update { body, .. }) = plan.ops.first() else {
+        panic!("{:#?}", plan.ops);
+    };
+    assert_eq!(
+        body["bind_password"],
+        Value::from(snapshot::plain("hunter2hunter2"))
+    );
+    assert_eq!(noted(&plan, REPLACES), 1, "{:#?}", plan.notes);
+    assert_eq!(
+        noted(&plan, "was not sent to this tenant before"),
+        1,
+        "{:#?}",
+        plan.notes
+    );
+    assert_eq!(noted(&plan, UNSEEN), 0);
+    assert!(plan.quiet.is_empty(), "{:#?}", plan.quiet);
+    for text in [render(&plan), render_brief(&plan)] {
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains(REPLACES), "{text}");
+    }
+}
+
+/// The value that was sent last is not sent again: the run after an
+/// apply settles.
+#[test]
+fn the_value_that_was_sent_last_plans_nothing() {
+    let sent = record(&[(LDAP_KEY, "hunter2hunter2")]);
+    let plan = ldap_pair("hunter2hunter2", Some(sent));
+    assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
+    assert_eq!(noted(&plan, UNSEEN), 1, "{:#?}", plan.notes);
+    assert_eq!(noted(&plan, REPLACES), 0);
+    assert_eq!(plan.notes.len(), plan.quiet.len());
+}
+
+/// A value the user corrected in the file is sent, and the note says
+/// that it differs from the one sent before.
+#[test]
+fn a_corrected_value_updates_the_object() {
+    let sent = record(&[(LDAP_KEY, "hunter2hunter2")]);
+    let plan = ldap_pair("hunter3hunter3", Some(sent));
+    assert_eq!(brief(&plan), ["update Shared/ldap-server-profiles/dir"]);
+    assert_eq!(
+        noted(&plan, "differs from the one sent to this tenant before"),
+        1,
+        "{:#?}",
+        plan.notes
+    );
+    assert!(!render(&plan).contains("hunter"));
+}
+
+/// The digest is of the tenant, the place, and the value: the record of
+/// another place or tenant, or one made under another key, says nothing
+/// about this one.
+#[test]
+fn a_record_of_another_place_tenant_or_key_is_no_record_of_this_one() {
+    let other_place = record(&[("Shared/ldap-server-profiles/other/bind_password", "v")]);
+    assert_eq!(
+        other_place.state(LDAP_KEY, "v"),
+        diff::Sent::Never,
+        "another place"
+    );
+    let ours = record(&[(LDAP_KEY, "v")]);
+    assert_eq!(ours.state(LDAP_KEY, "v"), diff::Sent::Same);
+    assert_eq!(ours.state(LDAP_KEY, "w"), diff::Sent::Other);
+    let mut theirs = ours.clone();
+    theirs.tsg_id = "tsg-other".to_string();
+    assert_eq!(theirs.state(LDAP_KEY, "v"), diff::Sent::Other);
+    let mut rekeyed = ours.clone();
+    rekeyed.key = [8; 32];
+    assert_eq!(rekeyed.state(LDAP_KEY, "v"), diff::Sent::Other);
+    assert_ne!(
+        ours.digest(LDAP_KEY, "v"),
+        ours.digest("Shared/ldap-server-profiles/dir/other", "v")
+    );
+    assert!(!format!("{ours:?}").contains("7, 7"), "{ours:?}");
+}
+
+/// Without a record (a snapshot that has no directory) nothing tells a
+/// corrected value from the tenant's, and nothing is planned.
+#[test]
+fn without_a_record_nothing_is_planned() {
+    let plan = ldap_pair("hunter2hunter2", None);
+    assert_eq!(brief(&plan), Vec::<String>::new());
+    assert_eq!(noted(&plan, UNSEEN), 1, "{:#?}", plan.notes);
+}
+
+fn radius(servers: &[(&str, &str)]) -> Value {
+    let servers: Vec<Value> = servers
+        .iter()
+        .map(|(name, secret)| {
+            json!({"name": (*name), "ip_address": "192.0.2.11", "port": 1812,
+                   "secret": (*secret)})
+        })
+        .collect();
+    json!({"id": (id(1)), "name": "rad", "folder": "Shared", "protocol": {"PAP": {}},
+           "server": servers})
+}
+
+const RAD_A: &str = "Shared/radius-server-profiles/rad/server[a].secret";
+const RAD_B: &str = "Shared/radius-server-profiles/rad/server[b].secret";
+
+/// The update is a whole-object write, so it is planned only when the
+/// file gives a value for every secret the tenant's object holds: one
+/// new value next to a secret the file does not give plans nothing.
+#[test]
+fn a_new_value_next_to_a_secret_the_file_lacks_plans_nothing() {
+    let theirs = radius(&[("a", STORED_B), ("b", STORED_B)]);
+    let ours = radius(&[("a", STORED_A), ("b", STORED_A)]);
+    let half = file_with(&[(RAD_A, "secret-a-secret-a")], record(&[]));
+    let plan = pair("radius-server-profiles", theirs.clone(), ours.clone(), half);
+    assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
+    assert_eq!(noted(&plan, REPLACES), 0, "{:#?}", plan.notes);
+    // With both, one value that was sent and one that was not: the
+    // update goes out with both.
+    let sent = record(&[(RAD_A, "secret-a-secret-a")]);
+    let both = file_with(
+        &[(RAD_A, "secret-a-secret-a"), (RAD_B, "secret-b-secret-b")],
+        sent,
+    );
+    let plan = pair("radius-server-profiles", theirs.clone(), ours.clone(), both);
+    assert_eq!(brief(&plan), ["update Shared/radius-server-profiles/rad"]);
+    assert_eq!(noted(&plan, REPLACES), 1, "{:#?}", plan.notes);
+    // Both sent before: nothing.
+    let sent = record(&[(RAD_A, "secret-a-secret-a"), (RAD_B, "secret-b-secret-b")]);
+    let both = file_with(
+        &[(RAD_A, "secret-a-secret-a"), (RAD_B, "secret-b-secret-b")],
+        sent,
+    );
+    let plan = pair("radius-server-profiles", theirs, ours, both);
+    assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
+}
+
+/// A local user of the tenant never gets a password from a snapshot, and
+/// that includes the file: a line for its password changes nothing.
+#[test]
+fn the_password_of_a_user_the_tenant_has_never_comes_from_the_file() {
+    let user = |password: &str| json!({"id": (id(1)), "name": "amy", "folder": "Shared", "password": password});
+    let key = "Shared/local-users/amy/password";
+    let plan = pair(
+        "local-users",
+        user("********"),
+        user("$5$abcdefgh$0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"),
+        file_with(&[(key, "new-password-1")], record(&[])),
+    );
+    assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
+    assert_eq!(noted(&plan, REPLACES), 0, "{:#?}", plan.notes);
+    assert!(!render(&plan).contains("new-password"));
+}
+
+/// A value that was sent before goes out again with an update that is
+/// planned for another reason, without the note about a replaced secret.
+#[test]
+fn an_update_for_another_reason_carries_the_secret_without_the_note() {
+    let mut missing = file(&[(LDAP_KEY, "hunter2hunter2")]);
+    missing.sent = Some(record(&[(LDAP_KEY, "hunter2hunter2")]));
+    let plan = pair(
+        "ldap-server-profiles",
+        ldap("dc=old", STORED_B),
+        ldap("dc=new", STORED_A),
+        missing,
+    );
+    assert_eq!(brief(&plan), ["update Shared/ldap-server-profiles/dir"]);
+    assert_eq!(noted(&plan, REPLACES), 0, "{:#?}", plan.notes);
+}
+
+/// An import of a converted snapshot only creates, so an object the
+/// tenant has is left as it is whatever the file gives, without a note
+/// that it has other content.
+#[test]
+fn a_converted_snapshot_sends_no_secret_to_an_object_that_exists() {
+    let mut m = manifest("tsg-lab", &["Shared"]);
+    m.secrets_kept = true;
+    let theirs = ldap("dc=x", "********");
+    let files = vec![("Shared", "ldap-server-profiles", vec![theirs])];
+    let (tenant, ids) = side_with("tenant:lab", m, files);
+    let mut converted = manifest("panorama", &["Shared"]);
+    converted.converted_from = Some("panorama".to_string());
+    let ours = ldap("dc=x", snapshot::SECRET_PLACEHOLDER);
+    let files = vec![("Shared", "ldap-server-profiles", vec![ours])];
+    let wanted = side_with("snap", converted, files)
+        .0
+        .with_missing_secrets(std::sync::Arc::new(diff::MissingSecrets {
+            foreign: false,
+            ..file_with(&[(LDAP_KEY, "hunter2hunter2")], record(&[]))
+        }));
+    let plan = planned(&(tenant, ids), &wanted);
+    assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
+    assert!(plan.notes.is_empty(), "{:#?}", plan.notes);
+}
+
+/// What goes into the record is what a request carries: an operation of
+/// the object whose body holds the value, and no other.
+#[test]
+fn only_a_value_that_a_request_carries_is_recorded() {
+    let mut plan = ldap_pair("hunter2hunter2", Some(record(&[])));
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/snap_a");
+    let snap = Snapshot::open(&dir).unwrap();
+    let given = file_with(&[(LDAP_KEY, "hunter2hunter2")], record(&[]));
+    let label = "Shared/ldap-server-profiles/dir".to_string();
+    let filled = BTreeMap::from([(LDAP_KEY.to_string(), label)]);
+    *given.filled.lock().unwrap() = filled;
+    let sent = secrets_to_record(&plan, &snap, &given);
+    let entry = format!("tsg-lab {LDAP_KEY}");
+    let digest = record(&[]).digest(LDAP_KEY, "hunter2hunter2");
+    assert_eq!(sent.entries, [(0, entry, digest)]);
+    assert!(
+        sent.file.ends_with(snapshot::SENT_SECRETS_FILE),
+        "{}",
+        sent.file
+    );
+    // The same operation without the secret in its body records nothing.
+    let Some(Op::Update { body, .. }) = plan.ops.first_mut() else {
+        panic!("{:#?}", plan.ops);
+    };
+    body.as_object_mut().unwrap().remove("bind_password");
+    assert!(secrets_to_record(&plan, &snap, &given).entries.is_empty());
+    // Without a record to write to, nothing is to be recorded.
+    let unrecorded = file(&[(LDAP_KEY, "hunter2hunter2")]);
+    assert_eq!(
+        secrets_to_record(&plan, &snap, &unrecorded),
+        SentSecrets::default()
+    );
+}

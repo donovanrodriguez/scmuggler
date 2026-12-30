@@ -345,7 +345,9 @@ fn revset_ok_keys_and_new_secrets_get_no_note_about_an_unseen_secret() {
 
 /// Control that pins a limit of the change: a value the user corrects in
 /// the file of missing secrets for an object the tenant already has is
-/// never sent while nothing else differs; the note is all the plan says.
+/// not sent while nothing else differs and nothing records what was sent
+/// before (a snapshot without a directory); the note is all the plan
+/// says. With the record of `sent-secrets.yaml` it is sent (`sent.rs`).
 #[test]
 fn revset_ok_a_corrected_value_of_the_file_is_not_sent_to_an_object_that_exists() {
     let theirs = with(ldap("dc=x", json!(STORED_B)), json!({"override": true}));

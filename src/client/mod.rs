@@ -447,6 +447,14 @@ impl ScmClient {
         self.auth.derived_key("scmuggler plan file v1")
     }
 
+    /// The key of the digests in a snapshot's record of the secrets that
+    /// were sent to this tenant (`sent-secrets.yaml`), derived from its
+    /// client secret, so that the record alone does not let anyone check
+    /// a guess of a secret.
+    pub fn sent_key(&self) -> [u8; 32] {
+        self.auth.derived_key("scmuggler sent secrets v1")
+    }
+
     /// True once the run was asked to stop.
     pub fn interrupted(&self) -> bool {
         self.interrupt.requested()
