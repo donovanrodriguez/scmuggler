@@ -391,7 +391,9 @@ fn is_manifest(path: &Path) -> bool {
 /// old manifest leaves first and the new one arrives last, so `out` holds a
 /// manifest only while it holds a whole snapshot. A move that fails is
 /// undone, and the error then says that the previous snapshot is unchanged;
-/// when the undoing fails too, the error names the backup directory.
+/// when the undoing fails too, the error names the backup directory and the
+/// new entries that are still in `out`. A backup that cannot be removed
+/// after the fill went through is a warning.
 pub(super) fn replace_dir(staging: &Path, out: &Path, owned: &[PathBuf]) -> Result<()> {
     if !out.exists() {
         return std::fs::rename(staging, out)
@@ -416,7 +418,115 @@ pub(super) fn replace_dir(staging: &Path, out: &Path, owned: &[PathBuf]) -> Resu
             let _ = std::fs::remove_dir(out.join(parent));
         }
     }
-    std::fs::remove_dir_all(&backup).with_context(|| format!("remove {}", backup.display()))
+    // The new snapshot is whole from here on, so a backup that cannot be
+    // removed is no failure of the export. The next export stops at it.
+    if let Err(e) = std::fs::remove_dir_all(&backup) {
+        eprintln!("{}", backup_left_warning(out, &backup, &e.to_string()));
+    }
+    Ok(())
+}
+
+pub(super) fn backup_left_warning(out: &Path, backup: &Path, why: &str) -> String {
+    format!(
+        "warning: the new snapshot is in {} and is whole, but {}, which holds the entries of \
+         the previous snapshot, could not be removed ({}); remove it by hand, because the \
+         next export into {} stops while it holds entries",
+        shown(out),
+        shown(backup),
+        text::printable(why),
+        shown(out)
+    )
+}
+
+/// How the undoing of a fill that failed ended.
+#[derive(Debug, PartialEq)]
+pub(super) enum Undone {
+    /// Every entry is back where it was.
+    Whole,
+    /// A move back failed. `new` holds the entries of the new snapshot
+    /// that are still in `out`.
+    Half { new: Vec<PathBuf> },
+}
+
+type Move<'a> = &'a dyn Fn(&Path, &Path, &Path) -> std::io::Result<()>;
+
+/// Moves the placed entries back to `staging` and then the parked ones
+/// back to `out`, each in reverse, and stops at the first move that fails:
+/// an old entry is never moved onto a new one that is still there.
+pub(super) fn undo(
+    (staging, out, backup): (&Path, &Path, &Path),
+    placed: &[PathBuf],
+    parked: &[&PathBuf],
+    move_entry: Move,
+) -> Undone {
+    for (at, path) in placed.iter().enumerate().rev() {
+        if move_entry(out, staging, path).is_err() {
+            return Undone::Half {
+                new: placed[..=at].to_vec(),
+            };
+        }
+    }
+    match parked
+        .iter()
+        .rev()
+        .try_for_each(|path| move_entry(backup, out, path))
+    {
+        Ok(()) => Undone::Whole,
+        Err(_) => Undone::Half { new: Vec::new() },
+    }
+}
+
+/// What the error of a fill that failed says after the undoing.
+pub(super) fn undone_message(
+    out: &Path,
+    backup: &Path,
+    undone: &Undone,
+    backup_left: Option<&str>,
+) -> String {
+    let put = format!("put the new snapshot into {}", shown(out));
+    let new = match undone {
+        Undone::Whole => {
+            return match backup_left {
+                None => format!("{put}; the previous snapshot is unchanged"),
+                Some(why) => format!(
+                    "{put}; the previous snapshot is unchanged: every entry was moved back. \
+                     {} holds nothing of it any more and could not be removed ({}); remove it \
+                     by hand before the next export",
+                    shown(backup),
+                    text::printable(why)
+                ),
+            }
+        }
+        Undone::Half { new } => new,
+    };
+    let half = format!(
+        "{put}; the fill stopped half way and could not be undone, so {} holds no whole \
+         snapshot",
+        shown(out)
+    );
+    let restore = format!(
+        "The entries of the previous snapshot that were moved away are in {}",
+        shown(backup)
+    );
+    if new.is_empty() {
+        return format!("{half}. {restore}; move them back to restore it");
+    }
+    const NAMED: usize = 20;
+    let mut names: Vec<String> = new
+        .iter()
+        .take(NAMED)
+        .map(|path| format!("`{}`", text::printable(&path.to_string_lossy())))
+        .collect();
+    if new.len() > NAMED {
+        names.push(format!("and {} more", new.len() - NAMED));
+    }
+    format!(
+        "{half}. Entries of the new snapshot are still in {}: {}. {restore}; to restore it, \
+         remove those new entries first and then move the old ones back, so that no old \
+         directory lands inside a new one of its name",
+        shown(out),
+        names.join(", ")
+    )
 }
 
 fn swap_entries(staging: &Path, out: &Path, backup: &Path, owned: &[PathBuf]) -> Result<()> {
@@ -428,35 +538,12 @@ fn swap_entries(staging: &Path, out: &Path, backup: &Path, owned: &[PathBuf]) ->
     let Some(failed) = failed else {
         return Ok(());
     };
-    let undone = placed
-        .iter()
-        .rev()
-        .try_for_each(|path| move_entry(out, staging, path))
-        .and_then(|()| {
-            parked
-                .iter()
-                .rev()
-                .try_for_each(|path| move_entry(backup, out, path))
-        })
-        .and_then(|()| std::fs::remove_dir_all(backup));
-    match undone {
-        Ok(()) => Err(failed).with_context(|| {
-            format!(
-                "put the new snapshot into {}; the previous snapshot is unchanged",
-                out.display()
-            )
-        }),
-        Err(_) => Err(failed).with_context(|| {
-            format!(
-                "put the new snapshot into {}; the swap stopped half way and could not be \
-                 undone, so {} holds no whole snapshot. The entries of the previous snapshot \
-                 that were moved away are in {}; move them back to restore it",
-                out.display(),
-                out.display(),
-                backup.display()
-            )
-        }),
-    }
+    let undone = undo((staging, out, backup), &placed, &parked, &move_entry);
+    let backup_left = match undone {
+        Undone::Whole => std::fs::remove_dir_all(backup).err().map(|e| e.to_string()),
+        Undone::Half { .. } => None,
+    };
+    Err(failed).with_context(|| undone_message(out, backup, &undone, backup_left.as_deref()))
 }
 
 /// Moves the owned entries of `out` into `backup`, the manifest files first.

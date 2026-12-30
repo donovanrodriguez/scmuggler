@@ -237,3 +237,128 @@ fn a_backup_that_holds_entries_says_how_to_restore() {
     assert!(text.contains("is there and not empty"), "{text}");
     assert!(text.contains("move them back to restore"), "{text}");
 }
+
+fn refusing<'a>(refused: &'a Path) -> impl Fn(&Path, &Path, &Path) -> std::io::Result<()> + 'a {
+    move |from, to, path| {
+        if path == refused {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(to.join(parent))?;
+        }
+        std::fs::rename(from.join(path), to.join(path))
+    }
+}
+
+/// A fill whose undoing stops while the new entries are moved back: the
+/// old entries stay in the backup, and the error names the new entries
+/// that are still in `--out` and says to remove them first.
+#[test]
+fn an_undo_that_stops_names_the_new_entries_that_are_left() {
+    let base = scratch("undo-half");
+    let (out, staging, backup) = (base.join("snap"), base.join("staged"), base.join("old"));
+    put(&out, &[("All/tags.yaml", "new"), ("Mid/tags.yaml", "new")]);
+    put(
+        &backup,
+        &[("manifest.yaml", "old"), ("All/tags.yaml", "old")],
+    );
+    std::fs::create_dir_all(&staging).unwrap();
+    let placed = paths(&["All", "Mid"]);
+    let old = paths(&["manifest.yaml", "All"]);
+    let parked: Vec<&PathBuf> = old.iter().collect();
+
+    let undone = undo(
+        (&staging, &out, &backup),
+        &placed,
+        &parked,
+        &refusing(Path::new("All")),
+    );
+
+    assert_eq!(
+        undone,
+        Undone::Half {
+            new: paths(&["All"])
+        }
+    );
+    assert_eq!(tree(&out), ["All/tags.yaml=new"]);
+    assert_eq!(
+        tree(&backup),
+        ["All/tags.yaml=old", "manifest.yaml=old"],
+        "an old entry was moved onto a new one"
+    );
+    let text = undone_message(&out, &backup, &undone, None);
+    assert!(text.contains("holds no whole snapshot"), "{text}");
+    assert!(
+        text.contains("Entries of the new snapshot are still in"),
+        "{text}"
+    );
+    assert!(text.contains("`All`") && !text.contains("`Mid`"), "{text}");
+    assert!(text.contains("remove those new entries first"), "{text}");
+    assert!(text.contains(&backup.display().to_string()), "{text}");
+}
+
+#[test]
+fn an_undo_that_stops_at_an_old_entry_leaves_no_new_one_to_name() {
+    let base = scratch("undo-old");
+    let (out, staging, backup) = (base.join("snap"), base.join("staged"), base.join("old"));
+    put(&out, &[("All/tags.yaml", "new")]);
+    put(
+        &backup,
+        &[("manifest.yaml", "old"), ("All/tags.yaml", "old")],
+    );
+    std::fs::create_dir_all(&staging).unwrap();
+    let old = paths(&["manifest.yaml", "All"]);
+    let parked: Vec<&PathBuf> = old.iter().collect();
+
+    let undone = undo(
+        (&staging, &out, &backup),
+        &paths(&["All"]),
+        &parked,
+        &refusing(Path::new("manifest.yaml")),
+    );
+
+    assert_eq!(undone, Undone::Half { new: Vec::new() });
+    assert_eq!(tree(&out), ["All/tags.yaml=old"]);
+    let text = undone_message(&out, &backup, &undone, None);
+    assert!(text.contains("holds no whole snapshot"), "{text}");
+    assert!(!text.contains("Entries of the new snapshot"), "{text}");
+    assert!(text.contains("move them back to restore it"), "{text}");
+}
+
+/// Every entry went back and only the removal of the backup failed: the
+/// previous snapshot is whole, and the error says so.
+#[test]
+fn a_backup_that_stays_after_a_whole_undo_is_not_a_broken_snapshot() {
+    let (out, backup) = (Path::new("snap"), Path::new("snap.old-7"));
+    let text = undone_message(out, backup, &Undone::Whole, Some("denied\u{1b}"));
+    assert!(
+        text.contains("the previous snapshot is unchanged"),
+        "{text}"
+    );
+    assert!(!text.contains("no whole snapshot"), "{text}");
+    assert!(
+        text.contains("snap.old-7") && text.contains("remove it by hand"),
+        "{text}"
+    );
+    assert!(!text.contains('\u{1b}'), "{text}");
+    let plain = undone_message(out, backup, &Undone::Whole, None);
+    assert!(
+        plain.ends_with("the previous snapshot is unchanged"),
+        "{plain}"
+    );
+}
+
+/// After a fill that went through, a backup that cannot be removed is a
+/// warning that names it; the export does not fail for it.
+#[test]
+fn a_backup_that_stays_after_a_fill_is_a_warning() {
+    let text = backup_left_warning(Path::new("snap"), Path::new("snap.old-7"), "denied");
+    assert!(
+        text.starts_with("warning: the new snapshot is in snap and is whole"),
+        "{text}"
+    );
+    assert!(
+        text.contains("snap.old-7") && text.contains("remove it by hand"),
+        "{text}"
+    );
+}

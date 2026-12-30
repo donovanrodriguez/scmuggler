@@ -338,6 +338,10 @@ Exporting into a directory that already holds a snapshot follows these rules:
   leftover `<out>.partial-<digits>` directory when there is one. Nothing
   in such a directory is removed by a later run. An empty
   `<out>.old-<pid>` of the run's own process id is removed.
+- When the new snapshot is in place and only the removal of
+  `<out>.old-<pid>` fails, the export ends well with a warning that names
+  the directory. Remove it by hand; the next export stops while it holds
+  entries.
 
 ### Predefined content
 
