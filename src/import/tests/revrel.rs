@@ -8,7 +8,7 @@ use crate::scope::fixtures;
 /// A collection below a parent gets one answer per parent, in the order
 /// of the parents' names; `refuse(collection, n)` makes the answer for
 /// the n-th parent an HTTP 404.
-fn tenant(
+pub(super) fn tenant(
     api: &'static str,
     edits: &[Edit],
     refuse: &dyn Fn(&str, usize) -> bool,
@@ -17,7 +17,7 @@ fn tenant(
 }
 
 /// As `tenant`, with every answer changed by `map`.
-fn tenant_with(
+pub(super) fn tenant_with(
     api: &'static str,
     edits: &[Edit],
     refuse: &dyn Fn(&str, usize) -> bool,
@@ -27,7 +27,7 @@ fn tenant_with(
 }
 
 /// As `tenant`, with the answer for the n-th parent changed by `map`.
-fn tenant_per(
+pub(super) fn tenant_per(
     api: &'static str,
     edits: &[Edit],
     refuse: &dyn Fn(&str, usize) -> bool,
@@ -71,7 +71,7 @@ fn tenant_per(
 }
 
 /// A second site next to the fixture's, which sorts after it.
-fn two_sites() -> Edit {
+pub(super) fn two_sites() -> Edit {
     (
         "sites",
         Box::new(|items| {
@@ -88,7 +88,7 @@ fn two_sites() -> Edit {
 }
 
 /// The requests of an apply to `api` that are no reads: method, URL, body.
-fn sent(t: &FakeTransport, api: &'static str) -> Vec<(Method, String, String)> {
+pub(super) fn sent(t: &FakeTransport, api: &'static str) -> Vec<(Method, String, String)> {
     t.api_requests(api)
         .iter()
         .filter(|r| r.method != Method::Get)
@@ -99,11 +99,15 @@ fn sent(t: &FakeTransport, api: &'static str) -> Vec<(Method, String, String)> {
         .collect()
 }
 
-fn lines<'a>(out: &'a str, word: &str) -> Vec<&'a str> {
+pub(super) fn lines<'a>(out: &'a str, word: &str) -> Vec<&'a str> {
     out.lines().filter(|l| l.contains(word)).collect()
 }
 
-fn exported(name: &str, edits: &[Edit], refuse: &dyn Fn(&str, usize) -> bool) -> Scratch {
+pub(super) fn exported(
+    name: &str,
+    edits: &[Edit],
+    refuse: &dyn Fn(&str, usize) -> bool,
+) -> Scratch {
     let base = Scratch::new(name);
     let (mut exporter, _) = tenant("sdwan", edits, refuse);
     export::export(&mut exporter, "tsg-lab", &base.join("snap"), &[]).unwrap();
@@ -111,14 +115,14 @@ fn exported(name: &str, edits: &[Edit], refuse: &dyn Fn(&str, usize) -> bool) ->
 }
 
 /// The objects below the second parent get ids of their own.
-fn own_ids(name: &str, n: usize, body: String) -> String {
+pub(super) fn own_ids(name: &str, n: usize, body: String) -> String {
     match n == 1 && (name.starts_with("site-") || name == "securitypolicyrules") {
         true => body.replace("-0000000030", "-0000000031"),
         false => body,
     }
 }
 
-fn two_sets(of: &'static str) -> Edit {
+pub(super) fn two_sets(of: &'static str) -> Edit {
     (
         of,
         Box::new(|items| {
@@ -139,7 +143,7 @@ fn two_sets(of: &'static str) -> Edit {
     )
 }
 
-fn second_network() -> Edit {
+pub(super) fn second_network() -> Edit {
     (
         "wannetworks",
         Box::new(|items| {
@@ -185,7 +189,7 @@ fn dups(a: &'static str) -> Edit {
 /// Two sites and two legacy security policy sets, each parent with
 /// objects of its own ids below it. `snap` and `live` say which listings
 /// the export and the tenant read of the import refuse. Returns the plan.
-fn sdwan_plan(
+pub(super) fn sdwan_plan(
     tag: &str,
     snap: &dyn Fn(&str, usize) -> bool,
     live: &dyn Fn(&str, usize) -> bool,
@@ -206,15 +210,15 @@ fn sdwan_plan(
     out
 }
 
-fn none(_: &str, _: usize) -> bool {
+pub(super) fn none(_: &str, _: usize) -> bool {
     false
 }
 
-fn lan_of_the_second(c: &str, n: usize) -> bool {
+pub(super) fn lan_of_the_second(c: &str, n: usize) -> bool {
     c == "site-lannetworks" && n == 1
 }
 
-fn rules_of_the_second(c: &str, n: usize) -> bool {
+pub(super) fn rules_of_the_second(c: &str, n: usize) -> bool {
     c == "securitypolicyrules" && n == 1
 }
 

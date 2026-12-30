@@ -839,6 +839,9 @@ fn split_unread(
     items.map(|held| held.into_iter().filter(|v| !unread(v)).collect())
 }
 
+/// The objects a value of a reference can mean, by collection.
+type Points<'n> = [(&'static str, &'n str)];
+
 /// What the sides hold of an API of which a side did not read a collection
 /// for some parents (`Snapshot::unread_parents`).
 struct PartlyRead {
@@ -899,69 +902,101 @@ impl PartlyRead {
             .is_some_and(|keys| keys.contains(key))
     }
 
-    /// The collection that side `i` read in part and that explains a
-    /// difference between its object `mine` of `c` and the other side's
-    /// `theirs`: `mine` names an object of it that the side does not hold
-    /// (the id of an object whose listing was refused stays an id), or
-    /// `theirs` names one below a parent the side did not read.
-    fn names_unread(
+    /// What `v` of `c` names of the collections side `i` read in part, as
+    /// `pick` accepts it: the collection of the first such value. `pick`
+    /// gets the value as `v` holds it and every object it can mean.
+    fn names_partly(
         &self,
         i: usize,
         c: &TenantCollection,
-        mine: &Value,
-        theirs: &Value,
+        v: &Value,
+        pick: &dyn Fn(&str, &Points) -> bool,
     ) -> Option<&'static str> {
-        let pointed = |v: &Value, hit: &dyn Fn(&'static str, &str) -> bool| {
-            let by_ref = c.referenced(v).into_iter().find_map(|(r, n)| {
-                let points = r.points(n);
-                let partly = points.iter().find(|(to, _)| self.partly[i].contains(to))?;
-                points.iter().all(|(to, n)| hit(to, n)).then_some(partly.0)
-            });
-            let by_name = || {
-                let named = c.named(v).into_iter();
-                let mut partly = named.filter(|(_, to, _)| self.partly[i].contains(to));
-                partly.find_map(|(_, to, n)| hit(to, n).then_some(to))
-            };
-            by_ref.or_else(by_name)
+        let partly = |points: &Points| {
+            let found = points.iter().find(|(to, _)| self.partly[i].contains(to));
+            found.map(|(to, _)| *to)
         };
-        pointed(mine, &|to, n| !self.holds(i, to, n)).or_else(|| {
-            let hidden = &self.hidden[i];
-            let by_ref = c.referenced(theirs).into_iter().find_map(|(r, n)| {
-                let points = r.points(n);
-                let hit = points
-                    .iter()
-                    .find(|(to, n)| hidden.contains(&(*to, n.to_string())))?;
-                Some(hit.0)
-            });
-            let by_name = || {
-                let mut named = c.named(theirs).into_iter();
-                named.find_map(|(_, to, n)| hidden.contains(&(to, n.to_string())).then_some(to))
-            };
-            by_ref.or_else(by_name)
+        let by_ref = c.referenced(v).into_iter().find_map(|(r, n)| {
+            let points = r.points(n);
+            partly(&points).filter(|_| pick(n, &points))
+        });
+        by_ref.or_else(|| {
+            c.named(v).into_iter().find_map(|(_, to, n)| {
+                let points = [(to, n)];
+                partly(&points).filter(|_| pick(n, &points))
+            })
         })
     }
 
-    /// Turns a change that follows from what a side did not read into a
-    /// line that says so: such a difference is no change of the object.
+    /// The collection that side `i` read in part and of which its object
+    /// `mine` of `c` holds an id where a name belongs: the id of an object
+    /// whose listing was refused stays an id (`scope::looks_listed`), and
+    /// the side holds no object under it. A name the side read is none,
+    /// whether or not anything has that name.
+    fn holds_id_of(&self, i: usize, c: &TenantCollection, mine: &Value) -> Option<&'static str> {
+        self.names_partly(i, c, mine, &|held, points| {
+            scope::looks_listed(held) && points.iter().all(|(to, n)| !self.holds(i, to, n))
+        })
+    }
+
+    /// True when `theirs` of `c` names an object of `collection` below a
+    /// parent that side `i` did not read.
+    fn names_hidden(
+        &self,
+        i: usize,
+        c: &TenantCollection,
+        theirs: &Value,
+        collection: &str,
+    ) -> bool {
+        let hidden = |points: &Points| {
+            let mut of_it = points.iter().filter(|(to, _)| *to == collection);
+            of_it.any(|(to, n)| self.hidden[i].contains(&(*to, n.to_string())))
+        };
+        self.names_partly(i, c, theirs, &|_, points| hidden(points))
+            .is_some()
+    }
+
+    /// Turns what follows from a listing a side did not read into a line
+    /// that says so. A change is none when one side holds the id of an
+    /// object it did not read where the other side names an object below
+    /// the parent that was not read: the two may well be one object. An
+    /// object that only the side with the id holds is no add or delete,
+    /// because a write of it would carry the id where a name belongs.
+    /// Every other difference is a real one and stays: a side that holds
+    /// no such id read every name it holds.
     fn not_a_change(&self, api: &TenantApi, c: &TenantCollection, item: Item) -> Item {
-        let Item::Modified { before, after, .. } = &item else {
-            return item;
+        let subject = |v: &Value| {
+            let key = c.key_of(v).unwrap_or_else(|| "?".to_string());
+            let collection = tenant_subject(api.name, Some(c.name));
+            format!("{collection}/{}", printable(&key))
         };
-        let sides = [(0, Which::A, before, after), (1, Which::B, after, before)];
-        let found = sides.into_iter().find_map(|(i, side, mine, theirs)| {
-            Some((side, self.names_unread(i, c, mine, theirs)?))
-        });
-        let Some((side, collection)) = found else {
-            return item;
+        let (subject, why) = match &item {
+            Item::Modified { before, after, .. } => {
+                let sides = [(0, Which::A, before, after), (1, Which::B, after, before)];
+                let found = sides.into_iter().find_map(|(i, side, mine, theirs)| {
+                    let collection = self.holds_id_of(i, c, mine)?;
+                    let hidden = self.names_hidden(i, c, theirs, collection);
+                    hidden.then_some(OneSided::NamesUnread { side, collection })
+                });
+                (subject(before), found)
+            }
+            Item::Added { value, .. } => {
+                let found = self.holds_id_of(1, c, value);
+                let side = Which::B;
+                let why = found.map(|collection| OneSided::OnlyNamesUnread { side, collection });
+                (subject(value), why)
+            }
+            Item::Deleted { value, .. } => {
+                let found = self.holds_id_of(0, c, value);
+                let side = Which::A;
+                let why = found.map(|collection| OneSided::OnlyNamesUnread { side, collection });
+                (subject(value), why)
+            }
+            _ => return item,
         };
-        let key = c.key_of(before).unwrap_or_else(|| "?".to_string());
-        Item::ShippedOnOneSide {
-            subject: format!(
-                "{}/{}",
-                tenant_subject(api.name, Some(c.name)),
-                printable(&key)
-            ),
-            why: OneSided::NamesUnread { side, collection },
+        match why {
+            Some(why) => Item::ShippedOnOneSide { subject, why },
+            None => item,
         }
     }
 }

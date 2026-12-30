@@ -8,6 +8,33 @@ use crate::json::Value;
 use crate::scope;
 use crate::text::printable;
 
+/// For a name the tenant will not have: the collection the tenant side
+/// did not read for the object that the named object belongs to in the
+/// snapshot, with that object. The tenant may well hold the named object.
+fn unread_home(
+    cx: &ApiCx,
+    reference: &scope::IdRef,
+    name: &str,
+) -> crate::error::Result<Option<(&'static str, String)>> {
+    for (to, name) in reference.points(name) {
+        let unread = cx.live.unread_parents(cx.api.name, to);
+        let Some(home) = cx.api.collection(to).filter(|_| !unread.is_empty()) else {
+            continue;
+        };
+        let held = cx.listings.snap(cx.api, home)?;
+        let named = |v: &&Value| home.key_of(v).as_deref() == Some(name);
+        let parent = held
+            .items()
+            .iter()
+            .find(named)
+            .and_then(|v| home.parent_of(v));
+        if let Some(parent) = parent.filter(|p| unread.iter().any(|u| u == p)) {
+            return Ok(Some((to, parent.to_string())));
+        }
+    }
+    Ok(None)
+}
+
 /// Every object the write names must be one the tenant will have with a
 /// usable id after the plan, and a name must say which object is meant.
 pub(super) fn check(cx: &ApiCx, st: &mut ApiState, col: &CollectionWrites, w: &Writing) -> Step {
@@ -62,6 +89,18 @@ pub(super) fn check(cx: &ApiCx, st: &mut ApiState, col: &CollectionWrites, w: &W
         }
     });
     if let Some((reference, name)) = missing {
+        if let Some((to, parent)) = unread_home(cx, reference, name)? {
+            st.notes.push(format!(
+                "{label}: names `{}` of {}, and {} did not list that collection for `{}` (the \
+                 API refused that listing), so whether the tenant has the object is not \
+                 known; the {verb} is not planned",
+                printable(name),
+                diff::tenant_subject(api.name, Some(to)),
+                cx.live.shown(),
+                printable(&parent)
+            ));
+            return Err(Stop::Skip);
+        }
         st.notes.push(format!(
             "{label}: names `{}` of {}, which the tenant will not have with a usable id \
              after this plan, and the API drops a reference it cannot resolve; the \

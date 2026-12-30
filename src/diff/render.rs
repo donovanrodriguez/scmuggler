@@ -124,9 +124,22 @@ pub fn shipped_on_one_side<'a>(item: &Item, shown: &dyn Fn(&Which) -> &'a str) -
             shown(side)
         ),
         OneSided::NamesUnread { side, collection } => format!(
-            "{subject}: names an object of `{collection}`, which {} did not read for every \
-             object it belongs to (the API refused a listing), so the sides differ there only \
-             in what was read; not compared",
+            "{subject}: names an object of `{collection}` that {} holds only by its id, because \
+             {} did not read `{collection}` for every object it belongs to (the API refused a \
+             listing), where {} names an object that was not read there, so the sides cannot be \
+             compared in that reference; the object is not compared, also not in what else it \
+             holds",
+            shown(side),
+            shown(side),
+            shown(&other_side(*side))
+        ),
+        OneSided::OnlyNamesUnread { side, collection } => format!(
+            "{subject}: only {} holds it, and it names an object of `{collection}` by an id \
+             where a name belongs, because {} did not read `{collection}` for every object it \
+             belongs to (the API refused a listing), so it is not compared, and an import \
+             neither creates nor deletes it; read {} again",
+            shown(side),
+            shown(side),
             shown(side)
         ),
     })
