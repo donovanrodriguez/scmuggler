@@ -362,6 +362,9 @@ fn plan_pass(
 mod revrf;
 
 #[cfg(test)]
+mod rev5c;
+
+#[cfg(test)]
 mod revkeys {
     use super::HeldBack;
     use crate::import::{ContainerKey, ContainerRef, ObjectAt, ObjectAtRef};

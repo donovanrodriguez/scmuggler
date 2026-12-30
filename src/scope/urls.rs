@@ -1,30 +1,20 @@
-/// The hosts a URL can point at, without its user info, for a plan line.
-/// One host for a URL that reads one way. Two for a backslash in the
-/// authority, which parsers that follow the URL standard of browsers take
-/// for the end of the host and others do not. None when no host can be
-/// named without doubt: an `@` behind the authority (a password with `/`,
-/// `?`, or `#` would end the authority early and put the user info in the
-/// place of the host), a `:` that starts no port, or no host at all. The
-/// scheme is taken off as `has_user_info` does it.
-pub fn url_hosts(url: &str) -> Vec<&str> {
+/// The host a URL points at, without its user info, for a plan line.
+/// None when no host can be named without doubt: a backslash in the
+/// authority (parsers that follow the URL standard of browsers end the
+/// host at it and others do not, and what stands in front of it can be
+/// user info), an `@` behind the authority (a password with `/`, `?`, or
+/// `#` would end the authority early and put the user info in the place
+/// of the host), a `:` that starts no port, or no host at all. The scheme
+/// is taken off as `has_user_info` does it.
+pub fn url_host(url: &str) -> Option<&str> {
     let rest = after_scheme(url).trim_start_matches('/');
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, behind) = rest.split_at(end);
-    if behind.contains('@') {
-        return Vec::new();
+    if behind.contains('@') || authority.contains('\\') {
+        return None;
     }
-    fn host_of(part: &str) -> &str {
-        part.rsplit('@').next().unwrap_or_default()
-    }
-    let mut hosts = Vec::new();
-    if let Some((before, _)) = authority.split_once('\\') {
-        hosts.push(host_of(before));
-    }
-    hosts.push(host_of(authority));
-    match hosts.iter().all(|host| is_plain_host(host)) {
-        true => hosts,
-        false => Vec::new(),
-    }
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    is_plain_host(host).then_some(host)
 }
 
 /// True for a host with nothing of a credential in it: not empty, no

@@ -288,3 +288,7 @@ mod rev71_sec;
 /// Review of the fix pass (release review 2).
 #[cfg(test)]
 mod revrel;
+
+/// Final review of the fix pass before 1.0.0-rc1.
+#[cfg(test)]
+mod revfin;

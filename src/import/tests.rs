@@ -18520,6 +18520,10 @@ mod item_20 {
     /// Review of the fixes of 2026-12-29, for folders the plan creates.
     mod revrel_new;
 
+    /// Final review of the fix pass before 1.0.0-rc1, for folders the
+    /// plan creates.
+    mod revfin;
+
     /// `--snippet`, and a snapshot that `export --snippet` wrote.
     mod snippet_selection {
         use super::*;
@@ -34336,6 +34340,13 @@ mod unread2;
 /// Copies of one name that name each other.
 mod copies2;
 
+/// Review of the quieter short plan and of what names an object a side
+/// did not read.
+mod rev5c;
+
 /// A secret of `missing-secrets.yaml` for an object the tenant has, and
 /// the record of what was sent.
 mod sent;
+
+/// Final review of the fix pass before 1.0.0-rc1.
+mod revfin;

@@ -251,21 +251,25 @@ fn revrel_the_host_note_names_the_host_of_a_url_without_two_slashes() {
     }
 }
 
-/// A backslash in the authority: parsers that follow the URL standard of
-/// browsers end the host at it, others take what follows the last `@`.
-/// The note names only the second reading, so one of the two hosts the
-/// list may be fetched from is never shown.
+/// A backslash in the authority in front of an `@`: parsers that follow
+/// the URL standard of browsers end the host at it, and others take what
+/// stands in front of it for user info. The note names no host then, and
+/// no part of the URL.
 #[test]
-fn revrel_the_host_note_shows_both_readings_of_a_backslash_in_the_authority() {
+fn revrel_the_host_note_names_no_host_for_a_backslash_in_the_authority() {
     let url = "https://lists.evil.example\\@lists.good.example/block.txt?token=abcdefgh";
     let (_base, sim, kept) = tampered_list(url, "revrel-host-backslash");
     let plan = import_into(&sim.emptied(), &kept, false);
     assert!(plan.result.is_ok(), "{:?}", plan.result);
     assert!(
-        plan.out.contains("lists.evil.example"),
-        "the plan names one reading of the host only:\n{}",
+        plan.out
+            .contains("sends to the host of a URL that names no host without doubt"),
+        "{}",
         plan.out
     );
+    for part in ["lists.evil.example", "lists.good.example", "abcdefgh"] {
+        assert!(!plan.out.contains(part), "{part}:\n{}", plan.out);
+    }
 }
 
 /// Control: the host of the note goes through `printable`, the note names

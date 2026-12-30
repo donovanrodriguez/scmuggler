@@ -1910,23 +1910,18 @@ impl Subject<'_> {
     fn note_hosts(&self, verb: &str, old: Option<&Value>, body: &Value, st: &mut PassState) {
         let secrets = self.c.secret.paths;
         let theirs = old.map(|old| snapshot::hidden_urls(old, secrets));
-        // What the note says of each URL: its host, both readings of a
-        // host, or that no host can be named. Nothing of the user info.
+        // What the note says of each URL: its host, or that no host can
+        // be named. Nothing of the user info.
         let mut targets = BTreeSet::new();
         for (place, url) in snapshot::hidden_urls(body, secrets) {
             if theirs.as_ref().and_then(|t| t.get(&place)) == Some(&url) {
                 continue;
             }
-            let shown = |host: &&str| format!("`{}`", printable(host));
-            targets.insert(match crate::scope::url_hosts(&url).as_slice() {
-                [] => "of a URL that names no host without doubt (read the URL in the \
-                       snapshot)"
+            targets.insert(match crate::scope::url_host(&url) {
+                None => "of a URL that names no host without doubt (read the URL in the \
+                         snapshot)"
                     .to_string(),
-                [host] => shown(host),
-                hosts => format!(
-                    "{} (a backslash in the URL is read in more than one way)",
-                    hosts.iter().map(shown).collect::<Vec<_>>().join(" or ")
-                ),
+                Some(host) => format!("`{}`", printable(host)),
             });
         }
         for target in targets {
