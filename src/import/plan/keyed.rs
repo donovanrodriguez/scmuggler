@@ -4,8 +4,8 @@
 use super::pass::Pass;
 use crate::client::Keyed;
 use crate::error::Result;
-use crate::import::keys_files::{issuer_absent, Arrivals};
-use crate::import::{listing_of, snippet_key, ContainerRef, ObjectAt, ObjectAtRef};
+use crate::import::keys_files::{defined_in, is_ca, issuer_absent, Arrivals};
+use crate::import::{listing_of, ContainerRef, ObjectAt, ObjectAtRef};
 use crate::json::Value;
 use std::collections::BTreeSet;
 
@@ -19,13 +19,6 @@ pub(super) struct KeyCheck<'c, 'a> {
     pub(super) name: &'c str,
     /// The creates and updates this pass plans.
     pub(super) writes: &'c BTreeSet<ObjectAt>,
-}
-
-/// The key export never gives the key of a CA (seen live), so a CA the
-/// tenant holds may have one.
-fn is_ca(v: &Value) -> bool {
-    matches!(v.get("ca"), Some(Value::Bool(true)))
-        || v.get("ca").and_then(Value::as_str) == Some("true")
 }
 
 impl KeyCheck<'_, '_> {
@@ -43,17 +36,8 @@ impl KeyCheck<'_, '_> {
         }
     }
 
-    /// The container that defines `v`: its snippet, its folder, or the
-    /// folder of the write.
     fn home(&self, v: &Value) -> String {
-        match v.get("snippet").and_then(Value::as_str) {
-            Some(snippet) => snippet_key(snippet),
-            None => v
-                .get("folder")
-                .and_then(Value::as_str)
-                .unwrap_or(self.folder)
-                .to_string(),
-        }
+        defined_in(v, self.folder)
     }
 
     /// The object a side lists under the name for the folder. The folder's
@@ -115,7 +99,8 @@ impl KeyCheck<'_, '_> {
     }
 
     /// The tenant's read says that an object has no key only when it
-    /// asked for the keys, and never for a CA.
+    /// asked for the keys, and never for a CA: the key export never gives
+    /// the key of a CA (seen live), so a CA the tenant holds may have one.
     fn read_keyless(&self, theirs: &Value) -> bool {
         theirs.get(self.keyed.key) == Some(&Value::Null) && !is_ca(theirs)
     }
@@ -134,14 +119,19 @@ impl KeyCheck<'_, '_> {
         let named = |v: &&Value| {
             v.get("name").and_then(Value::as_str) == Some(self.name) && self.home(v) == above
         };
+        let cx = self.pass.cx;
         match listing_of(inp.live, &above, self.collection)? {
-            Some(items) => {
-                let theirs = items.iter().find(named);
-                Ok(theirs.is_some_and(|t| self.read_keyless(t) && !self.has_key(&ours)))
-            }
-            // The folder above is one the plan creates too, however many
-            // new folders up: the object arrives as the snapshot has it.
-            None if self.pass.cx.is_new_folder(&above) => Ok(!self.has_key(&ours)),
+            // What the tenant holds there stays or gets the snapshot's
+            // key, and what it lacks there the plan creates as the
+            // snapshot has it.
+            Some(items) => Ok(match items.iter().find(named) {
+                Some(theirs) => self.read_keyless(theirs) && !self.has_key(&ours),
+                None => !self.has_key(&ours),
+            }),
+            // The folder or snippet above is one the plan creates too,
+            // however many new folders up: the object arrives as the
+            // snapshot has it.
+            None if cx.is_fresh(ContainerRef::of(&above)) => Ok(!self.has_key(&ours)),
             None => Ok(false),
         }
     }

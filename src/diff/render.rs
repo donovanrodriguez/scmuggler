@@ -116,8 +116,10 @@ pub fn shipped_on_one_side<'a>(item: &Item, shown: &dyn Fn(&Which) -> &'a str) -
         } => format!(
             "{subject}: only {} holds it, and the API refused to list {} for it when {} was \
              read, while it answered for other objects (which may be a passing failure), so \
-             what belongs to it there is not known: it is not compared, an import from {} \
-             does not create it, and an import into {} leaves this object alone; read {} again",
+             what belongs to it there is not known and is not compared: an import from {} \
+             writes the object and what was read for it and nothing of those collections, and \
+             an import into {} leaves this object alone; read {} again (export it again when \
+             it is a snapshot)",
             shown(side),
             collections.join(", "),
             shown(side),
@@ -135,11 +137,14 @@ pub fn shipped_on_one_side<'a>(item: &Item, shown: &dyn Fn(&Which) -> &'a str) -
             shown(side),
             shown(&other_side(*side))
         ),
-        OneSided::OnlyNamesUnread { side, collection } => format!(
+        OneSided::OnlyNamesUnread {
+            side, collection, ..
+        } => format!(
             "{subject}: only {} holds it, and it names an object of `{collection}` by an id \
              where a name belongs, because {} did not read `{collection}` for every object it \
              belongs to (the API refused a listing), so it is not compared, and an import \
-             neither creates nor deletes it; read {} again",
+             neither creates nor deletes it; read {} again (export it again when it is a \
+             snapshot), and the next run can compare it",
             shown(side),
             shown(side),
             shown(side)

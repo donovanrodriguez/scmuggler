@@ -209,12 +209,16 @@ pub(super) fn within_group(op: &Op) -> String {
 }
 
 /// Values in the order they first appear, each with the items that have it.
-pub(super) fn grouped<T, K: PartialEq>(items: impl Iterator<Item = (K, T)>) -> Vec<(K, Vec<T>)> {
+pub(super) fn grouped<T, K: Ord + Clone>(items: impl Iterator<Item = (K, T)>) -> Vec<(K, Vec<T>)> {
     let mut groups: Vec<(K, Vec<T>)> = Vec::new();
+    let mut place: BTreeMap<K, usize> = BTreeMap::new();
     for (key, item) in items {
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, list)) => list.push(item),
-            None => groups.push((key, vec![item])),
+        match place.get(&key) {
+            Some(at) => groups[*at].1.push(item),
+            None => {
+                place.insert(key.clone(), groups.len());
+                groups.push((key, vec![item]));
+            }
         }
     }
     groups
@@ -455,9 +459,11 @@ fn entries(notes: &[&String]) -> Vec<Entry> {
 }
 
 /// The places of an entry about data that was not compared: more than
-/// `FOLD_OVER` collections of one API or folder are a count. Also says
-/// whether any were.
-fn folded(subjects: &[String]) -> (Vec<String>, bool) {
+/// `FOLD_OVER` collections of one API or folder are a count. A collection
+/// in which the snapshot holds objects (`held`, with their number) is
+/// always named, because those objects are not written. Also says whether
+/// any were counted.
+fn folded(subjects: &[String], held: &BTreeMap<&str, usize>) -> (Vec<String>, bool) {
     let by_parent = grouped(subjects.iter().map(|s| match s.rsplit_once('/') {
         Some((parent, _)) => (Some(parent), s),
         None => (None, s),
@@ -465,12 +471,19 @@ fn folded(subjects: &[String]) -> (Vec<String>, bool) {
     let mut out = Vec::new();
     let mut any = false;
     for (parent, members) in by_parent {
-        match parent.filter(|_| members.len() > FOLD_OVER) {
+        let (named, empty): (Vec<&String>, Vec<&String>) = members
+            .into_iter()
+            .partition(|s| held.contains_key(s.as_str()));
+        out.extend(named.into_iter().map(|s| {
+            let objects = held[s.as_str()];
+            format!("{s} ({objects} object(s) of the snapshot not written)")
+        }));
+        match parent.filter(|_| empty.len() > FOLD_OVER) {
             Some(parent) => {
                 any = true;
-                out.push(format!("{parent} ({} collections)", members.len()));
+                out.push(format!("{parent} ({} collections)", empty.len()));
             }
-            None => out.extend(members.into_iter().cloned()),
+            None => out.extend(empty.into_iter().cloned()),
         }
     }
     (out, any)
@@ -503,12 +516,26 @@ fn wrapped(places: &[String], pad: &str) -> String {
     out
 }
 
+/// For a note about a collection the tenant lacks, the number of objects
+/// the snapshot holds there, if it holds any.
+type Unwritten<'a> = dyn Fn(&str) -> Option<usize> + 'a;
+
 /// One group of notes in the short plan. With `fold`, the notes are about
 /// data that was not compared, and many collections of one API or folder
-/// are a count; in every other group each place is named, because a note
-/// can be about a write that was left out.
-fn listed(notes: &[&String], pad: &str, fold: bool) -> String {
+/// are a count, but for the collections whose objects the snapshot holds
+/// (`fold` gives their number by note); in every other group each place is
+/// named, because a note can be about a write that was left out.
+fn listed(notes: &[&String], pad: &str, fold: Option<&Unwritten>) -> String {
     let mut out = String::new();
+    let subjects: Vec<(String, usize)> = notes
+        .iter()
+        .filter_map(|note| Some((split_note(note).0, fold?(note)?)))
+        .collect();
+    let held: BTreeMap<&str, usize> = subjects.iter().map(|(s, n)| (s.as_str(), *n)).collect();
+    let unwritten = |subject: &str| match held.get(subject) {
+        Some(objects) => format!(" ({objects} object(s) of the snapshot not written)"),
+        None => String::new(),
+    };
     for entry in entries(notes) {
         let Entry {
             reason,
@@ -522,7 +549,10 @@ fn listed(notes: &[&String], pad: &str, fold: bool) -> String {
         };
         match subjects.as_slice() {
             [one] if one.is_empty() => out.push_str(&format!("{pad}? {reason}{detail}\n")),
-            [one] => out.push_str(&format!("{pad}? {one}: {reason}{detail}\n")),
+            [one] => out.push_str(&format!(
+                "{pad}? {one}: {reason}{detail}{}\n",
+                unwritten(one)
+            )),
             many => {
                 let naming = match by_name {
                     true => format!(", with {NAME} for the last part of each place"),
@@ -533,8 +563,8 @@ fn listed(notes: &[&String], pad: &str, fold: bool) -> String {
                     many.len()
                 ));
                 let (places, counted) = match fold {
-                    true => folded(many),
-                    false => (many.to_vec(), false),
+                    Some(_) => folded(many, &held),
+                    None => (many.to_vec(), false),
                 };
                 out.push_str(&wrapped(&places, pad));
                 if counted {
@@ -558,31 +588,40 @@ fn worth_a_look(plan: &Plan) -> String {
             .filter(|n| plan.quiet.get(*n).copied() == wanted)
             .collect()
     };
-    let (held, other, lacks) = (
-        of(Some(Quiet::HeldBack)),
-        of(None),
-        of(Some(Quiet::TenantLacks)),
-    );
+    let objects = |note: &str| match plan.quiet.get(note) {
+        Some(Quiet::TenantLacksHeld(objects)) => Some(*objects),
+        _ => None,
+    };
+    let lacks: Vec<&String> = plan
+        .notes
+        .iter()
+        .filter(|n| {
+            let kind = plan.quiet.get(*n);
+            matches!(kind, Some(Quiet::TenantLacks | Quiet::TenantLacksHeld(_)))
+        })
+        .collect();
+    let (held, other) = (of(Some(Quiet::HeldBack)), of(None));
     let all = held.len() + other.len() + lacks.len();
     if all == 0 {
         return String::new();
     }
     let mut out = format!("\nNotes worth a look ({all}):\n");
     if held.is_empty() && lacks.is_empty() {
-        out.push_str(&listed(&other, "  ", false));
+        out.push_str(&listed(&other, "  ", None));
         return out;
     }
+    let fold: &Unwritten = &objects;
     let groups = [
         (
             "Held back: a secret is missing, or the write names something this plan leaves out",
             held,
-            false,
+            None,
         ),
-        ("Other notes", other, false),
+        ("Other notes", other, None),
         (
             "Not in the tenant or not listed by it, so not compared",
             lacks,
-            true,
+            Some(fold),
         ),
     ];
     let mut first = true;

@@ -18520,6 +18520,10 @@ mod item_20 {
     /// Review of the fixes of 2026-12-29, for folders the plan creates.
     mod revrel_new;
 
+    /// Final review of the fix pass before 1.0.0-rc1, for folders the
+    /// plan creates.
+    mod revfin;
+
     /// `--snippet`, and a snapshot that `export --snippet` wrote.
     mod snippet_selection {
         use super::*;
@@ -24803,7 +24807,7 @@ mod item_28_rest {
                 vec![(f, "certificates", vec![with(cert(PEM), theirs)])],
             );
             let mut plan = planned(&(tenant.secrets_as(true), ids), &snap);
-            note_keys(&mut plan, &|_, _| false);
+            note_keys(&mut plan, &|_, _, _, _| false);
             plan
         }
 
@@ -24840,8 +24844,7 @@ mod item_28_rest {
                 let (tenant, ids) = live(&[f], vec![(f, "certificates", theirs)]);
                 let tenant = (tenant.secrets_as(true), ids);
                 let mut plan = planned(&tenant, &snap);
-                let writes = keyed_writes(&plan);
-                note_keys(&mut plan, &|at, body| {
+                note_keys(&mut plan, &|_, writes, at, body| {
                     let place = (at.collection, at.folder.as_str());
                     let arrivals = Arrivals {
                         sides: (&tenant.0, &snap),
@@ -24946,7 +24949,7 @@ mod item_28_rest {
             let snap = side_with("snap", kept, wanted).0.secrets_as(true);
             let (tenant, ids) = live(&[f], vec![(f, "certificates", all(PEM, json!({})))]);
             let mut plan = planned(&(tenant.secrets_as(true), ids), &snap);
-            note_keys(&mut plan, &|_, _| false);
+            note_keys(&mut plan, &|_, _, _, _| false);
             let left: Vec<_> = plan.ops.iter().map(|op| at_of(op).name.as_str()).collect();
             assert_eq!(left, ["cookie", "server"], "{}", render_brief(&plan));
             let said = |name: &str, text: &str| {
@@ -25022,7 +25025,7 @@ mod item_28_rest {
             // because the update of `site` brings the key.
             assert!(render(&plan).contains(create), "{}", render(&plan));
             assert!(render(&plan).contains(update), "{}", render(&plan));
-            note_keys(&mut plan, &|_, _| false);
+            note_keys(&mut plan, &|_, _, _, _| false);
             assert!(
                 render(&plan).contains(update) || !render(&plan).contains(create),
                 "the rule is sent although the certificate keeps no key:\n{}",
@@ -25055,7 +25058,7 @@ mod item_28_rest {
             let snap = side_with("snap", kept, wanted).0.secrets_as(true);
             let (tenant, ids) = live(&[f], vec![(f, "certificates", all(PEM, json!({})))]);
             let mut plan = planned(&(tenant.secrets_as(true), ids), &snap);
-            note_keys(&mut plan, &|_, _| false);
+            note_keys(&mut plan, &|_, _, _, _| false);
             let left: Vec<_> = plan.ops.iter().map(|op| at_of(op).name.as_str()).collect();
             assert_eq!(left, ["root"], "{}\n{:?}", render_brief(&plan), plan.notes);
         }
@@ -31906,7 +31909,7 @@ mod rev72_mut {
         update_of(&plan, "spare");
         for mut plan in [plan, keyless(renewal().0)] {
             plan.info.clear();
-            note_keys(&mut plan, &|_, _| false);
+            note_keys(&mut plan, &|_, _, _, _| false);
             assert!(
                 plan.info
                     .iter()
@@ -31922,7 +31925,7 @@ mod rev72_mut {
         let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices).unwrap();
         assert_eq!(got, 1, "{}", String::from_utf8_lossy(&notices));
         assert_eq!(update_of(&plan, "trust")["private_key"], KEY);
-        note_keys(&mut plan, &|_, _| false);
+        note_keys(&mut plan, &|_, _, _, _| false);
         assert!(
             !plan.info.iter().any(|l| l.contains("holds no private key")),
             "{:?}",
@@ -32021,7 +32024,7 @@ mod rev72_mut {
         let got = supply_keys(&mut plan, &wanted, Some(&mut input), &mut notices).unwrap();
         assert_eq!(got, 0);
         assert!(notices.is_empty(), "{}", String::from_utf8_lossy(&notices));
-        note_keys(&mut plan, &|_, _| false);
+        note_keys(&mut plan, &|_, _, _, _| false);
         assert!(plan.ops.is_empty(), "{}", render(&plan));
         let note = plan
             .notes
@@ -32054,7 +32057,7 @@ mod rev72_mut {
                 vec![(f, "certificates", vec![cert(NEW, json!({"ca": "false"}))])],
             );
             let mut plan = planned(&held, &wanted);
-            note_keys(&mut plan, &|_, _| false);
+            note_keys(&mut plan, &|_, _, _, _| false);
             assert!(plan.ops.is_empty(), "ca {theirs:?}:\n{}", render(&plan));
         }
     }
@@ -34336,6 +34339,13 @@ mod unread2;
 /// Copies of one name that name each other.
 mod copies2;
 
+/// Review of the quieter short plan and of what names an object a side
+/// did not read.
+mod rev5c;
+
 /// A secret of `missing-secrets.yaml` for an object the tenant has, and
 /// the record of what was sent.
 mod sent;
+
+/// Final review of the fix pass before 1.0.0-rc1.
+mod revfin;

@@ -127,6 +127,11 @@ pub(super) struct ApiCx<'a> {
     /// says which collections the tenant read did not list for them
     /// (`diff::OneSided::ParentOnlyUnread`), by collection and name.
     pub(super) said_unread: BTreeMap<(&'static str, String), Vec<&'static str>>,
+    /// The objects only the tenant holds that the comparison left alone,
+    /// because they hold an id of a collection the tenant read did not
+    /// list in whole (`diff::OneSided::OnlyNamesUnread`): by collection
+    /// and name, that collection.
+    pub(super) left_unread: BTreeMap<(&'static str, String), &'static str>,
 }
 
 impl ApiCx<'_> {

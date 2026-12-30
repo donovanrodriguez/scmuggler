@@ -980,6 +980,26 @@ impl PartlyRead {
             .is_some()
     }
 
+    /// The reason an object of `c` that only side `i` holds is no object
+    /// to write or delete: it holds an id of a collection the side read
+    /// in part.
+    fn only_names(
+        &self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        i: usize,
+        value: &Value,
+    ) -> Option<OneSided> {
+        let collection = self.holds_id_of(i, c, value)?;
+        Some(OneSided::OnlyNamesUnread {
+            side: [Which::A, Which::B][i],
+            collection,
+            api: api.name,
+            of: c.name,
+            key: c.key_of(value).unwrap_or_default(),
+        })
+    }
+
     /// Turns what follows from a listing a side did not read into a line
     /// that says so. A change is none when one side holds the id of an
     /// object it did not read where the other side names an object below
@@ -1004,18 +1024,8 @@ impl PartlyRead {
                 });
                 (subject(before), found)
             }
-            Item::Added { value, .. } => {
-                let found = self.holds_id_of(1, c, value);
-                let side = Which::B;
-                let why = found.map(|collection| OneSided::OnlyNamesUnread { side, collection });
-                (subject(value), why)
-            }
-            Item::Deleted { value, .. } => {
-                let found = self.holds_id_of(0, c, value);
-                let side = Which::A;
-                let why = found.map(|collection| OneSided::OnlyNamesUnread { side, collection });
-                (subject(value), why)
-            }
+            Item::Added { value, .. } => (subject(value), self.only_names(api, c, 1, value)),
+            Item::Deleted { value, .. } => (subject(value), self.only_names(api, c, 0, value)),
             _ => return item,
         };
         match why {

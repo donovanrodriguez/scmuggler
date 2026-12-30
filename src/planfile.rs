@@ -175,17 +175,22 @@ fn plan_value(plan: &Plan, planned_at: u64) -> Value {
         .quiet
         .iter()
         .map(|(note, kind)| {
-            let kind = match kind {
-                Quiet::NotCompared => "not_compared",
-                Quiet::AlreadyThere => "already_there",
-                Quiet::ByHand => "by_hand",
-                Quiet::HeldBack => "held_back",
-                Quiet::TenantLacks => "tenant_lacks",
+            let (kind, objects) = match kind {
+                Quiet::NotCompared => ("not_compared", None),
+                Quiet::AlreadyThere => ("already_there", None),
+                Quiet::ByHand => ("by_hand", None),
+                Quiet::HeldBack => ("held_back", None),
+                Quiet::TenantLacks => ("tenant_lacks", None),
+                Quiet::TenantLacksHeld(objects) => ("tenant_lacks_held", Some(*objects)),
             };
-            object(vec![
+            let mut fields = vec![
                 ("note", Value::from(note.as_str())),
                 ("kind", Value::from(kind)),
-            ])
+            ];
+            if let Some(objects) = objects {
+                fields.push(("objects", Value::from(objects as u64)));
+            }
+            object(fields)
         })
         .collect();
     object(vec![
@@ -692,6 +697,10 @@ pub fn decode(text: &str, key: &[u8]) -> Result<Saved> {
             "by_hand" => Quiet::ByHand,
             "held_back" => Quiet::HeldBack,
             "tenant_lacks" => Quiet::TenantLacks,
+            "tenant_lacks_held" => match optional_number(entry, "objects", what)? {
+                Some(objects) => Quiet::TenantLacksHeld(objects as usize),
+                None => return bad("an entry of `quiet` lacks the number of its objects"),
+            },
             _ => return bad("an entry of `quiet` has a kind this version does not know"),
         };
         quiet.insert(text_of(entry, "note", what)?, kind);

@@ -204,6 +204,10 @@ pub enum Quiet {
     /// compared. The short plan lists these last and may give a count in
     /// place of the collections of one API or folder.
     TenantLacks,
+    /// As `TenantLacks`, for a collection in which the snapshot holds
+    /// that many objects of its own, which are therefore not written. The
+    /// short plan names each such collection with the count.
+    TenantLacksHeld(usize),
 }
 
 /// Id and revision of tenant-level objects by API, collection, and name.
@@ -490,10 +494,9 @@ pub fn run_saving(
     }
     note_missing_secrets(&mut plan, &snap, &given, notices)?;
     note_stored_secrets(&mut plan);
-    let mut from_files = given.keys_from_files();
-    from_files.extend(keys_in_plan(&plan));
-    let writes = keyed_writes(&plan);
-    note_keys(&mut plan, &|at, body| {
+    // A key of a file is in the body of the write it was given for, so
+    // the keys and the writes are read from the plan as it is each time.
+    note_keys(&mut plan, &|keys, writes, at, body| {
         let place = (at.collection, at.folder.as_str());
         let written = |home: &str, name: &str| {
             writes.contains(&(at.collection, home.to_string(), name.to_string()))
@@ -501,7 +504,7 @@ pub fn run_saving(
         let arrivals = Arrivals {
             sides: (&planning.live, &snap),
             written: &written,
-            keys: &from_files,
+            keys,
         };
         issuer_absent(body, place, &arrivals).unwrap_or(false)
     });

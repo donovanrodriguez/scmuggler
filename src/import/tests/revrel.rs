@@ -738,3 +738,6 @@ fn revrel_a_cluster_is_not_deleted_for_a_namesake_that_is_not_created() {
         "the cluster is deleted and the one that takes its name is not created:\n{out}"
     );
 }
+
+/// Final review of the fix pass before 1.0.0-rc1.
+mod revfin;
