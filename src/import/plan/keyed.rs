@@ -93,9 +93,12 @@ impl KeyCheck<'_, '_> {
             written: &|home, name| self.writes_at(home, name),
             keys: &inp.keys_from_files,
         };
+        // The API drops the key for the folder the certificate is in, not
+        // for the one that names it.
+        let home = self.home(v);
         (block.is_some_and(|k| crate::snapshot::is_key_block(k) && self.written(v))
             || self.given_by_file(v))
-            && !issuer_absent(v, (self.collection, self.folder), &arrivals).unwrap_or(false)
+            && !issuer_absent(v, (self.collection, &home), &arrivals).unwrap_or(false)
     }
 
     /// The tenant's read says that an object has no key only when it

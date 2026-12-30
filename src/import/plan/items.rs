@@ -1577,8 +1577,17 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             let blocked = |v: &Value| c.holds_unsendable_secret(v);
             snapshot::carries_secrets_of(old, &given, c.secret.paths, &blocked)
         };
+        // The tenant's stored form of a secret says nothing about a value
+        // of the file, so the record decides there too.
+        let mut unseen = old.clone();
+        snapshot::each_secret_mut(&mut unseen, c.secret.paths, &[], &mut |path, value| {
+            let (snap, listed) = (self.pass.inp.snap, &s.loc.place.folder);
+            let from_file = snap.secret_from_file(c.name, listed, after, path);
+            (snapshot::is_stored_secret(value) && from_file)
+                .then(|| Value::from(snapshot::SECRET_PLACEHOLDER))
+        });
         if snapshot::differ_at_most_in_unseen_secrets(
-            &old,
+            &unseen,
             &new,
             c.secret.paths,
             snapshot::Unseen::OnFirst,

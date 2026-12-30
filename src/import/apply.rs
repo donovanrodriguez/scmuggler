@@ -311,16 +311,29 @@ pub fn execute(plan: &Plan, client: &mut ScmClient, progress: &mut dyn Write) ->
     execute_as(plan, client, progress, false)
 }
 
-/// `execute`, with the progress of the short form when `brief` is set: one
-/// line for each operation, written and flushed before its request without
-/// its line end, which follows with `done` once the request was answered.
-/// A run that is interrupted so ends with the operation whose outcome is
-/// unknown, as in the full form.
+/// `execute_marking` with nothing to do before a request.
+#[cfg(test)]
 pub fn execute_as(
     plan: &Plan,
     client: &mut ScmClient,
     progress: &mut dyn Write,
     brief: bool,
+) -> Applied {
+    execute_marking(plan, client, progress, brief, &mut |_| {})
+}
+
+/// `execute`, with the progress of the short form when `brief` is set: one
+/// line for each operation, written and flushed before its request without
+/// its line end, which follows with `done` once the request was answered.
+/// A run that is interrupted so ends with the operation whose outcome is
+/// unknown, as in the full form. `before_request` gets the index of each
+/// operation right before its request.
+pub fn execute_marking(
+    plan: &Plan,
+    client: &mut ScmClient,
+    progress: &mut dyn Write,
+    brief: bool,
+    before_request: &mut dyn FnMut(usize),
 ) -> Applied {
     let total = plan.ops.len();
     let mut created = Created::new();
@@ -373,6 +386,7 @@ pub fn execute_as(
                 }),
             };
         }
+        before_request(index);
         if let Err(e) = send(client, op, &mut created, &mut known) {
             let outcome = e.write_outcome();
             if brief {

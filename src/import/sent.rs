@@ -96,7 +96,9 @@ enum Record {
 /// quotes it.
 fn read_record(path: &Path) -> Result<Record> {
     use std::io::Read;
-    const LIMIT: u64 = 1 << 20;
+    // Far more than any record this tool writes: one line per secret and
+    // tenant.
+    const LIMIT: u64 = 16 << 20;
     let shown = printable(&path.display().to_string());
     let listed = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -132,7 +134,7 @@ fn read_record(path: &Path) -> Result<Record> {
         .read_to_end(&mut bytes)
         .with_context(|| format!("read {shown}"))?;
     if bytes.len() as u64 > LIMIT {
-        bail!("{shown} is no regular file of at most 1 MiB");
+        bail!("{shown} is no regular file of at most 16 MiB");
     }
     let Ok(text) = String::from_utf8(bytes) else {
         bail!("{shown} is no mapping of places to digests");
@@ -353,13 +355,101 @@ pub(super) fn record_sent(plan: &Plan, applied: usize, key: [u8; 32]) -> Result<
     if new.is_empty() || sent.file.is_empty() {
         return Ok(0);
     }
-    let of = diff::SentBefore {
+    write_record(Path::new(&sent.file), &record_of(plan, key), &new)?;
+    Ok(new.len())
+}
+
+/// The digest of a place whose last write has an unknown outcome. It is
+/// the digest of no value, so whatever the file gives next is sent.
+const UNSURE: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// The recorded places a plan gives another value, each with the index of
+/// its operation, its entry, and the digest that is recorded.
+pub(super) type Pending = Vec<(usize, String, String)>;
+
+/// The places `mark` marks. Nothing is written.
+pub(super) fn places_to_mark(plan: &Plan, key: [u8; 32]) -> Result<Pending> {
+    let sent = &plan.sent;
+    if sent.entries.is_empty() || sent.file.is_empty() {
+        return Ok(Pending::new());
+    }
+    let Record::Entries(recorded) = read_record(Path::new(&sent.file))? else {
+        return Ok(Pending::new());
+    };
+    let (check_entry, check) = record_of(plan, key).check();
+    if recorded.get(&check_entry) != Some(&check) {
+        return Ok(Pending::new());
+    }
+    let places = sent.entries.iter().filter_map(|(index, entry, digest)| {
+        let old = recorded.get(entry).filter(|old| *old != digest)?;
+        Some((*index, entry.clone(), old.clone()))
+    });
+    Ok(places.collect())
+}
+
+/// Marks the places of the operation `index` right before its request, so
+/// that a run that is killed, or a write whose outcome is unknown, never
+/// leaves the old value recorded as the tenant's.
+pub(super) fn mark(plan: &Plan, pending: &Pending, index: usize, key: [u8; 32]) -> Result<()> {
+    let marks: Vec<(&str, &str)> = pending
+        .iter()
+        .filter(|(of, _, _)| *of == index)
+        .map(|(_, entry, _)| (entry.as_str(), UNSURE))
+        .collect();
+    match marks.is_empty() {
+        true => Ok(()),
+        false => write_record(Path::new(&plan.sent.file), &record_of(plan, key), &marks),
+    }
+}
+
+/// `places_to_mark`, with every place marked at once.
+#[cfg(test)]
+pub(super) fn mark_pending(plan: &Plan, key: [u8; 32]) -> Result<Pending> {
+    let pending = places_to_mark(plan, key)?;
+    for (index, _, _) in &pending {
+        mark(plan, &pending, *index, key)?;
+    }
+    Ok(pending)
+}
+
+/// Writes into the record what an apply did: the digest of each secret an
+/// applied operation sent, and the digest from before for each marked
+/// place whose write did not reach the tenant. A place whose write has an
+/// unknown outcome keeps its mark.
+pub(super) fn settle_record(
+    plan: &Plan,
+    applied: &Applied,
+    pending: &Pending,
+    key: [u8; 32],
+) -> Result<()> {
+    let unsure = applied
+        .failure
+        .as_ref()
+        .filter(|f| f.outcome == client::WriteOutcome::Unknown)
+        .map(|f| f.index);
+    let keeps_mark = |entry: &str| {
+        let mut of_entry = pending.iter().filter(|p| p.1 == entry);
+        of_entry.any(|p| Some(p.0) == unsure)
+    };
+    let back: Vec<(&str, &str)> = pending
+        .iter()
+        .filter(|(index, entry, _)| *index >= applied.applied && !keeps_mark(entry))
+        .map(|(_, entry, old)| (entry.as_str(), old.as_str()))
+        .collect();
+    if !back.is_empty() {
+        write_record(Path::new(&plan.sent.file), &record_of(plan, key), &back)?;
+    }
+    record_sent(plan, applied.applied, key)?;
+    Ok(())
+}
+
+/// The record of the tenant `plan` is for, without entries.
+fn record_of(plan: &Plan, key: [u8; 32]) -> diff::SentBefore {
+    diff::SentBefore {
         key,
         tsg_id: plan.target.1.clone(),
         digests: BTreeMap::new(),
-    };
-    write_record(Path::new(&sent.file), &of, &new)?;
-    Ok(new.len())
+    }
 }
 
 /// Notes in the record the values the file gives for the places of
@@ -408,8 +498,28 @@ fn replaces_only_a_secret(op: &Op) -> bool {
     let unseen = snapshot::Unseen::OnFirst;
     before != body
         && paths.is_some_and(|paths| {
-            snapshot::differ_at_most_in_unseen_secrets(before, body, paths, unseen)
+            let before = without_stored_for_given(before, body, paths);
+            snapshot::differ_at_most_in_unseen_secrets(&before, body, paths, unseen)
         })
+}
+
+/// `before` with the placeholder in place of each stored secret for which
+/// `body` carries a value as plain text: the stored form of the tenant
+/// says nothing about such a value.
+fn without_stored_for_given(before: &Value, body: &Value, paths: &[&str]) -> Value {
+    let mut given = BTreeSet::new();
+    snapshot::each_secret_mut(&mut body.clone(), paths, &[], &mut |path, value| {
+        if snapshot::plain_text(value).is_some() {
+            given.insert(path.to_string());
+        }
+        None
+    });
+    let mut before = before.clone();
+    snapshot::each_secret_mut(&mut before, paths, &[], &mut |path, value| {
+        (snapshot::is_stored_secret(value) && given.contains(path))
+            .then(|| Value::from(snapshot::SECRET_PLACEHOLDER))
+    });
+    before
 }
 
 /// The labels of the objects whose update only replaces a secret.

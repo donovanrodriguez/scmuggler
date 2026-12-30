@@ -18,7 +18,8 @@ pub fn url_host(url: &str) -> Option<&str> {
 }
 
 /// True for a host with nothing of a credential in it: not empty, no
-/// backslash, and a `:` only in front of a port or inside the brackets of
+/// backslash, no percent escape (it can spell the `@` of user info), and
+/// a `:` only in front of a port or inside the brackets of
 /// an IPv6 address.
 fn is_plain_host(host: &str) -> bool {
     let port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
@@ -33,7 +34,7 @@ fn is_plain_host(host: &str) -> bool {
             None => host,
         },
     };
-    !name.is_empty() && !name.contains([':', '\\'])
+    !name.is_empty() && !name.contains([':', '\\', '%'])
 }
 
 /// A URL without its scheme: a scheme followed by a slash (`https://`,

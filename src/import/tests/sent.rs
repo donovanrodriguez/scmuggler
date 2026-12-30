@@ -440,3 +440,16 @@ fn only_a_value_that_a_request_carries_is_recorded() {
         SentSecrets::default()
     );
 }
+
+/// Mutant killer (review of the fixes after release reviews 4 and 5): a
+/// value next to a secret the file does not give can never be sent, so it
+/// is not noted as if a later change of it would be.
+#[test]
+fn rev6b_ok_an_object_the_file_covers_in_part_gets_no_baseline() {
+    let theirs = radius(&[("a", STORED_B), ("b", STORED_B)]);
+    let ours = radius(&[("a", STORED_A), ("b", STORED_A)]);
+    let half = std::sync::Arc::new(file_with(&[(RAD_A, "secret-a-secret-a")], record(&[])));
+    let plan = pair_of("radius-server-profiles", theirs, ours, half.clone());
+    assert_eq!(noted(&plan, "this run noted"), 0, "{:#?}", plan.notes);
+    assert!(half.baseline.lock().unwrap().is_empty());
+}

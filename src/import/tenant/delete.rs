@@ -35,16 +35,33 @@ struct Deletes<'r> {
     /// checked, because the tenant did not list that collection for some
     /// of the objects it belongs to: by that collection, their labels.
     unchecked: BTreeMap<&'static str, Vec<String>>,
-    /// The objects only the tenant holds that are left alone because the
-    /// tenant read did not list a collection in whole, with that
-    /// collection: what the comparison left, what belongs to a parent
-    /// with an unread listing, and what such an object names.
+    /// The objects of the tenant that are left alone because a side did not
+    /// list a collection in whole, with that collection: what the
+    /// comparison left, what belongs to a parent with an unread listing,
+    /// and what such an object names.
     unread: Unread,
 }
 
-/// Objects by collection and name, each with a collection the tenant read
-/// did not list in whole.
-type Unread = BTreeMap<(&'static str, String), &'static str>;
+/// Objects by collection and name, each with why it is left alone.
+type Unread = BTreeMap<(&'static str, String), NotListed>;
+
+/// A collection one side did not list in whole.
+#[derive(Clone, Copy)]
+struct NotListed {
+    collection: &'static str,
+    /// True when it was the export of the snapshot, and false for the read
+    /// of the tenant.
+    in_snapshot: bool,
+}
+
+impl NotListed {
+    fn by_tenant(collection: &'static str) -> Self {
+        NotListed {
+            collection,
+            in_snapshot: false,
+        }
+    }
+}
 
 /// The delete that is planned, with what every step reads.
 struct Deleting<'c, 'r> {
@@ -68,11 +85,11 @@ struct Referrers {
     /// The collections the tenant did not list for some of the objects
     /// they belong to.
     unread_for: Vec<&'static str>,
-    /// Objects that name this one and are left alone because the tenant
-    /// read did not list a collection in whole: their labels, and the
-    /// first such collection.
+    /// Objects that name this one and are left alone because a side did not
+    /// list a collection in whole: their labels, and the first such
+    /// collection.
     left_unread: Vec<String>,
-    not_listed: Option<&'static str>,
+    not_listed: Option<NotListed>,
 }
 
 /// Plans the deletes of an API, the last collection first, and puts the
@@ -148,10 +165,15 @@ fn staying<'r>(
         })
         .map(|ch| (ch.c.name, ch.name))
         .collect();
-    let mut unread = cx.left_unread.clone();
+    let left = cx.left_unread.iter();
+    let mut unread: Unread = left
+        .map(|(at, c)| (at.clone(), NotListed::by_tenant(c)))
+        .collect();
+    unread.extend(below_unread_of_the_snapshot(cx)?);
     for ch in changes.iter().filter(|ch| ch.kind == Kind::Delete) {
         if let Some(child) = unread_below(cx, ch.c, ch.name).first() {
-            unread.insert((ch.c.name, ch.name.to_string()), child);
+            let why = NotListed::by_tenant(child);
+            unread.insert((ch.c.name, ch.name.to_string()), why);
         }
     }
     let deletes = changes.iter().enumerate();
@@ -191,6 +213,33 @@ fn staying<'r>(
         }
     }
     Ok((staying, named_twice, unread))
+}
+
+/// The tenant's objects below the parents whose listing the export of the
+/// snapshot was refused. The comparison leaves them alone, because the
+/// snapshot says nothing about them.
+fn below_unread_of_the_snapshot(cx: &ApiCx) -> Result<Unread> {
+    let mut found = Unread::new();
+    for c in cx.api.collections {
+        let parents = cx.snap.unread_parents(cx.api.name, c.name);
+        if parents.is_empty() {
+            continue;
+        }
+        let listed = cx.listings.live(cx.api, c)?;
+        for item in listed.get().into_iter().flat_map(|items| items.iter()) {
+            let below = c
+                .parent_of(item)
+                .is_some_and(|p| parents.iter().any(|unread| unread == p));
+            if let (true, Some(key)) = (below, c.key_of(item)) {
+                let why = NotListed {
+                    collection: c.name,
+                    in_snapshot: true,
+                };
+                found.insert((c.name, key), why);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Plans the deletes of one collection in name order, and notes what the
@@ -347,14 +396,21 @@ fn delete_steps<'r>(
     if let Some(not_listed) = found.not_listed {
         // One listing that the API refused never fails the plan: what
         // such an object names stays with it.
+        let (by, then) = match not_listed.in_snapshot {
+            true => (
+                "the export of the snapshot",
+                "export again and repeat the import",
+            ),
+            false => (live.shown(), "run the import again"),
+        };
         st.notes.push(format!(
             "{label}: in the tenant and not in {}; still named by {}, which this plan leaves \
-             alone because {} did not list `{not_listed}` for every object it belongs to (the \
+             alone because {by} did not list `{}` for every object it belongs to (the \
              API refused that listing, which may be a passing failure), so it is left alone \
-             too; run the import again",
+             too; {then}",
             cx.snap.shown(),
             shown(&found.left_unread),
-            live.shown()
+            not_listed.collection
         ));
         del.staying.insert((c.name, change.name));
         del.unread

@@ -341,7 +341,7 @@ Exporting into a directory that already holds a snapshot follows these rules:
   the previous snapshot that were moved away are in `<out>.old-<pid>`,
   where `<pid>` is the process id of that run. To restore it, first
   remove the entries of the new snapshot from `--out`, then move the old
-  ones back. A later export into the same `--out` looks for every directory
+  ones back, the entries below `snippets` and `tenant` one by one. A later export into the same `--out` looks for every directory
   `<out>.old-<digits>` next to `--out`, whichever run left it, and stops
   before it asks for a token while one of them holds entries. Its message
   names the directory and the entries that are in both places, says how
@@ -610,7 +610,9 @@ longer the recorded one. So to correct a secret, change its line in
 the object, a `?` line that says the update replaces a secret of the tenant
 because the value differs from the recorded one, a `note:` line that counts
 such updates, and never the value. After the apply the record holds the new
-digest and the next run plans nothing. An object that differs in another
+digest and the next run plans nothing. When the outcome of the write is not
+known (a server error, or a run that was killed), the record says so, and the
+next run sends the value the file has then. An object that differs in another
 field is updated as always, with the values of the file, and those are
 recorded once the update applied.
 

@@ -946,3 +946,28 @@ fn rev5c_ok_a_copy_that_names_itself_is_told_from_one_that_names_another_collect
         assert_eq!(copies, [Some(2), None], "own id {own}");
     }
 }
+
+/// Review of the fixes after release reviews 4 and 5. The export could not
+/// list the security zones of the second site (one refused listing), so
+/// the comparison has one line for them and the import leaves the
+/// tenant's entries there alone. The tenant holds a zone the snapshot
+/// lacks, named by such an entry. The plan then fails with "cannot delete
+/// zone-b: still named by ..., remove the reference in the snapshot's
+/// source", although the snapshot's source is not what names it: the fix
+/// for a refused listing of the tenant (`Deletes::unread`) does not know
+/// the parents the snapshot did not read. The zone must be left with a
+/// note, as in the other direction.
+#[test]
+fn rev6b_a_listing_the_export_could_not_read_does_not_fail_the_plan() {
+    let entries = |c: &str, n: usize| c == "site-securityzones" && n == 1;
+    let (result, out) = plan(
+        "rev6b-snap-unread",
+        (vec![two_sites()], &entries, &own_ids),
+        (vec![two_sites(), zone_b()], &none, &zone_b_of_the_second),
+    );
+    assert!(
+        result.is_ok(),
+        "one refused listing of the export fails the whole import: {result:?}"
+    );
+    assert!(lines(&out, "delete tenant sdwan/").is_empty(), "{out}");
+}

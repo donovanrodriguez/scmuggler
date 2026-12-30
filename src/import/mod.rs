@@ -726,7 +726,15 @@ fn finish(
             }
         );
     }
-    let applied = execute_as(plan, client, out, brief);
+    let key = client.sent_key();
+    let mut pending = places_to_mark(plan, key);
+    let applied = execute_marking(plan, client, out, brief, &mut |index| {
+        if let Ok(places) = &pending {
+            if let Err(e) = mark(plan, places, index, key) {
+                pending = Err(e);
+            }
+        }
+    });
     let text = match brief {
         true => report_brief(plan, &applied),
         false => report(plan, &applied),
@@ -740,7 +748,8 @@ fn finish(
     }
     // The tenant was changed by now, so a record that cannot be written
     // is said and never fails the run.
-    if let Err(e) = record_sent(plan, applied.applied, client.sent_key()) {
+    let settled = pending.and_then(|places| settle_record(plan, &applied, &places, key));
+    if let Err(e) = settled {
         let _ = writeln!(
             notices,
             "warning: the record of the secrets that were sent could not be written ({e:#}); \

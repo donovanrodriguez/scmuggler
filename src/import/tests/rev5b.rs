@@ -641,7 +641,7 @@ fn rev5b_ok_the_record_is_read_strictly_and_by_tenant() {
         ),
         (format!("tsg-lab Shared/a/b/c: {digest}0\n"), "no digest"),
         (format!("- {digest}\n"), "no mapping"),
-        (format!("# {}\n", "x".repeat(1 << 20)), "1 MiB"),
+        (format!("# {}\n", "x".repeat(16 << 20)), "16 MiB"),
     ] {
         let error = format!("{:#}", read(&bad).unwrap_err());
         assert!(error.contains(said), "{error}");

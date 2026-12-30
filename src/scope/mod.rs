@@ -293,3 +293,7 @@ mod revrel;
 /// Final review of the fix pass before 1.0.0-rc1.
 #[cfg(test)]
 mod revfin;
+
+/// Review of the fixes after release reviews 4 and 5.
+#[cfg(test)]
+mod rev6b;
