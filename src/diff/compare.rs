@@ -1587,6 +1587,44 @@ pub(super) fn differ(place: &Place, a: &Value, b: &Value) -> bool {
     if a == b {
         return false;
     }
+    // What the server adds on its own to an object of folder config does
+    // not make two objects differ.
+    match (
+        without_server_added(place, a),
+        without_server_added(place, b),
+    ) {
+        (Some(a), Some(b)) => differ_as_listed(place, &a, &b),
+        _ => differ_as_listed(place, a, b),
+    }
+}
+
+/// `value` without what the server adds on its own to an object that was
+/// written without it: the registry's `Collection::drop_server_added`
+/// (a `false` flag, an empty object, a default written out) and the
+/// top-level `override: true` of an object that a folder above also
+/// defines. An object with these and one without them are the same
+/// object. `None` for a tenant-level place and an unknown collection,
+/// which have no such rule.
+fn without_server_added(place: &Place, value: &Value) -> Option<Value> {
+    if matches!(place.scope, Scope::Tenant) {
+        return None;
+    }
+    let (_, c) = client::collection_named(place.collection)?;
+    let mut value = value.clone();
+    c.drop_server_added(&mut value);
+    if let Some(fields) = value.as_object_mut() {
+        if fields.get(OVERRIDE_MARK) == Some(&Value::Bool(true)) {
+            fields.remove(OVERRIDE_MARK);
+        }
+    }
+    Some(value)
+}
+
+/// `differ` for two objects as they are.
+fn differ_as_listed(place: &Place, a: &Value, b: &Value) -> bool {
+    if a == b {
+        return false;
+    }
     // A secret a converted snapshot holds as plain text cannot be compared
     // with what a tenant lists in its place, so the secret fields are no
     // part of the comparison of such a pair.
@@ -1604,7 +1642,7 @@ pub(super) fn differ(place: &Place, a: &Value, b: &Value) -> bool {
         if plain(&a) || plain(&b) {
             return true;
         }
-        return differ(place, &a, &b);
+        return differ_as_listed(place, &a, &b);
     }
     let keyed = match place.scope {
         Scope::Tenant => None,

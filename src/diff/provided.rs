@@ -893,6 +893,12 @@ fn snippet_rule(
 /// The keys an import leaves out of every write body.
 pub const NOT_WRITTEN: &[&str] = &["override_loc", "override_type", "override"];
 
+/// The key of `NOT_WRITTEN` that the server sets to `true` on an object a
+/// folder above also defines. It says nothing that the other two keys and
+/// the listing of the folder above do not say, so a comparison takes it
+/// for no difference.
+pub const OVERRIDE_MARK: &str = "override";
+
 /// An object as a write sends it, without the container it names: the
 /// canonical form without `folder`, `snippet`, and the keys no write
 /// carries. Two objects of one collection with the same form give the same

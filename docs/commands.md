@@ -671,6 +671,16 @@ tenants: each tenant stores a secret in a form of its own, so the two forms
 differ also when the secrets are equal, and `diff` says on stderr that it
 did not compare them.
 
+What the server adds on its own to an object that was written without it is
+no difference either, as `import` plans nothing for it: `ipv6: false` of an
+IPsec tunnel or an IKE gateway, the IKE version `ikev2-preferred` of a
+gateway, the two forward trust objects of decryption settings when they are
+empty, and `override: true` of an object that a folder above also defines.
+A pair that differs elsewhere is an `M` line, and its body shows these lines
+as the two sides hold them. What an object overrides (`override_loc`,
+`override_type`) is compared, and so is what the API lists and a request
+cannot carry, such as an empty list.
+
 `A` is an object only the second side has, `D` one only the first side has,
 and `M` one that differs, followed by a unified diff of its YAML. By default
 `diff` prints only those lines, the `~` lines, and `O` lines, and a last line

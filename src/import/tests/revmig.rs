@@ -178,9 +178,11 @@ fn revmig_a_ca_that_is_replaced_goes_in_front_of_the_leaf_it_issued() {
 }
 
 /// Finding 3. A difference that is only `ipv6: false` against no `ipv6`
-/// is no change (`unsent_when_false`), and the note that says so lists
-/// the fields a write does not send without that key, where an
-/// `unsent_when_empty` key is listed with `(when empty)`.
+/// is no change (`unsent_when_false`): since the comparison takes what
+/// the server adds on its own for the same object, such a pair is no
+/// item at all and gets no note. Next to another field a write does not
+/// send, the note that says so lists that key with `(when false)`, where
+/// an `unsent_when_empty` key is listed with `(when empty)`.
 #[test]
 fn revmig_the_note_about_unsent_fields_names_a_flag_left_out_when_false() {
     let tunnel = |more: Value| with(named(1, "t", F), more);
@@ -188,16 +190,21 @@ fn revmig_the_note_about_unsent_fields_names_a_flag_left_out_when_false() {
         &["All", F],
         vec![(F, "ipsec-tunnels", vec![tunnel(json!({}))])],
     );
-    let snap = snap(
+    let alone = snap(
         &["All", F],
         vec![(F, "ipsec-tunnels", vec![tunnel(json!({"ipv6": false}))])],
     );
+    let plan = planned(&tenant, &alone);
+    assert!(plan.ops.is_empty(), "{:?}", names(&plan));
+    assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+    let more = json!({"ipv6": false, "override_loc": "All"});
+    let snap = snap(&["All", F], vec![(F, "ipsec-tunnels", vec![tunnel(more)])]);
     let plan = planned(&tenant, &snap);
     assert!(plan.ops.is_empty(), "{:?}", names(&plan));
     assert!(
         plan.notes
             .iter()
-            .any(|n| n.starts_with("Shared/ipsec-tunnels/t: ") && n.contains("ipv6")),
+            .any(|n| n.starts_with("Shared/ipsec-tunnels/t: ") && n.contains("ipv6 (when false)")),
         "{:?}",
         plan.notes
     );

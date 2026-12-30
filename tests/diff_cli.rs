@@ -3175,3 +3175,62 @@ fn rev52_mut_a_note_says_which_side_holds_stored_secrets_when_only_one_does() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// A scratch snapshot that holds one collection in `Shared`.
+fn one_collection_snapshot(name: &str, collection: &str, items: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("diff-cli")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Shared")).unwrap();
+    std::fs::write(
+        dir.join("manifest.yaml"),
+        format!(
+            "tsg_id: \"1\"\nexported_at: \"2026-12-04T00:00:00Z\"\ntool_version: \"0.1.0\"\n\
+             collections:\n  - {collection}\nfolders:{}",
+            listed(&["Shared"])
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("Shared").join(format!("{collection}.yaml")), items).unwrap();
+    dir
+}
+
+/// What the server adds on its own to an object (`ipv6: false`, the
+/// default IKE version, `override: true`) is no difference, as `import`
+/// plans nothing for it. A pair that differs elsewhere is `M`, and its
+/// body shows those lines too.
+#[test]
+fn what_the_server_adds_on_its_own_is_no_difference() {
+    let made =
+        "- name: gw\n  peer_address:\n    ip: \"192.0.2.1\"\n  protocol:\n    ikev2:\n      \
+                dpd:\n        enable: true\n";
+    let listed_back = "- ipv6: false\n  name: gw\n  override: true\n  peer_address:\n    \
+                       ip: \"192.0.2.1\"\n  protocol:\n    ikev2:\n      dpd:\n        enable: true\n    \
+                       version: ikev2-preferred\n";
+    let a = one_collection_snapshot("server-added-a", "ike-gateways", made);
+    let b = one_collection_snapshot("server-added-b", "ike-gateways", listed_back);
+    for (first, second) in [(&a, &b), (&b, &a)] {
+        let out = diff_with(first, second, &[]);
+        let stdout = stdout_of(&out);
+        assert_eq!(out.status.code(), Some(0), "{stdout}");
+        assert!(!stdout.contains("ike-gateways"), "{stdout}");
+    }
+    let moved = listed_back.replace("192.0.2.1", "192.0.2.9");
+    let c = one_collection_snapshot("server-added-c", "ike-gateways", &moved);
+    let out = diff_with(&a, &c, &[]);
+    let stdout = stdout_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("M Shared/ike-gateways/gw"), "{stdout}");
+    assert!(stdout.contains("  +ipv6: false\n"), "{stdout}");
+    assert!(stdout.contains("  +  ip: \"192.0.2.9\"\n"), "{stdout}");
+    // What an object overrides is content of its own and is shown.
+    let located = listed_back.replace("  override: true\n", "  override_loc: All\n");
+    let d = one_collection_snapshot("server-added-d", "ike-gateways", &located);
+    let out = diff_with(&a, &d, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout_of(&out).contains("M Shared/ike-gateways/gw"));
+    for dir in [a, b, c, d] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -132,10 +132,18 @@ fn revset_ok_the_state_after_an_apply_plans_nothing_and_has_one_note() {
     assert_eq!(plan.notes.len(), 1, "{:#?}", plan.notes);
     assert!(!render(&plan).contains("hunter2"));
     // Without the file both sides hold the placeholder.
-    let plan = pair("ike-gateways", theirs, ours, true, &[]);
+    let plan = pair("ike-gateways", theirs.clone(), ours.clone(), true, &[]);
     assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
     assert_eq!(noted(&plan, UNSEEN), 0, "{:#?}", plan.notes);
-    assert_eq!(noted(&plan, UNSENT), 1, "{:#?}", plan.notes);
+    // The default alone is the same object for the comparison, so the
+    // pair is no item and gets no note.
+    assert_eq!(noted(&plan, UNSENT), 0, "{:#?}", plan.notes);
+    assert!(plan.notes.is_empty(), "{:#?}", plan.notes);
+    // Next to a key that is shown and never sent, the note names the
+    // default.
+    let marked = with(theirs.clone(), json!({"override_loc": "All"}));
+    let plan = pair("ike-gateways", marked, ours.clone(), true, &[]);
+    assert_eq!(brief(&plan), Vec::<String>::new(), "{:#?}", plan.notes);
     assert_eq!(
         noted(&plan, "protocol.version (when it is `ikev2-preferred`)"),
         1,
