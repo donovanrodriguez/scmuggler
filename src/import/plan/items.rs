@@ -262,6 +262,63 @@ pub(super) struct ItemPlanner<'c, 'a, 'r> {
     plan: ItemPlan,
 }
 
+/// The note of an update that is not planned because the two objects
+/// differ only in what a write of the collection leaves out.
+fn unsent_fields_note(c: &Collection, label: &str) -> String {
+    let empties = c
+        .write
+        .unsent_when_empty
+        .iter()
+        .chain(c.write.unsent_empty_objects)
+        .map(|k| format!("{k} (when empty)"))
+        .chain(
+            c.write
+                .unsent_when_false
+                .iter()
+                .map(|k| format!("{k} (when false)")),
+        );
+    let left_out: Vec<String> = NOT_WRITTEN
+        .iter()
+        .chain(snapshot::STRIP_KEYS)
+        .chain(c.canon.strip)
+        .chain(c.write.server_kept)
+        .map(|k| k.to_string())
+        .chain(empties)
+        .chain(
+            c.write
+                .unsent_defaults
+                .iter()
+                .map(|(k, text)| format!("{k} (when it is `{text}`)")),
+        )
+        .chain(
+            c.write
+                .unsent_words
+                .iter()
+                .map(|(k, word)| format!("{k} (when it is `{word}` alone)")),
+        )
+        .chain(c.write.sent_entries.map(
+            |client::SentEntries {
+                 path,
+                 names,
+                 noun: what,
+             }| { format!("the {what} under {path} but {}", names.join(", ")) },
+        ))
+        .chain((!c.write.only_sends.is_empty()).then(|| {
+            let sent: Vec<&str> = c.write.only_sends.iter().map(|(k, _)| *k).collect();
+            format!("every field but {}", sent.join(", "))
+        }))
+        .collect();
+    format!(
+        "{label}: differs only in fields a write does not send ({}){}; not \
+         planned",
+        left_out.join(", "),
+        match c.canon.sets.is_empty() {
+            true => "",
+            false => " or in the order of set members",
+        }
+    )
+}
+
 impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
     /// A planner over the index of one report. `unplanned` holds what the
     /// first walk of the report counted already.
@@ -1496,60 +1553,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             if !diff::seen_to_differ(s.loc.place, before, after) {
                 return None;
             }
-            let empties = c
-                .write
-                .unsent_when_empty
-                .iter()
-                .chain(c.write.unsent_empty_objects)
-                .map(|k| format!("{k} (when empty)"))
-                .chain(
-                    c.write
-                        .unsent_when_false
-                        .iter()
-                        .map(|k| format!("{k} (when false)")),
-                );
-            let left_out: Vec<String> = NOT_WRITTEN
-                .iter()
-                .chain(snapshot::STRIP_KEYS)
-                .chain(c.canon.strip)
-                .chain(c.write.server_kept)
-                .map(|k| k.to_string())
-                .chain(empties)
-                .chain(
-                    c.write
-                        .unsent_defaults
-                        .iter()
-                        .map(|(k, text)| format!("{k} (when it is `{text}`)")),
-                )
-                .chain(
-                    c.write
-                        .unsent_words
-                        .iter()
-                        .map(|(k, word)| format!("{k} (when it is `{word}` alone)")),
-                )
-                .chain(c.write.sent_entries.map(
-                    |client::SentEntries {
-                         path,
-                         names,
-                         noun: what,
-                     }| {
-                        format!("the {what} under {path} but {}", names.join(", "))
-                    },
-                ))
-                .chain((!c.write.only_sends.is_empty()).then(|| {
-                    let sent: Vec<&str> = c.write.only_sends.iter().map(|(k, _)| *k).collect();
-                    format!("every field but {}", sent.join(", "))
-                }))
-                .collect();
-            st.note_once(format!(
-                "{label}: differs only in fields a write does not send ({}){}; not \
-                 planned",
-                left_out.join(", "),
-                match c.canon.sets.is_empty() {
-                    true => "",
-                    false => " or in the order of set members",
-                }
-            ));
+            st.note_once(unsent_fields_note(c, label));
             return None;
         }
         // An update is a PUT of the whole object, so a body without
