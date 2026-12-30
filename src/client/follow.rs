@@ -224,7 +224,8 @@ fn run(
                     Some(next)
                 }
                 Step::Listing => {
-                    if let (true, Some(group)) = (first, state.current.as_mut()) {
+                    // The gate's listing ended well, on whichever page.
+                    if let (true, Some(group)) = (gated, state.current.as_mut()) {
                         group.gated = false;
                     }
                     job = state.next_chain();
