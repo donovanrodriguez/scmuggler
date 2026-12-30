@@ -69,6 +69,24 @@ impl RetryEnv for SystemEnv {
     }
 }
 
+thread_local! {
+    static ENDED: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// From here on, every retry layer that sends on this thread repeats no
+/// request and prints no notice once `ended` says so: the request under
+/// way is the last one. A worker thread that reads ahead calls this with
+/// the flag that tells it to stop, so that a worker nobody waits for any
+/// more does not write retry lines into what the main thread prints later.
+pub fn end_retries_when(ended: impl Fn() -> bool + 'static) {
+    ENDED.with(|slot| *slot.borrow_mut() = Some(Box::new(ended)));
+}
+
+fn retries_ended() -> bool {
+    ENDED.with(|slot| slot.borrow().as_ref().is_some_and(|ended| ended()))
+}
+
 pub struct RetryTransport<T> {
     inner: T,
     policy: RetryPolicy,
@@ -128,6 +146,9 @@ impl<T: Transport> Transport for RetryTransport<T> {
                 Some(asked) => asked.max(backoff),
                 None => backoff,
             };
+            if retries_ended() {
+                return result;
+            }
             attempt += 1;
             self.env.notice(&format!(
                 "{}: {reason}; retrying in {:.1}s (attempt {attempt} of {})",
@@ -136,6 +157,9 @@ impl<T: Transport> Transport for RetryTransport<T> {
                 self.policy.max_attempts
             ));
             self.env.sleep(delay);
+            if retries_ended() {
+                return result;
+            }
         }
     }
 }
@@ -273,6 +297,66 @@ mod tests {
             assert_eq!(t.requests().len(), 4);
             assert_eq!(*env.sleeps.borrow(), [ms(500), ms(1000), ms(2000)]);
         }
+    }
+
+    /// Runs `body` on a thread of its own, because `end_retries_when`
+    /// holds for the rest of its thread.
+    fn on_a_thread<R: Send + 'static>(body: impl FnOnce() -> R + Send + 'static) -> R {
+        std::thread::spawn(body).join().unwrap()
+    }
+
+    #[test]
+    fn a_thread_that_was_told_to_stop_repeats_nothing_and_prints_nothing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let (sent, slept, notices) = on_a_thread(|| {
+            let ended = Arc::new(AtomicBool::new(false));
+            let flag = ended.clone();
+            end_retries_when(move || flag.load(Ordering::SeqCst));
+            let (t, env, retry) = setup();
+            t.respond(503, "busy")
+                .respond(200, "ok")
+                .respond(503, "busy");
+            assert_eq!(retry.send(&get()).unwrap().status, 200);
+            ended.store(true, Ordering::SeqCst);
+            assert_eq!(retry.send(&get()).unwrap().status, 503);
+            let counts = (
+                t.requests().len(),
+                env.sleeps.borrow().len(),
+                env.notices.borrow().len(),
+            );
+            counts
+        });
+        assert_eq!((sent, slept, notices), (3, 1, 1));
+    }
+
+    struct EndsWhileItWaits(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl RetryEnv for EndsWhileItWaits {
+        fn sleep(&self, _: Duration) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn unix_now(&self) -> u64 {
+            0
+        }
+        fn notice(&self, _: &str) {}
+    }
+
+    #[test]
+    fn a_stop_that_comes_during_the_wait_sends_no_further_attempt() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let sent = on_a_thread(|| {
+            let ended = std::sync::Arc::new(AtomicBool::new(false));
+            let flag = ended.clone();
+            end_retries_when(move || flag.load(Ordering::SeqCst));
+            let t = FakeTransport::default();
+            t.respond(503, "busy").respond(200, "ok");
+            let env = Box::new(EndsWhileItWaits(ended));
+            let retry = RetryTransport::with(t.clone(), RetryPolicy::default(), env);
+            assert_eq!(retry.send(&get()).unwrap().status, 503);
+            t.requests().len()
+        });
+        assert_eq!(sent, 1);
     }
 
     #[test]

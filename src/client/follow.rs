@@ -191,6 +191,11 @@ fn run(
     let Ok(transport) = factory() else {
         return;
     };
+    // The transport retries on its own. Once this worker is told to stop,
+    // nobody waits for it, so it must not repeat the request under way or
+    // print a retry line into what the main thread prints by then.
+    let (told, asked) = (shared.clone(), interrupt.clone());
+    crate::retry::end_retries_when(move || told.stop.load(Ordering::SeqCst) || asked.requested());
     while let Some((chain, gated)) = job.take() {
         let mut url = chain.first.clone();
         let mut cursors = HashSet::new();
@@ -297,8 +302,9 @@ impl Follower {
 
 impl Drop for Follower {
     /// Tells the worker to stop and drops what it kept. A worker in the
-    /// middle of a request is not waited for: it ends after that request
-    /// and sends no other.
+    /// middle of a request is not waited for: it ends after that request,
+    /// which its retry layer does not repeat, sends no other, and prints
+    /// nothing.
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         {
