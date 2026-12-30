@@ -466,6 +466,31 @@ impl Snapshot {
         filled.contains_key(&format!("{place}/{name}/{object}/{path}"))
     }
 
+    /// True when a secret of `item`, an object of the collection `name`
+    /// listed in `listed`, got its value from the file of missing secrets
+    /// in this run. Such an object is one a comparison hands on also when
+    /// nothing shows that it differs, because the other side does not
+    /// give its secret out.
+    pub fn holds_secret_from_file(&self, name: &str, listed: &str, item: &Value) -> bool {
+        let (Some(missing), Some((_, c))) = (&self.missing, client::collection_named(name)) else {
+            return false;
+        };
+        if missing
+            .filled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return false;
+        }
+        let mut found = false;
+        snapshot::each_secret_mut(&mut item.clone(), c.secret.paths, &[], &mut |path, _| {
+            found = found || self.secret_from_file(name, listed, item, path);
+            None
+        });
+        found
+    }
+
     /// Hands out the secrets of `item` that no request can carry as they
     /// are: the value of the file for the place, in the plain form, or
     /// the placeholder. The secrets a create makes anew and the key of a

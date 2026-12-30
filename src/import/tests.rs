@@ -34246,3 +34246,7 @@ mod revrel1;
 
 /// Review of the unseen-secret and server-default change (release review 3).
 mod revset;
+
+/// A secret of `missing-secrets.yaml` for an object the tenant has, and
+/// the record of what was sent.
+mod sent;

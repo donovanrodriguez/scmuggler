@@ -337,7 +337,8 @@ pub fn compare_selected(
                 pair_copies(&mut la, &mut lb);
             }
             let recorded = |s: &Snapshot| c.is_ordered() && s.manifest.keeps_order_of(c.name);
-            diff_collection(&place, &la, &lb, (recorded(a), recorded(b)), &mut items);
+            let kept = (recorded(a), recorded(b));
+            diff_collection_with(&place, &la, &lb, kept, Some(b), &mut items);
             if !c.is_ordered() {
                 continue;
             }
@@ -681,11 +682,11 @@ fn compare_snippets(
             let mut la = a.load_kept(&of(&rules_a, c), None, &place, false, warnings)?;
             let mut lb = b.load_kept(&of(&rules_b, c), None, &place, false, warnings)?;
             if !c.is_ordered() {
-                diff_collection(&place, &la, &lb, (false, false), items);
+                diff_collection_with(&place, &la, &lb, (false, false), Some(b), items);
                 continue;
             }
             pair_copies(&mut la, &mut lb);
-            diff_collection(&place, &la, &lb, (true, true), items);
+            diff_collection_with(&place, &la, &lb, (true, true), Some(b), items);
             diff_order(&place, &la, &lb, items);
         }
     }
@@ -1630,6 +1631,30 @@ fn diff_collection(
     recorded: (bool, bool),
     items: &mut Vec<Item>,
 ) {
+    diff_collection_with(place, a, b, recorded, None, items)
+}
+
+/// `diff_collection` for folder and snippet config of the side `second`
+/// that `b` was loaded from: a pair whose second object holds a secret
+/// from the file of missing secrets is handed on as modified also when
+/// nothing shows a difference, so that an import can decide whether to
+/// send that secret.
+fn diff_collection_with(
+    place: &Place,
+    a: &Loaded,
+    b: &Loaded,
+    recorded: (bool, bool),
+    second: Option<&Snapshot>,
+    items: &mut Vec<Item>,
+) {
+    // Only where the first side keeps a secret to itself: a side that
+    // lists the secret was compared.
+    let from_file = |va: &Value, vb: &Value| {
+        second.is_some_and(|s| s.holds_secret_from_file(place.collection, place.listed(), vb))
+            && snapshot::secret_values(va, secret_paths(place))
+                .iter()
+                .any(|v| v.as_str() == Some(snapshot::SECRET_PLACEHOLDER))
+    };
     let position = |side: &Loaded, recorded: bool, k: &Key| {
         recorded.then(|| side.position(k, place.listed())).flatten()
     };
@@ -1641,7 +1666,7 @@ fn diff_collection(
                 value: Value::clone(vb),
                 position: position(b, recorded.1, k),
             }),
-            Some(va) if differ(place, va, vb) => items.push(Item::Modified {
+            Some(va) if differ(place, va, vb) || from_file(va, vb) => items.push(Item::Modified {
                 place: place.clone(),
                 key: k.clone(),
                 before: Value::clone(va),
