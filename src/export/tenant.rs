@@ -362,13 +362,7 @@ fn fetch_first_pages_ahead(
         .iter()
         .enumerate()
         .skip(at)
-        .filter(|(_, c)| {
-            c.within.is_none()
-                && c.links.view_of.is_none()
-                && c.list.reuse.is_none()
-                && c.list.asks_for.is_none()
-                && !work.listed_ahead.contains_key(&(api.name, c.name))
-        })
+        .filter(|(_, c)| listed_alone(work, api, c))
         .take(client::AHEAD_AT_ONCE)
         .collect();
     st.ahead_until = match next.len() < client::AHEAD_AT_ONCE {
@@ -381,6 +375,68 @@ fn fetch_first_pages_ahead(
         .with_context(|| what(api))?;
     st.ahead.extend(asked);
     Ok(())
+}
+
+/// True for a collection whose listing is one plain request chain of its
+/// own: not below a parent, not a second view or a reuse of another
+/// listing, not asked by the names of another, and not read before the
+/// folders.
+fn listed_alone(work: &Working, api: &scope::TenantApi, c: &scope::TenantCollection) -> bool {
+    c.within.is_none()
+        && c.links.view_of.is_none()
+        && c.list.reuse.is_none()
+        && c.list.asks_for.is_none()
+        && !work.listed_ahead.contains_key(&(api.name, c.name))
+}
+
+/// Starts the worker that reads the cursor listings of the tenant level
+/// ahead (`ScmClient::follow_ahead`), before the folders are read. A
+/// cursor listing gives each page's cursor with the page before, so its
+/// pages cannot be fetched side by side, and a long one is read while
+/// the main thread reads the folders and snippets.
+///
+/// Only an API this pull reads is followed (`gate_of`), and of it only
+/// what a complete run lists anyway: the first collection of the API is
+/// asked first, and the others only when it answers, because a refusal
+/// there can end the asking of the API (`asked_once`, a refused token).
+/// An API no tenant was seen to answer is not followed, because an
+/// answer of its first collection that cannot be used ends its asking
+/// too.
+pub(super) fn follow_listings_ahead(
+    client: &mut ScmClient,
+    cx: &PullCx,
+    work: &Working,
+    licensed: Option<&BTreeSet<String>>,
+) -> Result<()> {
+    if !cx.reads_tenant_level() {
+        return Ok(());
+    }
+    let mut listings = Vec::new();
+    for api in scope::TENANT_APIS.iter().filter(|api| !api.unseen) {
+        if !matches!(gate_of(cx, licensed, api), Ok(Gate::Read)) {
+            continue;
+        }
+        let Some(gate) = api
+            .collections
+            .first()
+            .filter(|c| !c.list.lookup && listed_alone(work, api, c))
+        else {
+            continue;
+        };
+        let collections = api
+            .collections
+            .iter()
+            .filter(|c| listed_alone(work, api, c))
+            .collect();
+        listings.push(client::Following {
+            api,
+            gate,
+            collections,
+        });
+    }
+    client
+        .follow_ahead(&listings)
+        .context("read the tenant-level listings ahead")
 }
 
 /// Warns once about the collections of an API that the tenant does not

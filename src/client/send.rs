@@ -252,10 +252,21 @@ impl ScmClient {
                 false => req,
             };
             let ahead = match method {
-                Method::Get => self.prefetched.remove(&url),
+                Method::Get => self.prefetched.remove(&url).or_else(|| {
+                    let followed = self.follower.as_ref()?.take(&url)?;
+                    Some(Ok(followed))
+                }),
                 _ => None,
             };
             let was_ahead = ahead.is_some();
+            // A wait for an answer that a worker then did not keep can
+            // end after a stop was asked for.
+            if !was_ahead && method == Method::Get && self.interrupt.requested() {
+                return Err(ClientError::Interrupted {
+                    method,
+                    path: path.to_string(),
+                });
+            }
             let resp = ahead
                 .unwrap_or_else(|| self.transport.send(&req))
                 .map_err(|source| ClientError::Network {
@@ -280,6 +291,7 @@ impl ScmClient {
                     // Without this, each of them would cost a token request.
                     if was_ahead {
                         self.prefetched.clear();
+                        self.stop_following();
                     }
                     self.auth.invalidate();
                     retried = true;

@@ -676,7 +676,27 @@ impl ScmClient {
     /// `Paging::Cursor`: `limit`, and from the second page on the `cursor`
     /// the page before gave. A page that says there is a next one without
     /// a cursor, a cursor seen before, and an id seen twice are errors.
+    ///
+    /// The pages may have been read ahead by a worker (`follow_ahead`);
+    /// each goes through the checks here all the same. A listing that
+    /// fails for another reason than a product the tenant lacks ends the
+    /// worker, so that nothing it kept stays behind.
     fn list_cursor(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+    ) -> Result<Vec<Value>, ClientError> {
+        let listed = self.list_cursor_pages(api, c);
+        if let Err(e) = &listed {
+            if !matches!(e, ClientError::TenantApiUnavailable { .. }) {
+                self.stop_following();
+            }
+        }
+        listed
+    }
+
+    /// The loop of `list_cursor`.
+    fn list_cursor_pages(
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,

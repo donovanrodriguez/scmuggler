@@ -44,7 +44,7 @@ fn a_worker_transport_is_get_only_and_retries_with_the_default_policy() {
     assert!(refusal.contains("GET requests only"), "{refusal}");
     let source: String = include_str!("mod.rs").split_whitespace().collect();
     assert!(source.contains(
-            "client.workers=Some(Box::new(||{worker_transport().map(|t|Box::new(t)asBox<dynTransport>)}));"
+            "client.workers=Some(std::sync::Arc::new(Box::new(||{worker_transport().map(|t|Box::new(t)asBox<dynTransport>)})));"
         ));
 }
 
@@ -1651,9 +1651,9 @@ fn client_with_workers(t: &FakeTransport, jobs: usize) -> (ScmClient, Workers) {
     let workers = Workers::default();
     let mut c = client(t, 2);
     let shared = workers.clone();
-    c.workers = Some(Box::new(move || {
+    c.workers = Some(std::sync::Arc::new(Box::new(move || {
         Ok(Box::new(shared.clone()) as Box<dyn Transport>)
-    }));
+    })));
     c.jobs = jobs;
     (c, workers)
 }
@@ -1773,9 +1773,9 @@ fn a_prefetched_401_costs_one_token_request_whatever_the_number_of_listings() {
     let mut c = client(&t, 2);
     let expired = Expired::default();
     let shared = expired.clone();
-    c.workers = Some(Box::new(move || {
+    c.workers = Some(std::sync::Arc::new(Box::new(move || {
         Ok(Box::new(shared.clone()) as Box<dyn Transport>)
-    }));
+    })));
     let wanted = ["tags", "addresses", "services", "regions", "schedules"];
     let listings: Vec<(&Collection, &str)> = wanted.iter().map(|n| (of(n), "Shared")).collect();
     c.prefetch(&listings).unwrap();
@@ -1851,7 +1851,9 @@ fn a_worker_factory_that_fails_leaves_every_request_to_be_sent_in_order() {
     let t = FakeTransport::default();
     t.respond(200, &token_body("tok-1", 900));
     let mut c = client(&t, 2);
-    c.workers = Some(Box::new(|| Err(HttpError::Tls("no roots".to_string()))));
+    c.workers = Some(std::sync::Arc::new(Box::new(|| {
+        Err(HttpError::Tls("no roots".to_string()))
+    })));
     c.prefetch(&[(of("tags"), "Shared"), (of("regions"), "Shared")])
         .unwrap();
     assert!(c.prefetched.is_empty());
