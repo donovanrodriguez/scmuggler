@@ -52,29 +52,14 @@ pub(super) fn changes_of<'r>(
     report: &'r diff::Report,
     resets: &'r [Option<Value>],
     pushed: &'r [Pushed],
-    resent: &'r [Resent],
+    resent: &'r [Pushed],
     out: &mut Outputs,
 ) -> Vec<TenantChange<'r>> {
     let (notes, plan) = (&mut *out.notes, &mut *out.plan);
     let (mut changes, nameless) = listed_changes(api, report, resets, notes);
     stand_in(api, &mut changes, notes);
-    for ((c, name, wanted, current), why) in resent {
-        changes.push(TenantChange {
-            c,
-            name,
-            kind: Kind::Update,
-            wanted: Some(wanted),
-            current: Some(current),
-        });
-        notes.push(format!(
-            "{}: {}, which does not give it out, with the value in {} of the snapshot, \
-             because {why}; nothing else of the object differs (the update stays planned)",
-            change_label(api, c, name),
-            crate::import::REPLACES_A_SECRET,
-            snapshot::MISSING_SECRETS_FILE
-        ));
-    }
-    for (c, name, wanted, current) in pushed {
+    // An update only for a secret gets its note from the finished plan.
+    for (c, name, wanted, current) in resent.iter().chain(pushed) {
         changes.push(TenantChange {
             c,
             name,
@@ -254,93 +239,214 @@ pub(super) fn pushed_down(
     Ok(pushed)
 }
 
-/// An object both sides hold alike whose secret the file of missing
-/// secrets gives with a value that was not the one sent last, and why.
-pub(super) type Resent = (Pushed, &'static str);
+/// What the values the file of missing secrets gives mean for the objects
+/// both sides hold alike.
+#[derive(Default)]
+pub(super) struct Resend {
+    /// The objects that get an update only for a secret: a value of the
+    /// file differs from the one recorded for the tenant.
+    pub(super) updates: Vec<Pushed>,
+    /// The notes of the objects whose values were noted for the record
+    /// and not sent.
+    pub(super) notes: Vec<String>,
+}
 
-/// The objects of `api` that both sides hold alike and that get an update
-/// only for a secret: the tenant does not give the secret out, the file
-/// of missing secrets gives a value for every secret place the tenant's
-/// object hides, and the record of what was sent does not hold one of
-/// those values. A collection whose secret scmuggler makes anew is left
-/// out, and so is every object without a record to go by.
+/// What the report says the comparison did not compare of `api`, and what
+/// it found to differ.
+struct Compared<'r> {
+    /// The whole API was left out.
+    nothing: bool,
+    /// The collections that were left out.
+    left_out: BTreeSet<&'r str>,
+    /// The subjects of the lines about content one side holds another
+    /// way: a collection or one object.
+    one_sided: BTreeSet<&'r str>,
+    /// The names of the objects that differ, by collection.
+    changed: BTreeMap<&'r str, BTreeSet<&'r str>>,
+}
+
+impl<'r> Compared<'r> {
+    fn of(api: &TenantApi, report: &'r diff::Report) -> Self {
+        let mut found = Compared {
+            nothing: false,
+            left_out: BTreeSet::new(),
+            one_sided: BTreeSet::new(),
+            changed: BTreeMap::new(),
+        };
+        for item in &report.items {
+            let (place, key) = match item {
+                Item::TenantNotCompared {
+                    api: of,
+                    collection,
+                    ..
+                } if of == api.name => {
+                    found.nothing |= collection.is_none();
+                    found.left_out.extend(collection);
+                    continue;
+                }
+                Item::ShippedOnOneSide { subject, .. } => {
+                    found.one_sided.insert(subject);
+                    continue;
+                }
+                Item::Added { place, key, .. }
+                | Item::Deleted { place, key, .. }
+                | Item::Modified { place, key, .. } => (place, key),
+                _ => continue,
+            };
+            if place.scope == diff::Scope::Tenant && place.folder == api.name {
+                let names = found.changed.entry(place.collection).or_default();
+                names.extend(key.object.name.as_deref());
+            }
+        }
+        found
+    }
+}
+
+/// The objects of a listing by their key. A key two objects share names
+/// neither.
+fn by_key<'v>(c: &TenantCollection, items: &'v [Value]) -> BTreeMap<String, Option<&'v Value>> {
+    let mut found: BTreeMap<String, Option<&Value>> = BTreeMap::new();
+    for item in items {
+        if let Some(key) = c.key_of(item) {
+            found
+                .entry(key)
+                .and_modify(|held| *held = None)
+                .or_insert(Some(item));
+        }
+    }
+    found
+}
+
+/// The secret paths of `v` that `pick` accepts.
+fn secret_paths_where(
+    c: &TenantCollection,
+    v: &Value,
+    pick: &dyn Fn(&Value) -> bool,
+) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    snapshot::each_secret_mut(&mut v.clone(), c.secret.paths, &[], &mut |path, value| {
+        if pick(value) {
+            paths.insert(path.to_string());
+        }
+        None
+    });
+    paths
+}
+
+/// The objects of `api` that the comparison compared and found alike and
+/// whose secrets the file of missing secrets gives: the tenant does not
+/// give the secret out, the file gives a value for every secret place
+/// the tenant's object hides, and an update carries those places. Such an
+/// object gets an update when a value differs from the one recorded for
+/// the tenant. Where nothing is recorded the value is noted and nothing
+/// is sent. `compared` says whether the comparison looked at the tenant
+/// level at all. An object the comparison left out for any reason (a
+/// collection a side holds in another form or not at all, content a side
+/// ships or locks, a parent that was not read, a name two objects share)
+/// gets nothing, and so does a collection whose secret scmuggler makes
+/// anew.
 pub(super) fn secrets_to_resend(
     api: &'static TenantApi,
     report: &diff::Report,
     listings: &Listings,
-    snap: &diff::Snapshot,
-) -> Result<Vec<Resent>> {
-    let mut resent = Vec::new();
+    (live, snap): (&diff::Snapshot, &diff::Snapshot),
+    compared: bool,
+) -> Result<Resend> {
+    let mut resend = Resend::default();
     // An import of a converted snapshot only creates.
     let Some(file) = snap
         .missing_secrets()
-        .filter(|_| snap.manifest().converted_from.is_none())
+        .filter(|_| compared && snap.manifest().converted_from.is_none())
     else {
-        return Ok(resent);
+        return Ok(resend);
     };
     let Some(sent) = file.sent.as_ref().filter(|_| !file.values.is_empty()) else {
-        return Ok(resent);
+        return Ok(resend);
     };
+    let seen = Compared::of(api, report);
+    if seen.nothing {
+        return Ok(resend);
+    }
     let hidden = |v: &Value| v.as_str() == Some(snapshot::SECRET_PLACEHOLDER);
+    let none = BTreeSet::new();
     for c in api.collections {
-        if c.secret.paths.is_empty() || c.secret.new.is_some() {
+        let subject = diff::tenant_subject(api.name, Some(c.name));
+        if c.secret.paths.is_empty()
+            || c.secret.new.is_some()
+            || seen.left_out.contains(c.name)
+            || seen.one_sided.contains(subject.as_str())
+        {
             continue;
         }
-        let changed: BTreeSet<&str> = report
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Added { place, key, .. }
-                | Item::Deleted { place, key, .. }
-                | Item::Modified { place, key, .. } => Some((place, key)),
-                _ => None,
-            })
-            .filter(|(place, _)| {
-                place.scope == diff::Scope::Tenant
-                    && place.folder == api.name
-                    && place.collection == c.name
-            })
-            .filter_map(|(_, key)| key.object.name.as_deref())
-            .collect();
-        let theirs = listings.live(api, c)?;
-        for ours in listings.snap(api, c)?.items() {
-            let Some(name) = c.key_of(ours).filter(|n| !changed.contains(n.as_str())) else {
+        let (theirs, ours) = (listings.live(api, c)?, listings.snap(api, c)?);
+        let (Some(theirs), Some(ours)) = (theirs.get(), ours.get()) else {
+            continue;
+        };
+        let changed = seen.changed.get(c.name).unwrap_or(&none);
+        // What a side ships or locks, and what is below a parent a side
+        // ships, locks, or did not read, was not compared.
+        let mut locked_parents = BTreeSet::new();
+        let parents = c.within.and_then(|within| api.collection(within.parent));
+        if let Some(parents) = parents {
+            for side in [listings.live(api, parents)?, listings.snap(api, parents)?] {
+                locked_parents.extend(parents.locked_names(side.items()));
+            }
+        }
+        let unread = [live, snap].map(|side| side.unread_parents(api.name, c.name));
+        let apart = |v: &Value| {
+            let below_unread = c
+                .parent_of(v)
+                .is_some_and(|parent| unread.iter().any(|u| u.iter().any(|p| p == parent)));
+            c.ships(v, &locked_parents) || below_unread
+        };
+        let (theirs, ours) = (by_key(c, theirs), by_key(c, ours));
+        for (name, mine) in &ours {
+            let (Some(mine), Some(Some(held))) = (mine, theirs.get(name)) else {
                 continue;
             };
-            let mut held = theirs.items().iter();
-            let Some(held) = held.find(|v| c.key_of(v).as_ref() == Some(&name)) else {
+            let label = change_label(api, c, name);
+            if changed.contains(name.as_str())
+                || apart(mine)
+                || apart(held)
+                || seen.one_sided.contains(label.as_str())
+            {
                 continue;
-            };
-            let mut given = BTreeSet::new();
+            }
+            // Only a place an update carries: a write of some collections
+            // never sends the secret.
+            let carried = c.sent_for(true, &c.sendable_one(Value::clone(mine)));
+            let carried = secret_paths_where(c, &carried, &|_| true);
             let mut states = Vec::new();
-            snapshot::each_secret_mut(&mut ours.clone(), c.secret.paths, &[], &mut |path, v| {
-                let place = format!("tenant {}/{}/{name}/{path}", api.name, c.name);
-                let value = file.values.get(&place).filter(|text| !text.is_empty());
-                if let (true, true, Some(value)) = (hidden(v), c.may_be_given(path), value) {
-                    given.insert(path.to_string());
-                    states.push(sent.state(&place, value));
+            let given = secret_paths_where(c, mine, &|v| hidden(v))
+                .into_iter()
+                .filter(|path| c.may_be_given(path) && carried.contains(path))
+                .filter(|path| {
+                    let place = diff::tenant_place(api.name, c.name, name, path);
+                    let value = file.values.get(&place).filter(|text| !text.is_empty());
+                    let state = value.map(|value| sent.state(&place, value));
+                    state.is_some_and(|state| {
+                        states.push((place, state));
+                        true
+                    })
+                })
+                .collect::<BTreeSet<String>>();
+            let kept = secret_paths_where(c, held, &|v| hidden(v));
+            if given.is_empty() || !kept.is_subset(&given) {
+                continue;
+            }
+            match diff::FileSecrets::of(states) {
+                diff::FileSecrets::Changed => {
+                    let pair = (Value::clone(mine), Value::clone(held));
+                    resend.updates.push((c, name.clone(), pair.0, pair.1));
                 }
-                None
-            });
-            let mut kept = BTreeSet::new();
-            snapshot::each_secret_mut(&mut held.clone(), c.secret.paths, &[], &mut |path, v| {
-                if hidden(v) {
-                    kept.insert(path.to_string());
+                diff::FileSecrets::Unrecorded(places) => {
+                    snap.note_baseline(&places, &label);
+                    let why = crate::import::Unsent::Noted;
+                    resend.notes.push(crate::import::unsent_note(&label, why));
                 }
-                None
-            });
-            let why = match () {
-                () if given.is_empty() || !kept.is_subset(&given) => continue,
-                () if states.contains(&diff::Sent::Other) => {
-                    "that value differs from the one sent to this tenant before"
-                }
-                () if states.contains(&diff::Sent::Never) => {
-                    "that value was not sent to this tenant before"
-                }
-                () => continue,
-            };
-            resent.push(((c, name, ours.clone(), held.clone()), why));
+                diff::FileSecrets::Settled => {}
+            }
         }
     }
-    Ok(resent)
+    Ok(resend)
 }

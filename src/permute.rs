@@ -102,6 +102,9 @@ impl Imported {
 /// (`sent-secrets.yaml`), against the model.
 mod sent_secrets;
 
+/// Review of the record of sent secrets (release review 5).
+mod rev5b;
+
 /// Runs `import --tenant x --from <dir>`, with `--apply --yes` when
 /// `apply` is set.
 /// Makes a file of secrets a test wrote readable by its owner alone, as

@@ -139,6 +139,7 @@ pub fn plan_with(
         if held_back.len() == before {
             let mut plan = plan;
             note_left_entries(&mut plan, snap);
+            crate::import::note_replaced_secrets(&mut plan);
             note_effects(&mut plan);
             return Ok(plan);
         }
@@ -276,6 +277,7 @@ fn plan_pass(
         (live, inp.tree),
         snap,
         inp.ids,
+        diff::compares_tenant_level(live, snap, snippets, scope.whole),
         &mut tenant_notes,
         &mut tenant_problems,
     )?;

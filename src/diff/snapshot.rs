@@ -199,12 +199,17 @@ pub struct MissingSecrets {
     /// What earlier imports sent to this tenant for the places of the
     /// file, when the snapshot has a directory to record it in.
     pub sent: Option<SentBefore>,
+    /// The places of objects the tenant already has for which nothing was
+    /// recorded: the value the file gives for each is noted in the record
+    /// and not sent, so that a later change of it is seen. With the label
+    /// of the object.
+    pub baseline: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
 /// The record of the secrets of the file of missing secrets that imports
 /// sent to one tenant: a keyed digest by place. The tenant never gives
 /// such a secret back, so the record is the only thing that tells a value
-/// the user corrected in the file from the one the tenant already has.
+/// the user changed in the file from the one that was recorded before.
 #[derive(Clone, Default)]
 pub struct SentBefore {
     /// The key of the digests, derived from the tenant's client secret.
@@ -228,15 +233,72 @@ impl std::fmt::Debug for SentBefore {
 /// before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sent {
-    /// This value was the last one sent.
+    /// This value is the one recorded last.
     Same,
-    /// Another value was the last one sent.
+    /// Another value is the one recorded last.
     Other,
     /// Nothing is recorded for the place.
     Never,
 }
 
+/// What the values the file gives for the secrets of one object mean for
+/// an object the tenant already has and that differs in nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileSecrets {
+    /// A value differs from the one recorded: the update is sent.
+    Changed,
+    /// Nothing is recorded for these places and no value differs from a
+    /// recorded one: nothing is sent, and the values are noted.
+    Unrecorded(Vec<String>),
+    /// Every value is the one recorded.
+    Settled,
+}
+
+impl FileSecrets {
+    /// The rule for the states of the places of one object. A secret that
+    /// someone changed in the product must not be overwritten by an older
+    /// value of the file, so only a value that is known to have changed
+    /// in the file since it was recorded is a reason to send.
+    pub fn of(states: Vec<(String, Sent)>) -> FileSecrets {
+        if states.iter().any(|(_, state)| *state == Sent::Other) {
+            return FileSecrets::Changed;
+        }
+        let unrecorded: Vec<String> = states
+            .into_iter()
+            .filter(|(_, state)| *state == Sent::Never)
+            .map(|(place, _)| place)
+            .collect();
+        match unrecorded.is_empty() {
+            true => FileSecrets::Settled,
+            false => FileSecrets::Unrecorded(unrecorded),
+        }
+    }
+}
+
+/// The place of a tenant-level secret in the file of missing secrets and
+/// in the record of what was sent.
+pub fn tenant_place(api: &str, collection: &str, object: &str, path: &str) -> String {
+    format!("tenant {api}/{collection}/{object}/{path}")
+}
+
+/// The place of a secret of a folder or snippet object in those files.
+fn folder_place(place: &str, collection: &str, object: &str, path: &str) -> String {
+    format!("{place}/{collection}/{object}/{path}")
+}
+
+/// The place of the entry that says which key the digests of a tenant
+/// were made with. A place of a secret holds a `/`, so this is none.
+const CHECK_PLACE: &str = "record-key-check";
+
 impl SentBefore {
+    /// The entry and the digest that tie the record of this tenant to
+    /// the key of its digests. A record whose check is another one was
+    /// made with other credentials, and its digests say nothing.
+    pub fn check(&self) -> (String, String) {
+        let digest = self.digest(CHECK_PLACE, "scmuggler sent secrets");
+        (self.entry(CHECK_PLACE), digest)
+    }
+
     /// The key a place of this tenant has in the record file.
     pub fn entry(&self, place: &str) -> String {
         format!("{} {place}", self.tsg_id)
@@ -250,7 +312,7 @@ impl SentBefore {
         crate::sha256::hex(&crate::sha256::hmac(&self.key, message.as_bytes()))
     }
 
-    /// Whether `value` is what was last sent for `place`.
+    /// Whether `value` is what was last recorded for `place`.
     pub fn state(&self, place: &str, value: &str) -> Sent {
         match self.digests.get(place) {
             None => Sent::Never,
@@ -526,7 +588,7 @@ impl Snapshot {
     fn secret_key(&self, c: &Collection, listed: &str, item: &Value, path: &str) -> String {
         let (place, _) = self.secret_place(listed, item);
         let object = c.key_of(item).unwrap_or_default();
-        format!("{place}/{}/{object}/{path}", c.name)
+        folder_place(&place, c.name, &object, path)
     }
 
     /// True when the secret at `path` of `item`, an object of the
@@ -541,24 +603,40 @@ impl Snapshot {
     }
 
     /// For each secret of `item` that got its value from the file of
-    /// missing secrets in this run, whether that value was sent to the
-    /// tenant before. `None` when nothing records what was sent (a
-    /// snapshot without a directory), so that nothing can be told.
-    pub fn file_secrets_sent(&self, name: &str, listed: &str, item: &Value) -> Option<Vec<Sent>> {
+    /// missing secrets in this run, its place and whether that value is
+    /// the one recorded for the tenant. `None` when nothing records what
+    /// was sent (a snapshot without a directory, or a record that is not
+    /// trusted), so that nothing can be told.
+    pub fn file_secrets_sent(
+        &self,
+        name: &str,
+        listed: &str,
+        item: &Value,
+    ) -> Option<Vec<(String, Sent)>> {
         let (missing, (_, c)) = (self.missing.as_ref()?, client::collection_named(name)?);
         let sent = missing.sent.as_ref()?;
+        let filled = missing.filled.lock().unwrap_or_else(|e| e.into_inner());
         let mut states = Vec::new();
         snapshot::each_secret_mut(&mut item.clone(), c.secret.paths, &[], &mut |path, _| {
             let key = self.secret_key(c, listed, item, path);
-            let filled = missing.filled.lock().unwrap_or_else(|e| e.into_inner());
-            if filled.contains_key(&key) {
-                if let Some(value) = missing.values.get(&key) {
-                    states.push(sent.state(&key, value));
-                }
+            if let (true, Some(value)) = (filled.contains_key(&key), missing.values.get(&key)) {
+                let state = sent.state(&key, value);
+                states.push((key, state));
             }
             None
         });
         Some(states)
+    }
+
+    /// Notes that the values the file gives for `places`, secrets of the
+    /// object `label`, are to be recorded without being sent.
+    pub fn note_baseline(&self, places: &[String], label: &str) {
+        if let Some(missing) = &self.missing {
+            let mut baseline = missing.baseline.lock().unwrap_or_else(|e| e.into_inner());
+            for place in places {
+                baseline.insert(place.clone(), label.to_string());
+            }
+        }
     }
 
     /// True when a secret of `item`, an object of the collection `name`
@@ -619,7 +697,7 @@ impl Snapshot {
             if !(unread || (stored && missing.foreign)) {
                 return None;
             }
-            let key = format!("{place}/{name}/{object}/{path}");
+            let key = folder_place(&place, name, &object, path);
             let label = format!("{}/{name}/{}", printable(&place), printable(&object));
             match missing.values.get(&key).filter(|v| !v.is_empty()) {
                 Some(given) if records => {

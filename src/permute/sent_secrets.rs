@@ -49,6 +49,19 @@ fn record(kept: &Path) -> Option<String> {
     std::fs::read_to_string(kept.join(snapshot::SENT_SECRETS_FILE)).ok()
 }
 
+/// The digest the record holds for `PLACE` of the tenant, and the number
+/// of its lines.
+fn entry_of(text: &str) -> (String, usize) {
+    let entry = format!("{TSG} {PLACE}");
+    let mut lines = text
+        .lines()
+        .filter(|l| l.trim_matches('"').starts_with(&entry));
+    let line = lines.next().unwrap_or_else(|| panic!("no entry in {text}"));
+    assert!(lines.next().is_none(), "{text}");
+    let (_, digest) = line.rsplit_once(": ").unwrap();
+    (digest.trim_matches('"').to_string(), text.lines().count())
+}
+
 fn sent_secrets(target: &Sim) -> Vec<String> {
     target
         .written()
@@ -60,8 +73,10 @@ fn sent_secrets(target: &Sim) -> Vec<String> {
 
 /// The whole story: a create with a secret from the file is recorded, the
 /// next run settles, a corrected value is sent once and recorded, and the
-/// run after that settles again. A dry run never writes the record, and
-/// the record holds the tenant, the place, and a digest, and no secret.
+/// run after that settles again. A dry run records nothing that was not
+/// sent as sent, and the record holds the tenant, the place, a digest,
+/// and the check of the credentials, and no secret. Without a record the
+/// value of the file is noted and never sent to an object that exists.
 #[test]
 fn a_corrected_secret_reaches_an_object_that_exists_and_then_settles() {
     let (_base, kept, target) = setup("sent-story");
@@ -73,12 +88,11 @@ fn a_corrected_secret_reaches_an_object_that_exists_and_then_settles() {
     let run = import_into(&target, &kept, true);
     assert!(run.result.is_ok(), "{:?}\n{}", run.result, run.out);
     let text = record(&kept).expect("the apply writes the record");
-    let (entry, digest) = text.trim_end().rsplit_once(": ").unwrap();
-    let digest = digest.trim_matches('"');
-    assert_eq!(entry.trim_matches('"'), format!("{TSG} {PLACE}"), "{text}");
+    let (digest, lines) = entry_of(&text);
     assert_eq!(digest.len(), 64, "{text}");
     assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{text}");
-    assert_eq!(text.lines().count(), 1, "{text}");
+    // The entry and the check of the credentials.
+    assert_eq!(lines, 2, "{text}");
     assert!(!text.contains("first-secret"), "{text}");
     #[cfg(unix)]
     {
@@ -110,7 +124,7 @@ fn a_corrected_secret_reaches_an_object_that_exists_and_then_settles() {
     assert!(dry.out.contains(REPLACES), "{}", dry.out);
     assert!(
         dry.out
-            .contains("differs from the one sent to this tenant before"),
+            .contains("differs from the one recorded for this tenant"),
         "{}",
         dry.out
     );
@@ -128,7 +142,8 @@ fn a_corrected_secret_reaches_an_object_that_exists_and_then_settles() {
     assert_eq!(sent_secrets(&target), ["first-secret-1", "second-secret-2"]);
     let corrected = record(&kept).unwrap();
     assert_ne!(corrected, text);
-    assert_eq!(corrected.lines().count(), 1, "{corrected}");
+    assert_eq!(entry_of(&corrected).1, 2, "{corrected}");
+    assert_ne!(entry_of(&corrected).0, digest);
     mask(&target);
     let settled = import_into(&target, &kept, false);
     assert!(
@@ -136,13 +151,98 @@ fn a_corrected_secret_reaches_an_object_that_exists_and_then_settles() {
         "{}",
         settled.out
     );
-    // Without the record the value counts as never sent, once.
+    // Without the record nothing says what the tenant holds, and its
+    // secret may have been changed in the product: nothing is sent, also
+    // by an apply. The value is noted, so the next run is settled and a
+    // later change of the value is sent.
     std::fs::remove_file(kept.join(snapshot::SENT_SECRETS_FILE)).unwrap();
-    let dry = import_into(&target, &kept, false);
+    let writes = target.written().len();
+    let run = import_into(&target, &kept, true);
+    assert!(run.result.is_ok(), "{:?}\n{}", run.result, run.out);
+    assert!(!run.out.contains("update Mid"), "{}", run.out);
+    assert!(!run.out.contains(REPLACES), "{}", run.out);
+    assert!(run.out.contains("this run noted"), "{}", run.out);
+    assert_eq!(target.written().len(), writes);
+    let noted = record(&kept).expect("the value is noted");
+    assert_eq!(entry_of(&noted), entry_of(&corrected));
+    let settled = import_into(&target, &kept, false);
+    assert!(!settled.out.contains("this run noted"), "{}", settled.out);
     assert!(
-        dry.out.contains("was not sent to this tenant before"),
+        settled.summary().starts_with("nothing to do"),
         "{}",
-        dry.out
+        settled.out
+    );
+    assert_eq!(record(&kept).as_deref(), Some(noted.as_str()));
+    give(&kept, "third-secret-3");
+    let run = import_into(&target, &kept, true);
+    assert!(run.result.is_ok(), "{:?}\n{}", run.result, run.out);
+    assert_eq!(sent_secrets(&target).last().unwrap(), "third-secret-3");
+    assert_eq!(target.written().len(), writes + 1);
+}
+
+/// A dry run notes the value of the file for an object the tenant has
+/// and nothing is recorded for, and sends nothing. The record is private.
+#[test]
+fn a_dry_run_notes_the_value_of_an_object_that_exists() {
+    let (_base, kept, target) = setup("sent-baseline");
+    give(&kept, "first-secret-1");
+    assert!(import_into(&target, &kept, true).result.is_ok());
+    mask(&target);
+    std::fs::remove_file(kept.join(snapshot::SENT_SECRETS_FILE)).unwrap();
+    let writes = target.written().len();
+    let dry = import_into(&target, &kept, false);
+    assert!(dry.result.is_ok(), "{:?}", dry.result);
+    assert!(dry.out.contains("this run noted"), "{}", dry.out);
+    assert!(!dry.out.contains("first-secret"), "{}", dry.out);
+    assert_eq!(target.written().len(), writes);
+    let text = record(&kept).expect("the dry run notes the value");
+    assert_eq!(entry_of(&text).1, 2, "{text}");
+    assert!(!text.contains("first-secret"), "{text}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = kept.join(snapshot::SENT_SECRETS_FILE);
+        let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+/// A record whose entries were made with other credentials (a client
+/// secret that changed) does not read as "every value differs": nothing
+/// is sent, the plan says that the record was started again, and the
+/// stale entries go when the record is written.
+#[test]
+fn a_record_made_with_other_credentials_is_started_again() {
+    let (_base, kept, target) = setup("sent-rekeyed");
+    give(&kept, "first-secret-1");
+    assert!(import_into(&target, &kept, true).result.is_ok());
+    mask(&target);
+    // Every digest and the check as another key made them.
+    let file = kept.join(snapshot::SENT_SECRETS_FILE);
+    let before = record(&kept).unwrap();
+    let stale: String = before
+        .lines()
+        .map(|line| {
+            let (entry, _) = line.rsplit_once(": ").unwrap();
+            format!("{entry}: \"{}\"\n", "cd".repeat(32))
+        })
+        .collect();
+    std::fs::write(&file, &stale).unwrap();
+    private(&file);
+    let writes = target.written().len();
+    let run = import_into(&target, &kept, true);
+    assert!(run.result.is_ok(), "{:?}\n{}", run.result, run.out);
+    assert!(!run.out.contains("update Mid"), "{}", run.out);
+    assert!(!run.out.contains(REPLACES), "{}", run.out);
+    assert!(run.out.contains("started again"), "{}", run.out);
+    assert_eq!(target.written().len(), writes);
+    assert_eq!(record(&kept).unwrap(), before, "the stale entries went");
+    let again = import_into(&target, &kept, false);
+    assert!(!again.out.contains("started again"), "{}", again.out);
+    assert!(
+        again.summary().starts_with("nothing to do"),
+        "{}",
+        again.out
     );
 }
 
@@ -202,7 +302,7 @@ fn the_entries_of_another_tenant_stay_in_the_record() {
     let run = import_into(&target, &kept, true);
     assert!(run.result.is_ok(), "{:?}", run.result);
     let text = record(&kept).unwrap();
-    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(text.lines().count(), 3, "{text}");
     assert!(
         text.contains(&format!("555 {PLACE}: {}", "ab".repeat(32))),
         "{text}"
@@ -217,10 +317,14 @@ fn the_entries_of_another_tenant_stay_in_the_record() {
     );
 }
 
-/// A record that is no mapping of digests, or that others can read or
-/// write, stops the import before anything is sent, without quoting it.
+/// A record that is no mapping of digests stops the import before
+/// anything is sent, without quoting it. The record holds no secret, so
+/// one that others can read is used and made private by the next write.
+/// One that others can write is not gone by: the import goes on with a
+/// warning, sends no secret to an object that exists for its sake, and
+/// leaves the file alone.
 #[test]
-fn a_record_of_another_form_stops_the_import_before_anything_is_sent() {
+fn a_record_of_another_form_stops_the_import_and_one_of_another_mode_does_not() {
     let (_base, kept, target) = setup("sent-bad-record");
     give(&kept, "first-secret-1");
     let file = kept.join(snapshot::SENT_SECRETS_FILE);
@@ -234,12 +338,41 @@ fn a_record_of_another_form_stops_the_import_before_anything_is_sent() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let mode = |m: u32| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(m));
+        let mode_of = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        // Others can write it: a warning, the create goes out, and
+        // nothing is recorded.
         std::fs::write(&file, "").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        mode(0o666).unwrap();
         let run = import_into(&target, &kept, true);
-        let error = format!("{:?}", run.result.unwrap_err());
-        assert!(error.contains("chmod 600"), "{error}");
-        assert!(target.written().is_empty());
+        assert!(run.result.is_ok(), "{:?}\n{}", run.result, run.notices);
+        assert!(
+            run.notices.contains("written by group or others"),
+            "{}",
+            run.notices
+        );
+        assert_eq!(sent_secrets(&target), ["first-secret-1"]);
+        assert_eq!(record(&kept).as_deref(), Some(""));
+        assert_eq!(mode_of(), 0o666);
+        // With a corrected value and such a record nothing is sent to the
+        // object that exists now.
+        mask(&target);
+        give(&kept, "second-secret-2");
+        let writes = target.written().len();
+        let run = import_into(&target, &kept, true);
+        assert!(run.result.is_ok(), "{:?}\n{}", run.result, run.notices);
+        assert!(!run.out.contains(REPLACES), "{}", run.out);
+        assert_eq!(target.written().len(), writes);
+        assert_eq!(record(&kept).as_deref(), Some(""));
+        // Others can read it: no warning, the value is noted, and the
+        // file is private afterwards.
+        mode(0o644).unwrap();
+        let run = import_into(&target, &kept, true);
+        assert!(run.result.is_ok(), "{:?}\n{}", run.result, run.notices);
+        assert!(!run.notices.contains("warning"), "{}", run.notices);
+        assert_eq!(target.written().len(), writes);
+        assert_eq!(entry_of(&record(&kept).unwrap()).1, 2);
+        assert_eq!(mode_of(), 0o600);
     }
 }
 

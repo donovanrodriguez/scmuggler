@@ -925,6 +925,26 @@ mod render;
 mod side;
 
 pub use compare::*;
+
+/// True when `compare_selected` with no folder selection compares the
+/// tenant level of `a` and `b` as a whole: every collection is in scope
+/// (`whole`) and neither `snippets` nor a side of snippets alone limits
+/// the comparison to snippets.
+pub(crate) fn compares_tenant_level(
+    a: &Snapshot,
+    b: &Snapshot,
+    snippets: &[String],
+    whole: bool,
+) -> bool {
+    whole && snippets.is_empty() && !a.snippets_alone() && !b.snippets_alone()
+}
+
+/// True when a comparison takes the objects `a` and `b` of `place` for
+/// different ones. An import asks this for a pair that was handed on for
+/// a secret of the file of missing secrets alone.
+pub(crate) fn seen_to_differ(place: &Place, a: &Value, b: &Value) -> bool {
+    compare::differ(place, a, b)
+}
 pub use provided::*;
 pub use render::*;
 pub use side::*;
@@ -941,6 +961,10 @@ mod rev35;
 /// What the server adds on its own to an object is no difference.
 #[cfg(test)]
 mod same_object;
+
+/// Review of the comparison of server-added values (release review 5).
+#[cfg(test)]
+mod rev5b;
 
 /// Mutation review of item 52 (stored secrets): the print sites of a
 /// provided object.

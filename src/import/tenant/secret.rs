@@ -171,3 +171,51 @@ pub(super) fn fill_from_file(
     });
     filled
 }
+
+/// An update whose body differs from what the tenant holds only in secrets
+/// the tenant keeps to itself is sent only for a value of the file of
+/// missing secrets that differs from the one recorded for the tenant. A
+/// secret that someone changed in the product is not overwritten with an
+/// older value of the file: where nothing is recorded, the value is noted
+/// for the record and the update is left out.
+pub(super) fn due(
+    cx: &ApiCx,
+    st: &mut ApiState,
+    w: &Writing,
+    given: &Given,
+    before: Option<&Value>,
+    body: &Value,
+) -> Step<()> {
+    use crate::diff::FileSecrets;
+    use crate::import::{unsent_note, Unsent};
+    let Some(old) = before else {
+        return Ok(());
+    };
+    let unseen = snapshot::Unseen::OnFirst;
+    let paths = w.c.secret.paths;
+    if old == body || !snapshot::differ_at_most_in_unseen_secrets(old, body, paths, unseen) {
+        return Ok(());
+    }
+    let file = cx.snap.missing_secrets();
+    let record = file.and_then(|file| Some((file, file.sent.as_ref()?)));
+    let states = record.map(|(file, sent)| {
+        let places = given.from_file.iter().map(|path| w.place(path));
+        places
+            .filter_map(|place| {
+                let state = sent.state(&place, file.values.get(&place)?);
+                Some((place, state))
+            })
+            .collect::<Vec<_>>()
+    });
+    let why = match states.filter(|s| !s.is_empty()).map(FileSecrets::of) {
+        Some(FileSecrets::Changed) => return Ok(()),
+        Some(FileSecrets::Unrecorded(places)) => {
+            cx.snap.note_baseline(&places, &w.label);
+            Unsent::Noted
+        }
+        Some(FileSecrets::Settled) => Unsent::Settled,
+        None => Unsent::NoValue,
+    };
+    st.notes.push(unsent_note(&w.label, why));
+    Err(Stop::Skip)
+}

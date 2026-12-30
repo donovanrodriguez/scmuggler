@@ -96,7 +96,7 @@ impl<'c, 'r> Writing<'c, 'r> {
     /// The key of a value of this object in the file of missing secrets.
     pub(super) fn place(&self, path: &str) -> String {
         let (api, c, change) = (self.api, self.c, self.change);
-        format!("tenant {}/{}/{}/{path}", api.name, c.name, change.name)
+        crate::diff::tenant_place(api.name, c.name, change.name, path)
     }
 }
 
@@ -213,6 +213,7 @@ fn write_steps<'c, 'r>(
     body::finish(cx, st, &w, &secrets, &mut draft)?;
     reference::check(cx, st, col, &w)?;
     let before = update::against_current(cx, st, col, &w, &mut draft)?;
+    secret::due(cx, st, &w, &secrets, before.as_ref(), &draft.body)?;
     reference::effects(cx, st, &w, &draft.body)?;
     // A write of an object the tenant lacks cannot stop from here on.
     if before.is_none() {

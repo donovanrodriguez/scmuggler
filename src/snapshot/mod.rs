@@ -508,3 +508,7 @@ mod revrel;
 /// The one definition of a secret that cannot be compared (`Unseen`).
 #[cfg(test)]
 mod unseen;
+
+/// Review of the one rule for an unseen secret (release review 5).
+#[cfg(test)]
+mod rev5b;

@@ -243,7 +243,7 @@ fn sent_of(body: &Value, ops: usize) -> Result<SentSecrets> {
             return bad("an entry of `sent` names no operation of the plan");
         };
         let digest = text_of(entry, "digest", what)?;
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !crate::import::is_digest(&digest) {
             return bad("an entry of `sent` holds no digest");
         }
         entries.push((index, text_of(entry, "entry", what)?, digest));
@@ -1538,3 +1538,7 @@ mod tests {
 /// Review of the fix pass (release review 2).
 #[cfg(test)]
 mod revrel;
+
+/// Review of the record of sent secrets (release review 5).
+#[cfg(test)]
+mod rev5b;

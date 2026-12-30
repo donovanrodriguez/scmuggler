@@ -22514,9 +22514,11 @@ mod item_27 {
         // The apply records that these secrets were sent, by their
         // tenant-level places and without their text.
         let record = std::fs::read_to_string(snap.join(snapshot::SENT_SECRETS_FILE)).unwrap();
-        assert_eq!(record.lines().count(), places.len(), "{record}");
         let at = " tenant sdwan/apnprofiles/example-apnprofiles/";
-        assert!(record.lines().all(|l| l.contains(at)), "{record}");
+        let entries = record.lines().filter(|l| l.contains(at)).count();
+        assert_eq!(entries, places.len(), "{record}");
+        // Next to them only the check of the credentials.
+        assert_eq!(record.lines().count(), places.len() + 1, "{record}");
         assert!(!record.contains("given by the user"), "{record}");
     }
 
@@ -23458,10 +23460,12 @@ mod item_27 {
         }
 
         /// A tenant-level object that equals the tenant's gets an update
-        /// only for its secret when the file gives a value that was not
-        /// the one sent last: the first run sends it and records it, the
-        /// next run has nothing to do, and a corrected value is sent
-        /// again.
+        /// only for its secret when the file gives a value that differs
+        /// from the recorded one. The first run has no record: it sends
+        /// nothing, because the tenant's secret may have been changed in
+        /// the product, and notes the value. The next run has nothing to
+        /// do, a corrected value is sent and recorded, and the run after
+        /// that has nothing to do again.
         #[test]
         fn a_tenant_level_secret_of_the_file_reaches_an_object_that_exists() {
             let base = Scratch::new("sent-tenant-update");
@@ -23509,18 +23513,32 @@ mod item_27 {
                 out
             };
             give(GIVEN);
-            let out = apply(GIVEN);
-            assert!(out.contains("was not sent to this tenant before"), "{out}");
+            let (importer, t) = lab("sdwan", &[]);
+            let (result, out, _) = run_with(&snap, &[], true, Some(importer));
+            assert!(result.is_ok(), "{result:?}\n{out}");
+            assert!(!out.contains(&format!("update {at}")), "{out}");
+            assert!(!out.contains("replaces a secret"), "{out}");
+            assert!(out.contains(&format!("? {at}: ")), "{out}");
+            assert!(out.contains("this run noted"), "{out}");
+            assert!(!out.contains(GIVEN), "{out}");
+            let sent = writes_after(&t, "sdwan", listings("sdwan", &[]));
+            assert!(sent.is_empty(), "{sent:?}");
             let record = snap.join(snapshot::SENT_SECRETS_FILE);
             let first = std::fs::read_to_string(&record).unwrap();
             assert!(first.contains(&format!(" {at}/password: ")), "{first}");
             let out = dry();
             assert!(!out.contains(&format!("update {at}")), "{out}");
             assert!(!out.contains("replaces a secret"), "{out}");
+            assert!(!out.contains("this run noted"), "{out}");
+            assert_eq!(std::fs::read_to_string(&record).unwrap(), first);
             give("corrected by the user");
             let out = apply("corrected by the user");
             assert!(
-                out.contains("differs from the one sent to this tenant before"),
+                out.contains("differs from the one recorded for this tenant"),
+                "{out}"
+            );
+            assert!(
+                out.contains("1 update(s) only replace a secret of the tenant"),
                 "{out}"
             );
             assert_ne!(std::fs::read_to_string(&record).unwrap(), first);
@@ -34339,3 +34357,6 @@ mod copies2;
 /// A secret of `missing-secrets.yaml` for an object the tenant has, and
 /// the record of what was sent.
 mod sent;
+
+/// Review of the record of sent secrets (release review 5).
+mod rev5b;
