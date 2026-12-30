@@ -143,7 +143,9 @@ mislead.
   sent, because the license of the lab tenant had expired. Device Security
   custom attributes could not be written on a lab tenant either (HTTP 403).
 - Two objects of one tenant-level collection that have the same name are kept
-  as `copy: 2` and so on in the order of their content. When one of them
+  as `copy: 2` and so on in the order of their content, and copies with the
+  same content in the order of what they name and of what names them, so two
+  tenants with the same config get the same numbers. When one of them
   changes, the numbers can change places, and an import then updates both. An
   object that names one of them holds the number with the name. Where the API
   names an object by its name alone (a Device Security site, group, or subnet,

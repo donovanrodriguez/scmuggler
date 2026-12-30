@@ -204,6 +204,10 @@ pub enum Quiet {
     /// compared. The short plan lists these last and may give a count in
     /// place of the collections of one API or folder.
     TenantLacks,
+    /// As `TenantLacks`, for a collection in which the snapshot holds
+    /// that many objects of its own, which are therefore not written. The
+    /// short plan names each such collection with the count.
+    TenantLacksHeld(usize),
 }
 
 /// Id and revision of tenant-level objects by API, collection, and name.

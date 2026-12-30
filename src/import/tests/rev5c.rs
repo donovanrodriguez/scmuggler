@@ -301,6 +301,40 @@ fn rev5c_a_refused_collection_whose_objects_the_snapshot_holds_is_named_in_the_s
     );
 }
 
+/// The same plan in the short form, whole: the collection with the
+/// snapshot's tag is named with the number of objects that are not
+/// written, the four in which the snapshot holds nothing are a count,
+/// and the kind survives a saved plan.
+#[test]
+fn a_refused_collection_with_snapshot_objects_is_named_with_their_number() {
+    let mut target = manifest("tsg-lab", &["Shared"]);
+    target.folders[0].unavailable = ["tags", "services", "schedules", "regions", "zones"]
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+    let live_side = side_with("tenant:lab", target, Vec::new());
+    let tag = json!({"id": (id(1)), "name": "prod", "folder": "Shared", "color": "Red"});
+    let snap = snap(&["Shared"], vec![("Shared", "tags", vec![tag])]);
+    let plan = planned(&live_side, &snap);
+    assert_eq!(
+        notes_of(&plan),
+        format!(
+            "Notes worth a look (5):\n\
+             {LACKS} (5):\n\
+             \x20   ? 5 times: {ABSENT}\n\
+             \x20       at Shared/tags (1 object(s) of the snapshot not written), Shared (4 collections)\n\
+             \x20       (-v lists every collection)\n"
+        )
+    );
+    let note = format!("Shared/tags: {ABSENT}");
+    assert_eq!(plan.quiet.get(&note), Some(&Quiet::TenantLacksHeld(1)));
+    let key = b"0123456789abcdef0123456789abcdef";
+    let text = crate::planfile::encode(&plan, 1_000, key);
+    assert!(text.contains("\"kind\":\"tenant_lacks_held\""), "{text}");
+    let saved = crate::planfile::decode(&text, key).unwrap();
+    assert_eq!(saved.plan.quiet, plan.quiet);
+}
+
 /// Control: the fold is a count per folder or API of one entry, and the
 /// counts add up to the notes of the entry.
 #[test]

@@ -413,9 +413,9 @@ sent it back. So a snapshot can restore them:
   printed as `<secret>` because it can hold a credential (the URL of an
   external dynamic list), a `?` line names the host a create sends to, and
   an update names it when the URL changes. The line never shows the user
-  name or password of the URL. When the URL can be read in two ways (a
-  backslash in front of the host) the line names both hosts, and when no
-  host can be told apart from the user info it says so in place of a host.
+  name or password of the URL. When no host can be told apart from the user
+  info (a backslash in front of the host, for example, which programs read
+  in two ways) the line says so in place of a host.
 
 Some fields are treated as secret although the API lists their value as
 plain text: the header and parameter values and the URL format of an HTTP
@@ -959,7 +959,8 @@ held back until a secret is given, or because they name something the plan
 leaves out, come first, each with its place. Notes of no special kind follow
 under "Other notes". Collections that the tenant does not have or did not
 list come last; more than three of one product or folder are a count there,
-and `-v` lists each one:
+and `-v` lists each one. A collection in which the snapshot holds objects is
+always named, with the number of objects that are therefore not written:
 
 ```text
 Notes worth a look (9):

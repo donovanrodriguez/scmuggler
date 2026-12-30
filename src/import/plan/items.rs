@@ -1989,6 +1989,42 @@ pub(in crate::import) fn is_stub(c: &Collection, value: &Value) -> bool {
         .is_some_and(|key| value.get(key).is_none())
 }
 
+/// How many objects of its own the snapshot holds in the one collection
+/// that `item` says was not compared: the own objects of the folder, or
+/// the objects of a tenant-level collection. A listing that cannot be
+/// read counts as one object, so that the place is named.
+fn held_unwritten(snap: &Snapshot, item: &Item) -> usize {
+    let counted = match item {
+        Item::NotCompared {
+            folder,
+            collection: Some(collection),
+            ..
+        } => snap.shared_listing(folder, collection).map(|items| {
+            let own = |v: &&Value| {
+                v.get("snippet").is_none()
+                    && v.get("folder").and_then(Value::as_str).unwrap_or(folder) == folder
+            };
+            items.map_or(0, |items| items.iter().filter(own).count())
+        }),
+        Item::TenantNotCompared {
+            api,
+            collection: Some(collection),
+            ..
+        } => {
+            let Some(api) = crate::scope::api(api) else {
+                return 0;
+            };
+            let Some(c) = api.collection(collection) else {
+                return 0;
+            };
+            snap.shared_tenant_listing(api, c)
+                .map(|items| items.map_or(0, |items| items.len()))
+        }
+        _ => Ok(0),
+    };
+    counted.unwrap_or(1)
+}
+
 /// The first walk of the report, for the items that are no object to plan:
 /// what was not compared becomes a note, a changed order and a folder only
 /// one side has are recorded, and the changes of a snippet that is not
@@ -2024,8 +2060,17 @@ pub(super) fn classify<'r>(report: &'r diff::Report, pass: Pass) -> Classified<'
                     | Item::TenantNotCompared { why, .. } => Some(why),
                     _ => None,
                 };
+                let kind = why.and_then(not_compared_kind).map(|kind| match kind {
+                    // What the snapshot holds there is config that this
+                    // import does not write, so the place is always named.
+                    Quiet::TenantLacks => match held_unwritten(snap, item) {
+                        0 => Quiet::TenantLacks,
+                        objects => Quiet::TenantLacksHeld(objects),
+                    },
+                    kind => kind,
+                });
                 for text in texts {
-                    if let Some(kind) = why.and_then(not_compared_kind) {
+                    if let Some(kind) = kind {
                         quiet.push((text.clone(), kind));
                     }
                     notes.push(text);
