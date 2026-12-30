@@ -709,6 +709,10 @@ mod revpages;
 #[cfg(test)]
 mod follows;
 
+/// Review of the listings followed ahead (rel5a).
+#[cfg(test)]
+mod rev5a;
+
 /// Review of the migration fixes of 2026-12-29.
 #[cfg(test)]
 mod revmig;
