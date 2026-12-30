@@ -70,8 +70,12 @@ a bare list and a single settings object without paging parameters, and a
 collection that exists only in some folders only when `--folder` names one
 of them. For a bare list the report gives its length and the fields of its
 first item, for a settings object its fields, and `(no object: HTTP 204)`
-when the tenant has none. The last line lists the collections that exist
+when the tenant has none. A closing line lists the collections that exist
 only in other folders and were not asked.
+
+A collection whose path the tenant does not have at all (see
+[Collections](collections.md)) is reported as `not served` and named in a
+closing line. It is no failed endpoint and does not change the exit status.
 
 ```
 scmuggler probe --tenant prod                    # collections of the folder Shared

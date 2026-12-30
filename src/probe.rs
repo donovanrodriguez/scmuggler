@@ -6,7 +6,9 @@
 //! echo request values such as the folder name. Review error lines before
 //! sharing the output.
 
-use crate::client::{Answer, ClientError, ScmClient, EXPORT_PATHS, FOLDERS_PATH, SHAPED_PATHS};
+use crate::client::{
+    Answer, ClientError, Collection, ScmClient, EXPORT_PATHS, FOLDERS_PATH, SHAPED_PATHS,
+};
 use crate::config::Config;
 use crate::error::{bail, Result};
 use crate::folders;
@@ -48,7 +50,11 @@ pub fn probe(client: &mut ScmClient, folder: &str, out: &mut dyn Write) -> Resul
 
     // Some collections know `Shared` only by its listed name.
     let listed = (folder == folders::SHARED).then_some(folders::SHARED_LISTED_AS);
+    let mut unserved: Vec<&str> = Vec::new();
     for c in EXPORT_PATHS {
+        if !served(client, c, out, &mut tally, &mut unserved)? {
+            continue;
+        }
         let mut q = vec![("folder", c.folder_query(folder, listed))];
         q.extend_from_slice(c.list.query);
         q.extend([("limit", "1"), ("offset", "0")]);
@@ -78,6 +84,9 @@ pub fn probe(client: &mut ScmClient, folder: &str, out: &mut dyn Write) -> Resul
             elsewhere.push(format!("{} ({})", c.name, c.list.bound_to.join(", ")));
             continue;
         }
+        if !served(client, c, out, &mut tally, &mut unserved)? {
+            continue;
+        }
         let mut q = vec![("folder", c.folder_query(folder, listed))];
         q.extend_from_slice(c.list.query);
         if c.list.answer == Answer::Paged {
@@ -98,10 +107,49 @@ pub fn probe(client: &mut ScmClient, folder: &str, out: &mut dyn Write) -> Resul
         )?;
     }
 
+    if !unserved.is_empty() {
+        writeln!(
+            out,
+            "\n{} collection(s) are not served by this tenant: {}",
+            unserved.len(),
+            unserved.join(", ")
+        )?;
+    }
+
     if failed > 0 {
         bail!("probe: {failed} of {endpoints} endpoints failed");
     }
     Ok(())
+}
+
+/// False when the tenant has no path for `collection` at all
+/// (`ScmClient::serves`), which is reported and is no failed endpoint. A
+/// question that could not be asked is a failed endpoint.
+fn served(
+    client: &mut ScmClient,
+    collection: &'static Collection,
+    out: &mut dyn Write,
+    tally: &mut dyn FnMut(bool),
+    unserved: &mut Vec<&'static str>,
+) -> Result<bool> {
+    if !collection.list.unserved {
+        return Ok(true);
+    }
+    let (name, path) = (collection.name, collection.path);
+    match client.serves(collection) {
+        Ok(true) => return Ok(true),
+        Ok(false) => {
+            writeln!(out, "\n{name}\n  GET {path}?limit=1&offset=0")?;
+            writeln!(out, "  not served: this tenant has no such path (HTTP 404)")?;
+            unserved.push(name);
+        }
+        Err(e) => {
+            writeln!(out, "\n{name}\n  GET {path}?limit=1&offset=0")?;
+            writeln!(out, "  error: {e}")?;
+            tally(false);
+        }
+    }
+    Ok(false)
 }
 
 /// Writes the report of an endpoint whose answer is a bare list or one
@@ -580,6 +628,46 @@ mod tests {
             let mut out = Vec::new();
             let result = probe(&mut client, folder, &mut out);
             (result, String::from_utf8(out).unwrap())
+        }
+
+        /// A path the tenant does not have (HTTP 404 for the path itself)
+        /// is said to be not served and is no failed endpoint.
+        #[test]
+        fn a_collection_the_tenant_does_not_serve_is_said_so_and_is_no_failure() {
+            let t = FakeTransport::default();
+            t.does_not_serve("steering-rules");
+            let (result, out) = probed(&t, "All", &[]);
+            result.unwrap();
+            assert!(
+                out.contains(
+                    "\nsteering-rules\n  GET /config/device/v1/steering-rules?limit=1&offset=0\n  \
+                     not served: this tenant has no such path (HTTP 404)\n"
+                ),
+                "{out}"
+            );
+            assert!(
+                out.contains("\n1 collection(s) are not served by this tenant: steering-rules\n"),
+                "{out}"
+            );
+            assert!(!out.contains("steering-rules?folder="), "{out}");
+            // The other collection of that kind is served and is asked as usual.
+            assert!(
+                out.contains("ha-interface-profiles?folder=All&limit=1&offset=0"),
+                "{out}"
+            );
+            let listed = |r: &crate::http::Request| r.url.contains("/steering-rules?folder=");
+            assert!(!t.all_requests().iter().any(listed));
+        }
+
+        /// A listing of a served collection that fails is still a failure.
+        #[test]
+        fn a_failed_listing_of_a_served_collection_still_fails_the_probe() {
+            let t = FakeTransport::default();
+            let answers = [("steering-rules", 404, "gone".to_string())];
+            let (result, out) = probed(&t, "All", &answers);
+            let err = result.unwrap_err().to_string();
+            assert!(err.starts_with("probe: 1 of "), "{err}");
+            assert!(!out.contains("not served"), "{out}");
         }
 
         #[test]
