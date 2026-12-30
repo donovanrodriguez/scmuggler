@@ -578,11 +578,67 @@ impl ScmClient {
     /// one before and an id seen twice are errors. When the answer has a
     /// numeric `total`, it must stay the same on every page and equal the
     /// number of items at the end; an answer without one is taken as it is.
+    ///
+    /// Once a full first page gave a total for the whole listing, the
+    /// pages below that total are fetched ahead on the worker threads
+    /// (`offset_ahead`), under the conditions of `may_go_ahead`, and each
+    /// goes through the checks here when its turn comes. A listing that
+    /// is read to its end asks for the same URLs as one read in order.
     fn list_offset(
         &mut self,
         api: &TenantApi,
         c: &TenantCollection,
         paging: Paging,
+    ) -> Result<Vec<Value>, ClientError> {
+        let mut ahead = Vec::new();
+        let listed = self.list_offset_ahead(api, c, paging, &mut ahead);
+        self.forget_ahead(&ahead);
+        listed
+    }
+
+    /// Fetches ahead the page at `offset` and the pages after it that
+    /// start below `total`, when the page at `offset` is not kept: at
+    /// most `AHEAD_AT_ONCE` pages and at most `left`. The URLs it asked
+    /// for go into `ahead`.
+    fn offset_ahead(
+        &mut self,
+        (api, c, paging): (&TenantApi, &TenantCollection, Paging),
+        (offset, total, left): (usize, u64, usize),
+        ahead: &mut Vec<String>,
+    ) -> Result<(), ClientError> {
+        if self.workers.is_none() {
+            return Ok(());
+        }
+        let size = self.tenant_page_size.unwrap_or(api.page_size);
+        let shown = size.to_string();
+        let path = self.list_path_of(c);
+        let url_at = |offset: usize| {
+            let off = offset.to_string();
+            let query = tenant_page_query(c, paging, &shown, &off, "");
+            request_url(api.base_url, &path, &query)
+        };
+        if self.prefetched.contains_key(&url_at(offset)) {
+            return Ok(());
+        }
+        let urls: Vec<String> = (0..left.min(AHEAD_AT_ONCE))
+            .map(|k| offset.saturating_add(k.saturating_mul(size)))
+            .take_while(|at| (*at as u64) < total)
+            .map(url_at)
+            .collect();
+        if urls.len() < 2 || !self.may_go_ahead(Some((api, c)), api.base_url, &path)? {
+            return Ok(());
+        }
+        ahead.extend(self.prefetch_more(urls)?);
+        Ok(())
+    }
+
+    /// The loop of `list_offset`, which drops what is left of `ahead`.
+    fn list_offset_ahead(
+        &mut self,
+        api: &TenantApi,
+        c: &TenantCollection,
+        paging: Paging,
+        ahead: &mut Vec<String>,
     ) -> Result<Vec<Value>, ClientError> {
         let path = c.list_path;
         let fail = |msg: String| ClientError::Pagination {
@@ -597,8 +653,15 @@ impl ScmClient {
         let mut first_total: Option<u64> = None;
         // The total of each page counts that page (`page_total`).
         let mut per_page = false;
-        for _ in 0..self.max_pages {
+        for turn in 0..self.max_pages {
             let offset = items.len();
+            // Every page so far was full, so the next ones start where
+            // the count says. A total that counts each page is no more
+            // than what was read, so nothing lies below it.
+            if let Some(total) = first_total {
+                let left = self.max_pages - turn;
+                self.offset_ahead((api, c, paging), (offset, total, left), ahead)?;
+            }
             let off = offset.to_string();
             let query = tenant_page_query(c, paging, &shown, &off, "");
             let mut body = self.tenant_page(api, c, &query, offset == 0)?;

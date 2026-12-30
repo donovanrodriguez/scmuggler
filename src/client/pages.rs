@@ -944,3 +944,153 @@ mod first_urls {
         assert!(checked > 0);
     }
 }
+
+mod offset_pages {
+    use super::*;
+    use crate::scope::ADNS;
+
+    fn domains() -> &'static TenantCollection {
+        ADNS.collection("internal-domains").unwrap()
+    }
+
+    /// The page at `offset` with `count` items, of a listing of `total`.
+    fn page(offset: usize, count: usize, total: Option<usize>) -> String {
+        let data: Vec<Value> = (offset..offset + count)
+            .map(|i| json!({"id": (format!("id-{i}")), "domain": (format!("d{i}.example"))}))
+            .collect();
+        let mut body = json!({"data": (Value::Array(data)), "limit": 2, "offset": offset});
+        if let (Some(total), Some(fields)) = (total, body.as_object_mut()) {
+            fields.insert("total".to_string(), Value::from(total as u64));
+        }
+        body.to_string()
+    }
+
+    fn url_at(c: &ScmClient, offset: usize) -> String {
+        c.first_page_url(&ADNS, domains())
+            .replace("offset=0", &format!("offset={offset}"))
+    }
+
+    fn adns_client(t: &FakeTransport) -> ScmClient {
+        t.respond(200, &token_body("tok-1", 900));
+        let mut c = client(t, 200);
+        c.tenant_page_size = Some(2);
+        c
+    }
+
+    /// Reads the domains whose pages, in order, are `pages`: in order, or
+    /// with the first page in order and the pages below the total from
+    /// workers.
+    fn read(pages: &[String], total: usize, workers: bool) -> (String, Vec<String>, Vec<String>) {
+        let t = FakeTransport::default();
+        let (mut c, by_url) = match workers {
+            true => with_workers(adns_client(&t), 3),
+            false => (adns_client(&t), ByUrl::default()),
+        };
+        for (k, body) in pages.iter().enumerate() {
+            match workers && k > 0 && 2 * k < total {
+                true => by_url.answer(&url_at(&c, 2 * k), 200, body),
+                false => {
+                    t.respond_api("adns", 200, body);
+                }
+            }
+        }
+        let listed = c.list_tenant(&ADNS, domains());
+        assert!(c.prefetched.is_empty(), "left behind: {:?}", kept(&c));
+        let main = t
+            .api_requests("adns")
+            .iter()
+            .map(|r| r.url.clone())
+            .collect();
+        assert!(by_url.other_headers.lock().unwrap().is_empty());
+        (format!("{listed:?}"), main, by_url.seen())
+    }
+
+    /// The pages below the total come from workers under the URL the
+    /// loop asks for, and the listing and the set of requests are the
+    /// ones of a listing that is read in order.
+    #[test]
+    fn later_offset_pages_are_fetched_ahead_once_a_full_page_gave_the_total() {
+        let c = adns_client(&FakeTransport::default());
+        // Seven items end with a short page; six end with an empty one,
+        // which lies at the total and is asked for in order.
+        for (total, last) in [(7, 1), (6, 0)] {
+            let pages = [
+                page(0, 2, Some(total)),
+                page(2, 2, Some(total)),
+                page(4, 2, Some(total)),
+                page(6, last, Some(total)),
+            ];
+            let (plain, in_order, none) = read(&pages, total, false);
+            assert!(none.is_empty());
+            let all: Vec<String> = (0..4).map(|k| url_at(&c, 2 * k)).collect();
+            assert_eq!(in_order, all);
+            let (ahead, main, workers) = read(&pages, total, true);
+            assert_eq!(ahead, plain);
+            assert!(ahead.starts_with("Ok(") && ahead.contains("d5.example"));
+            let below: Vec<String> = all[1..].iter().take((total - 1) / 2).cloned().collect();
+            assert_eq!(workers, below, "total {total}");
+            let mut asked = main.clone();
+            asked.extend(workers);
+            asked.sort();
+            assert_eq!(asked, all, "total {total}");
+        }
+    }
+
+    /// Without a total nothing says how many pages follow.
+    #[test]
+    fn nothing_is_fetched_ahead_for_an_offset_listing_without_a_total() {
+        let t = FakeTransport::default();
+        let (mut c, by_url) = with_workers(adns_client(&t), 2);
+        for body in [page(0, 2, None), page(2, 2, None), page(4, 1, None)] {
+            t.respond_api("adns", 200, &body);
+        }
+        assert_eq!(c.list_tenant(&ADNS, domains()).unwrap().len(), 5);
+        assert!(by_url.seen().is_empty());
+    }
+
+    /// A total that counts each page (`page_total`) says nothing about
+    /// the pages that follow.
+    #[test]
+    fn nothing_is_fetched_ahead_when_the_total_counts_the_page() {
+        let iot = &crate::scope::IOT;
+        let segments = iot.collections.iter().find(|c| c.list.page_total).unwrap();
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        let mut c = client(&t, 200);
+        c.tenant_page_size = Some(2);
+        let (mut c, by_url) = with_workers(c, 2);
+        let item = |i: usize| {
+            let mut item = json!({"name": (format!("n{i}"))});
+            if let Some(fields) = item.as_object_mut() {
+                fields.insert(segments.id_key.to_string(), Value::from(format!("id-{i}")));
+            }
+            item
+        };
+        let body = |items: Vec<Value>| {
+            let mut body = json!({"total": (items.len())});
+            if let Some(fields) = body.as_object_mut() {
+                fields.insert(segments.list_key.to_string(), Value::Array(items));
+            }
+            body.to_string()
+        };
+        t.respond_api("iot", 200, &body(vec![item(0), item(1)]));
+        t.respond_api("iot", 200, &body(vec![item(2), item(3)]));
+        t.respond_api("iot", 200, &body(vec![item(4)]));
+        assert_eq!(c.list_tenant(iot, segments).unwrap().len(), 5);
+        assert!(by_url.seen().is_empty());
+    }
+
+    /// A listing that fails leaves none of the pages it asked for ahead.
+    #[test]
+    fn a_failed_offset_listing_leaves_nothing_kept() {
+        let t = FakeTransport::default();
+        let (mut c, by_url) = with_workers(adns_client(&t), 2);
+        t.respond_api("adns", 200, &page(0, 2, Some(7)));
+        by_url.answer(&url_at(&c, 2), 200, &page(0, 2, Some(7)));
+        by_url.answer(&url_at(&c, 4), 200, &page(4, 2, Some(7)));
+        by_url.answer(&url_at(&c, 6), 200, &page(6, 1, Some(7)));
+        let e = c.list_tenant(&ADNS, domains()).unwrap_err();
+        assert!(matches!(e, ClientError::Pagination { .. }), "{e}");
+        assert!(c.prefetched.is_empty(), "left behind: {:?}", kept(&c));
+    }
+}
