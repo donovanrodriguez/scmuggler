@@ -905,6 +905,6 @@ pub fn written_form(c: &Collection, value: &Value) -> Option<Value> {
             fields.remove(*key);
         }
     }
-    c.drop_refused_empties(&mut body);
+    c.drop_unsent(&mut body);
     Some(body)
 }

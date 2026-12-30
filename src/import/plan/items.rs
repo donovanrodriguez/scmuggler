@@ -1926,7 +1926,7 @@ pub(in crate::import) fn body(c: &Collection, value: &Value) -> Option<Value> {
             fields.remove(*key);
         }
     }
-    c.drop_refused_empties(&mut body);
+    c.drop_unsent(&mut body);
     c.keep_sent(&mut body);
     Some(body)
 }
