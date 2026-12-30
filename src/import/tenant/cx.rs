@@ -123,6 +123,10 @@ pub(super) struct ApiCx<'a> {
     /// The objects that are never written because of what they hold (see
     /// `TenantCollection::member_lock`), on either side.
     pub(super) member_locked: BTreeMap<&'static str, BTreeSet<String>>,
+    /// The objects only the tenant holds for which the comparison already
+    /// says which collections the tenant read did not list for them
+    /// (`diff::OneSided::ParentOnlyUnread`), by collection and name.
+    pub(super) said_unread: BTreeMap<(&'static str, String), Vec<&'static str>>,
 }
 
 impl ApiCx<'_> {

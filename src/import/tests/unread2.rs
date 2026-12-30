@@ -220,3 +220,95 @@ fn an_id_next_to_nothing_unread_on_the_other_side_is_a_change() {
     assert!(out.contains(&format!("update {ZONE}")), "{out}");
     assert!(lines(&out, &format!("? {ZONE}: ")).is_empty(), "{out}");
 }
+
+const SITE: &str = "tenant sdwan/sites/example-sites-two";
+
+fn wan_of_the_second(c: &str, n: usize) -> bool {
+    c == "site-waninterfaces" && n == 1
+}
+
+/// The lines of a plan about the second site itself.
+fn about_the_site(out: &str) -> Vec<&str> {
+    let start = format!("? {SITE}: ");
+    out.lines().filter(|l| l.starts_with(&start)).collect()
+}
+
+/// A site that only the tenant holds, and whose WAN interfaces the tenant
+/// read could not list, is left alone. One line says so: the line of the
+/// comparison about the site and the note about the delete that is not
+/// planned were two lines for one fact.
+#[test]
+fn a_parent_only_the_unread_tenant_holds_gets_one_line() {
+    let out = plan(
+        "one-line",
+        "tsg-lab",
+        (Vec::new(), &none, &own_ids),
+        (vec![two_sites()], &wan_of_the_second, &own_ids),
+    );
+    assert!(lines(&out, "delete tenant sdwan/").is_empty(), "{out}");
+    let told = about_the_site(&out);
+    assert_eq!(told.len(), 1, "{out}");
+    let start = format!("? {SITE}: only tenant:lab holds it, and the API refused to list ");
+    assert!(told[0].starts_with(&start), "{out}");
+    assert!(told[0].contains("site-waninterfaces for it"), "{out}");
+    assert!(
+        told[0].contains("an import into tenant:lab leaves this object alone"),
+        "{out}"
+    );
+}
+
+/// Two kinds of config that were refused for one site are one line.
+#[test]
+fn every_collection_that_was_not_read_for_a_parent_is_in_its_one_line() {
+    let two = |c: &str, n: usize| wan_of_the_second(c, n) || lan_of_the_second(c, n);
+    for (tag, snap, live) in [
+        ("snap", vec![two_sites()], Vec::new()),
+        ("live", Vec::new(), vec![two_sites()]),
+    ] {
+        let reads_all = snap.is_empty();
+        let (of_snap, of_live): (Refuse, Refuse) = match reads_all {
+            true => (&none, &two),
+            false => (&two, &none),
+        };
+        let out = plan(
+            &format!("two-kinds-{tag}"),
+            "tsg-lab",
+            (snap, of_snap, &own_ids),
+            (live, of_live, &own_ids),
+        );
+        let told = about_the_site(&out);
+        assert_eq!(told.len(), 1, "{out}");
+        assert!(
+            told[0].contains("refused to list site-waninterfaces, site-lannetworks for it"),
+            "{out}"
+        );
+        let holder = match reads_all {
+            true => "only tenant:lab holds it",
+            false => "snap holds it",
+        };
+        assert!(told[0].contains(holder), "{out}");
+    }
+}
+
+/// Where the comparison has no such line, because the snapshot holds
+/// nothing of that kind of config at all, the note of the planner says
+/// why the site is left alone.
+#[test]
+fn a_parent_without_a_line_of_the_comparison_keeps_the_note_of_the_planner() {
+    let wan_of_all = |c: &str, _: usize| c == "site-waninterfaces";
+    let out = plan(
+        "own-note",
+        "tsg-lab",
+        (Vec::new(), &wan_of_all, &own_ids),
+        (vec![two_sites()], &wan_of_the_second, &own_ids),
+    );
+    assert!(
+        lines(&out, "delete tenant sdwan/sites/").is_empty(),
+        "{out}"
+    );
+    let told = about_the_site(&out);
+    assert_eq!(told.len(), 1, "{out}");
+    let start = format!("? {SITE}: in the tenant and not in ");
+    assert!(told[0].starts_with(&start), "{out}");
+    assert!(told[0].contains("it is left alone"), "{out}");
+}

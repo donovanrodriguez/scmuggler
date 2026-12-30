@@ -396,12 +396,23 @@ fn left_alone<'r>(
     }
     let unread = unread_below(cx, c, change.name);
     if !unread.is_empty() {
-        st.notes.push(format!(
-            "{label}: in the tenant and not in {}; the API refused to list {} for it, so what \
-             belongs to it is not known and it is left alone",
-            snap.shown(),
-            unread.join(", ")
-        ));
+        // The comparison has one line for the object that names the
+        // collections and says that an import leaves the object alone.
+        let said = cx.said_unread.get(&(c.name, change.name.to_string()));
+        let said = |child: &&'static str| said.is_some_and(|told| told.contains(child));
+        let unsaid: Vec<&str> = unread
+            .iter()
+            .filter(|child| !said(child))
+            .copied()
+            .collect();
+        if !unsaid.is_empty() {
+            st.notes.push(format!(
+                "{label}: in the tenant and not in {}; the API refused to list {} for it, so \
+                 what belongs to it is not known and it is left alone",
+                snap.shown(),
+                unsaid.join(", ")
+            ));
+        }
         return Err(Stop::Skip);
     }
     // What goes with the object it is told by needs no line.

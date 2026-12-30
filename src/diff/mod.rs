@@ -705,10 +705,16 @@ pub enum OneSided {
         parent: String,
         count: usize,
     },
-    /// `side` did not read the collection for the parent object `parent`,
-    /// which it holds and the other side does not, so what belongs to that
-    /// parent there is not in `side`.
-    ParentOnlyUnread { side: Which, parent: String },
+    /// `side` did not read `collections` for the object `parent` of the
+    /// collection `of` of `api`, which it holds and the other side does not, so
+    /// what belongs to that object there is not in `side`.
+    ParentOnlyUnread {
+        side: Which,
+        api: &'static str,
+        of: &'static str,
+        parent: String,
+        collections: Vec<&'static str>,
+    },
     /// `side` holds the id of an object of `collection` where the other
     /// side names an object below a parent that `side` did not read
     /// `collection` for, so the difference says nothing about the object.

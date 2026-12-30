@@ -786,18 +786,24 @@ fn apart_by_standing(c: &TenantCollection, item: Item) -> Vec<Item> {
     }
 }
 
+/// The parents that only the side that did not read below them holds: by
+/// that side, the collection of the parent, and its name, the collections
+/// that were not read for it.
+type OnlyUnread = BTreeMap<(usize, &'static str, String), Vec<&'static str>>;
+
 /// Takes out of both sides the objects below a parent that a side did not
 /// read `c` for (`Snapshot::unread_parents`), so that they are never an
 /// add, a delete, or a change, and reports one line per parent for what
-/// the other side holds there.
+/// the other side holds there. A parent that the other side lacks goes
+/// into `only`.
 fn split_unread(
-    a: &Snapshot,
-    b: &Snapshot,
+    (a, b): (&Snapshot, &Snapshot),
     api: &TenantApi,
     c: &TenantCollection,
     items: [Vec<Value>; 2],
     partly: Option<&PartlyRead>,
     report: &mut Vec<Item>,
+    only: &mut OnlyUnread,
 ) -> [Vec<Value>; 2] {
     let unread = [
         a.unread_parents(api.name, c.name),
@@ -825,18 +831,35 @@ fn split_unread(
             // here, and the other side has no such parent to compare with.
             let holds = |i: usize| partly.is_some_and(|p| p.holds(i, within.parent, parent));
             if holds(i) && !holds(1 - i) {
-                report.push(Item::ShippedOnOneSide {
-                    subject: tenant_subject(api.name, Some(c.name)),
-                    why: OneSided::ParentOnlyUnread {
-                        side,
-                        parent: parent.clone(),
-                    },
-                });
+                let key = (i, within.parent, parent.clone());
+                only.entry(key).or_default().push(c.name);
             }
         }
     }
     let unread = |v: &Value| unread.iter().any(|u| u.iter().any(|p| below(v, p)));
     items.map(|held| held.into_iter().filter(|v| !unread(v)).collect())
+}
+
+/// One line for each parent that only the side that did not read below it
+/// holds, with every collection that was not read for it.
+fn only_unread_lines(api: &TenantApi, only: OnlyUnread, report: &mut Vec<Item>) {
+    for ((i, of, parent), collections) in only {
+        let side = [Which::A, Which::B][i];
+        report.push(Item::ShippedOnOneSide {
+            subject: format!(
+                "{}/{}",
+                tenant_subject(api.name, Some(of)),
+                printable(&parent)
+            ),
+            why: OneSided::ParentOnlyUnread {
+                side,
+                api: api.name,
+                of,
+                parent,
+                collections,
+            },
+        });
+    }
 }
 
 /// The objects a value of a reference can mean, by collection.
@@ -1048,6 +1071,7 @@ fn compare_tenant(
             continue;
         }
         let partly = PartlyRead::of(a, b, api, &held);
+        let mut only = OnlyUnread::new();
         for (c, have_a, have_b) in held {
             let lack = |have: &TenantHave| match have {
                 TenantHave::Not(no) => *no,
@@ -1112,8 +1136,9 @@ fn compare_tenant(
                     (items_a, items_b)
                 }
             };
+            let found = [items_a, items_b];
             let [items_a, items_b] =
-                split_unread(a, b, api, c, [items_a, items_b], partly.as_ref(), items);
+                split_unread((a, b), api, c, found, partly.as_ref(), items, &mut only);
             let items_b = match a.manifest.tsg_id == b.manifest.tsg_id {
                 true => items_b,
                 false => same_but_files(c, &items_a, items_b),
@@ -1135,6 +1160,7 @@ fn compare_tenant(
                 );
             }
         }
+        only_unread_lines(api, only, items);
     }
     // Files of an API this version does not know are not read, and that
     // must not look like agreement.
