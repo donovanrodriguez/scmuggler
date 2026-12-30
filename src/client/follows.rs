@@ -433,3 +433,80 @@ fn the_gate_the_main_thread_asks_for_itself_ends_the_following_of_its_api() {
     state.unqueue(&gate);
     assert!(state.is_idle());
 }
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("never: {what}");
+}
+
+fn asked(by_url: &ByUrl) -> usize {
+    by_url.seen.lock().unwrap().len()
+}
+
+#[test]
+fn a_worker_keeps_no_more_than_its_room_until_an_answer_is_taken() {
+    let t = FakeTransport::default();
+    let (mut c, by_url) = following(&t, 2);
+    three_pages(&c, &by_url);
+    c.follow_ahead_keeping(&listings(), 2).unwrap();
+    until("two answers are kept", || {
+        c.follower.as_ref().unwrap().kept().len() == 2
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(asked(&by_url), 2, "a third page was asked for with no room");
+    assert!(c
+        .list_tenant(browser(), of("user-groups"))
+        .unwrap()
+        .is_empty());
+    let listed = c.list_tenant(browser(), of("applications")).unwrap();
+    assert_eq!(listed.len(), 5);
+    assert!(
+        listing_requests(&t).is_empty(),
+        "no page was asked for twice"
+    );
+    assert_eq!(asked(&by_url), 4);
+}
+
+/// The worker is full and the main thread asks for the page that comes
+/// next without taking a kept one first: the worker goes on for it, so
+/// neither waits for the other.
+#[test]
+fn a_full_worker_goes_on_for_the_page_the_main_thread_waits_for() {
+    let t = FakeTransport::default();
+    let (mut c, by_url) = following(&t, 2);
+    three_pages(&c, &by_url);
+    c.follow_ahead_keeping(&listings(), 1).unwrap();
+    until("the gate is kept", || {
+        c.follower.as_ref().unwrap().kept().len() == 1
+    });
+    let listed = c.list_tenant(browser(), of("applications")).unwrap();
+    assert_eq!(listed.len(), 5);
+    assert!(listing_requests(&t).is_empty());
+    assert_eq!(asked(&by_url), 4);
+    assert_eq!(
+        c.follower.as_ref().unwrap().kept(),
+        [first(&c, "user-groups")]
+    );
+}
+
+#[test]
+fn a_stop_ends_a_worker_that_waits_for_room() {
+    let t = FakeTransport::default();
+    let (mut c, by_url) = following(&t, 2);
+    three_pages(&c, &by_url);
+    c.follow_ahead_keeping(&listings(), 1).unwrap();
+    until("the gate is kept", || {
+        c.follower.as_ref().unwrap().kept().len() == 1
+    });
+    let held = Arc::strong_count(&by_url.seen);
+    c.stop_following();
+    until("the worker ended and dropped its transport", || {
+        Arc::strong_count(&by_url.seen) < held
+    });
+    assert_eq!(asked(&by_url), 1);
+}

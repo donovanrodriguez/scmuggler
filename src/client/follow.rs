@@ -61,6 +61,8 @@ struct State {
     kept: HashMap<String, Response>,
     /// The URL the worker is asking for.
     in_flight: Option<String>,
+    /// The main thread waits for the answer to that URL.
+    wanted: bool,
     /// The group the worker is at, and the ones after it.
     current: Option<Group>,
     queue: VecDeque<Group>,
@@ -100,6 +102,7 @@ impl State {
 
     fn end(&mut self) {
         self.in_flight = None;
+        self.wanted = false;
         self.current = None;
         self.queue.clear();
     }
@@ -109,11 +112,33 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     stop: AtomicBool,
+    /// How many answers the worker keeps before it waits for the main
+    /// thread to take one.
+    room: usize,
 }
+
+/// The answers a worker keeps at most while nobody takes them. A listing
+/// can have thousands of pages, and each kept page is held whole. The
+/// number is far above the one long listing a tenant showed (76 pages),
+/// so that listing is still read to its end while the folders are read.
+pub(super) const KEPT_AT_ONCE: usize = 256;
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits while the kept answers are at the bound. It does not wait
+    /// while the main thread waits for the request that comes next, so the
+    /// two never wait for each other, and a stop ends the wait.
+    fn wait_for_room(&self) {
+        let mut state = self.lock();
+        while state.kept.len() >= self.room && !state.wanted && !self.stop.load(Ordering::SeqCst) {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
 
@@ -201,6 +226,7 @@ fn run(
         let mut cursors = HashSet::new();
         let mut pages = 0;
         loop {
+            shared.wait_for_room();
             if shared.stop.load(Ordering::SeqCst) || interrupt.requested() {
                 return;
             }
@@ -223,6 +249,7 @@ fn run(
                 state.kept.insert(url.clone(), resp);
             }
             state.in_flight = None;
+            state.wanted = false;
             let next_page = match step {
                 Step::Page(next) => {
                     state.in_flight = Some(next.clone());
@@ -270,11 +297,17 @@ impl Follower {
         let mut state = self.shared.lock();
         loop {
             if let Some(resp) = state.kept.remove(url) {
+                // The worker may be waiting for room.
+                self.shared.changed.notify_all();
                 return Some(resp);
             }
             if state.in_flight.as_deref() != Some(url) {
                 state.unqueue(url);
                 return None;
+            }
+            if !state.wanted {
+                state.wanted = true;
+                self.shared.changed.notify_all();
             }
             state = self
                 .shared
@@ -339,6 +372,16 @@ impl ScmClient {
     /// again itself. Nothing is started by a client without workers, with
     /// one job, after a stop was asked for, or while a worker runs.
     pub fn follow_ahead(&mut self, listings: &[Following]) -> Result<(), ClientError> {
+        self.follow_ahead_keeping(listings, KEPT_AT_ONCE)
+    }
+
+    /// `follow_ahead` with a worker that keeps at most `room` answers
+    /// that nobody took yet.
+    pub(super) fn follow_ahead_keeping(
+        &mut self,
+        listings: &[Following],
+        room: usize,
+    ) -> Result<(), ClientError> {
         let Some(factory) = self.workers.clone() else {
             return Ok(());
         };
@@ -379,6 +422,7 @@ impl ScmClient {
             state: Mutex::new(state),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
+            room: room.max(1),
         });
         let (theirs, interrupt, max_pages) =
             (shared.clone(), self.interrupt.clone(), self.max_pages);
