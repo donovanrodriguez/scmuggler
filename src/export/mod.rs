@@ -831,6 +831,8 @@ mod inplace;
 /// Review of the in-place fill of `--out` (rel5a).
 #[cfg(test)]
 mod rev5a;
+#[cfg(test)]
+mod rev6a;
 
 /// Security review of the fix pass of 2026-12-17 (fix34-sec). Each test
 /// fails as long as the finding it names stands.

@@ -271,25 +271,43 @@ fn ensure_no_backup(out: &Path) -> Result<()> {
     };
     let whole =
         out.join(snapshot::MANIFEST).is_file() || out.join(snapshot::OLD_MANIFEST).is_file();
+    let (both, only_there) = compare_entries(first, out);
     let advice = match whole {
-        false => format!(
-            "{} holds no {}, so the previous snapshot is in there: move them back to restore \
-             it (`mv {}/* {}/`, and the entries of its `{}` and `{}` directories one by one \
-             when {} still holds those), then remove the directory and run again",
-            shown(out),
-            snapshot::MANIFEST,
-            shown(first),
-            shown(out),
-            snapshot::SNIPPETS_DIR,
-            snapshot::TENANT_DIR,
-            shown(out)
-        ),
-        true => format!(
-            "{} holds a whole snapshot, so nothing has to be restored; to go back to the \
-             snapshot before it, move them back to restore it, and otherwise move what you \
-             need out of the directory. Then remove it and run again",
-            shown(out)
-        ),
+        false => {
+            let clear = match both.is_empty() {
+                true => String::new(),
+                false => format!(
+                    "first remove the entries of the new snapshot from {} ({}), because the \
+                     old ones are in the backup alone, then ",
+                    shown(out),
+                    named(&both)
+                ),
+            };
+            format!(
+                "{} holds no {}, so the previous snapshot is in there: {clear}move them back to \
+                 restore it, entries whose name starts with a dot included, then remove the \
+                 directory and run again",
+                shown(out),
+                snapshot::MANIFEST,
+            )
+        }
+        true => {
+            let lacking = match only_there.is_empty() {
+                true => String::new(),
+                false => format!(
+                    " It holds entries that {} lacks: {}. Move the ones you need out of it.",
+                    shown(out),
+                    named(&only_there)
+                ),
+            };
+            format!(
+                "{} holds a whole snapshot, and what is in there belongs to the one before it \
+                 and may be incomplete, so do not move it over {}.{lacking} Then remove the \
+                 directory and run again",
+                shown(out),
+                shown(out)
+            )
+        }
     };
     let more = match backups.len() {
         1 => String::new(),
@@ -310,6 +328,45 @@ fn ensure_no_backup(out: &Path) -> Result<()> {
          of the previous snapshot in it. {advice}{staged}",
         shown(first)
     );
+}
+
+/// The entries of a backup, relative to it: the ones `out` holds too, and
+/// the ones it lacks. The two directories a snapshot shares with the user
+/// are looked into, because a run moves their entries one by one.
+pub(super) fn compare_entries(backup: &Path, out: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let names = |dir: &Path| -> Vec<std::ffi::OsString> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.map(|entry| entry.file_name()).collect()
+    };
+    let is_dir = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_dir());
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for name in names(backup) {
+        let shared = name == snapshot::SNIPPETS_DIR || name == snapshot::TENANT_DIR;
+        if shared && [backup, out].iter().all(|dir| is_dir(&dir.join(&name))) {
+            let below = names(&backup.join(&name));
+            entries.extend(below.iter().map(|child| Path::new(&name).join(child)));
+        } else {
+            entries.push(PathBuf::from(name));
+        }
+    }
+    entries.sort();
+    entries
+        .into_iter()
+        .partition(|path| out.join(path).symlink_metadata().is_ok())
+}
+
+/// Up to twenty paths, each escaped and in backticks.
+fn named(paths: &[PathBuf]) -> String {
+    const NAMED: usize = 20;
+    let mut names: Vec<String> = paths
+        .iter()
+        .take(NAMED)
+        .map(|path| format!("`{}`", text::printable(&path.to_string_lossy())))
+        .collect();
+    if paths.len() > NAMED {
+        names.push(format!("and {} more", paths.len() - NAMED));
+    }
+    names.join(", ")
 }
 
 fn shown(path: &Path) -> String {
@@ -511,21 +568,12 @@ pub(super) fn undone_message(
     if new.is_empty() {
         return format!("{half}. {restore}; move them back to restore it");
     }
-    const NAMED: usize = 20;
-    let mut names: Vec<String> = new
-        .iter()
-        .take(NAMED)
-        .map(|path| format!("`{}`", text::printable(&path.to_string_lossy())))
-        .collect();
-    if new.len() > NAMED {
-        names.push(format!("and {} more", new.len() - NAMED));
-    }
     format!(
         "{half}. Entries of the new snapshot are still in {}: {}. {restore}; to restore it, \
          remove those new entries first and then move the old ones back, so that no old \
          directory lands inside a new one of its name",
         shown(out),
-        names.join(", ")
+        named(new)
     )
 }
 
