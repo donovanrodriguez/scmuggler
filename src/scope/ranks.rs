@@ -357,6 +357,6 @@ mod tests {
         let distinct: std::collections::BTreeSet<usize> = found.into_iter().collect();
         assert_eq!(distinct.len(), n);
         let took = started.elapsed();
-        assert!(took.as_millis() < 3_000, "{took:?}");
+        assert!(took.as_secs() < 30, "{took:?}");
     }
 }

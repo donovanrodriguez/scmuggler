@@ -5787,9 +5787,9 @@ mod other_shapes {
     /// checks the other columns from the source text.
     #[test]
     fn the_registry_table_in_claude_md_states_writes_secrets_references_and_shapes() {
-        // CLAUDE.md is the maintainer's notebook and is not in the
+        // The notes are the maintainer's and are not in the
         // repository, so a clone has none and skips this check.
-        let path = format!("{}/CLAUDE.md", env!("CARGO_MANIFEST_DIR"));
+        let path = format!("{}/notes/config-paths.md", env!("CARGO_MANIFEST_DIR"));
         let Ok(text) = std::fs::read_to_string(&path) else {
             return;
         };
@@ -6215,10 +6215,14 @@ mod other_shapes {
             ("steering-rules", &["location", "type"]),
         ];
         assert_eq!(with, expected);
-        let path = format!("{}/CLAUDE.md", env!("CARGO_MANIFEST_DIR"));
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let notes = |file: &str| {
+            std::fs::read_to_string(format!("{}/notes/{file}", env!("CARGO_MANIFEST_DIR")))
+        };
+        let (Ok(paths), Ok(architecture)) = (notes("config-paths.md"), notes("architecture.md"))
+        else {
             return;
         };
+        let text = format!("{paths}{architecture}");
         let text = text.replace('\n', " ");
         assert!(
             text.contains("`details` in `remote-networks`, and the path `members.id` in `sites`")

@@ -28,15 +28,45 @@ fn read(relative: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// `CLAUDE.md`, the maintainer's notebook. It is not in the repository
-/// (`.gitignore`), so a clone has none, and the checks that read it only
-/// run where the file is.
+/// The maintainer's notebook: `CLAUDE.md` and every Markdown file of
+/// `notes/`, in name order. It is not in the repository (`.gitignore`), so a
+/// clone has none, and the checks that read it only run where it is.
 fn claude_md() -> Option<String> {
-    let text = std::fs::read_to_string(root().join("CLAUDE.md")).ok();
-    if text.is_none() {
+    let Ok(mut text) = std::fs::read_to_string(root().join("CLAUDE.md")) else {
         eprintln!("CLAUDE.md is not here; the checks that read it are skipped");
+        return None;
+    };
+    for file in note_files() {
+        text.push('\n');
+        text.push_str(&read(&file));
     }
-    text
+    Some(text)
+}
+
+fn note_files() -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(root().join("notes")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = dir
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".md"))
+        .map(|name| format!("notes/{name}"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// `CLAUDE.md` is loaded into every session of the assistant, so its details
+/// belong in `notes/`.
+#[test]
+fn claude_md_stays_small_and_names_every_note() {
+    let Ok(text) = std::fs::read_to_string(root().join("CLAUDE.md")) else {
+        return;
+    };
+    assert!(text.len() < 20_000, "CLAUDE.md has {} bytes", text.len());
+    for file in note_files() {
+        assert!(text.contains(&format!("`{file}`")), "no word on {file}");
+    }
 }
 
 /// The user docs as paths relative to the repo root: `README.md` and every
@@ -209,6 +239,7 @@ fn the_docs_hold_no_em_dash() {
     );
     if claude_md().is_some() {
         files.push("CLAUDE.md".to_string());
+        files.extend(note_files());
     }
     for file in &files {
         let text = read(file);
