@@ -138,6 +138,22 @@ impl PassState {
             self.notes.push(text);
         }
     }
+
+    /// The note of an object no write can carry: one to wait for when a
+    /// secret is what it lacks.
+    pub(super) fn note_unwritable(&mut self, secret: bool, text: String) {
+        match secret {
+            true => self.note_held(text),
+            false => self.note_once(text),
+        }
+    }
+
+    /// `note_once` for a write that is left out until the reader gives a
+    /// secret or decides something, or that names such a write.
+    pub(super) fn note_held(&mut self, text: String) {
+        self.quiet.insert(text.clone(), Quiet::HeldBack);
+        self.note_once(text);
+    }
 }
 
 #[cfg(test)]

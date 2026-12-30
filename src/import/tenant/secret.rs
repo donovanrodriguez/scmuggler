@@ -53,6 +53,7 @@ pub(super) fn fill_in<'r>(cx: &ApiCx, st: &mut ApiState, w: &Writing<'_, 'r>) ->
              can be sent, so a write would be incomplete; not planned (create or change \
              it by hand)"
         ));
+        st.plan.held.extend(st.notes.last().cloned());
         return Err(Stop::Skip);
     }
     // A new object goes out with `null` where the API listed no

@@ -2,7 +2,7 @@
 //! object the comparison reports as added, changed, or deleted.
 
 use super::containers::holds_snippet;
-use super::notes::snapshot_lacks;
+use super::notes::not_compared_kind;
 use super::pass::{Pass, PassState};
 use super::state::{key_in, HolderSwap, Kind, Pending, Rank};
 use super::DependentWhy;
@@ -56,8 +56,8 @@ pub(super) struct Classified<'r> {
     pub(super) unplanned: Unplanned<'r>,
     /// The notes of the walk, in the order of the report.
     pub(super) notes: Vec<String>,
-    /// The notes among them that only say what the snapshot does not hold.
-    pub(super) quiet: Vec<String>,
+    /// The notes among them whose kind is known, each with it.
+    pub(super) quiet: Vec<(String, Quiet)>,
 }
 
 /// What the item loop plans.
@@ -918,7 +918,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             }
             match d.why {
                 DependentWhy::Shadowed => {
-                    st.note_once(format!(
+                    st.note_held(format!(
                         "{label}: its `{}` names `{}`, which {}; creating this would make it use \
                      the tenant's object, so this {} is not planned either",
                         d.field,
@@ -946,7 +946,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                         d.field,
                         printable(&d.names)
                     );
-                    st.note_once(format!(
+                    st.note_held(format!(
                         "{label}: {names}, and the field needs the key ({}), so this {} is not \
                      planned either",
                         d.cause,
@@ -966,7 +966,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
                         d.field,
                         printable(&d.names)
                     );
-                    st.note_once(format!(
+                    st.note_held(format!(
                 "{label}: {names} ({}); the API refuses a write that names an object the tenant \
                  does not have, so this {} is not planned either",
                 d.cause,
@@ -1096,7 +1096,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             }
         }
         if let Some(note) = unwritable(&body) {
-            st.note_once(note);
+            st.note_unwritable(c.holds_unsendable_secret(&body), note);
             // What names it is left out too, and says why.
             let why = match c.holds_unsendable_secret(&body) {
                 true => "it holds a secret the snapshot does not have in a form that can be sent",
@@ -1519,7 +1519,7 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             return None;
         }
         if let Some(note) = unwritable(&new) {
-            st.note_once(note);
+            st.note_unwritable(c.holds_unsendable_secret(&new), note);
             return None;
         }
         // An update is a PUT of the whole object, so a body without
@@ -1990,8 +1990,8 @@ pub(super) fn classify<'r>(report: &'r diff::Report, pass: Pass) -> Classified<'
                     _ => None,
                 };
                 for text in texts {
-                    if why.is_some_and(snapshot_lacks) {
-                        quiet.push(text.clone());
+                    if let Some(kind) = why.and_then(not_compared_kind) {
+                        quiet.push((text.clone(), kind));
                     }
                     notes.push(text);
                 }

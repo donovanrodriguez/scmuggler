@@ -42,6 +42,9 @@ pub(super) struct TenantPlan {
     pub(super) info: Vec<String>,
     /// The notes about work to do in the product by hand (`Quiet::ByHand`).
     pub(super) by_hand: Vec<String>,
+    /// The notes about writes that wait for a secret or for an object
+    /// they name (`Quiet::HeldBack`).
+    pub(super) held: Vec<String>,
 }
 
 /// Plans the tenant-level changes of `report` (see `scope.rs`).
@@ -74,6 +77,7 @@ pub(super) fn plan_tenant(
         ids: TenantIds::new(),
         info: Vec::new(),
         by_hand: Vec::new(),
+        held: Vec::new(),
     };
     let inputs = Inputs {
         report,

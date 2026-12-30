@@ -69,6 +69,7 @@ pub(super) fn check(cx: &ApiCx, st: &mut ApiState, col: &CollectionWrites, w: &W
             printable(name),
             diff::tenant_subject(api.name, Some(reference.to))
         ));
+        st.plan.held.extend(st.notes.last().cloned());
         return Err(Stop::Skip);
     }
     let parent = c
@@ -113,6 +114,7 @@ pub(super) fn effects(cx: &ApiCx, st: &mut ApiState, w: &Writing, body: &Value) 
             printable(name),
             diff::tenant_subject(api.name, Some(to))
         ));
+        st.plan.held.extend(st.notes.last().cloned());
         return Err(Stop::Skip);
     }
     let granted = c.granted(body);

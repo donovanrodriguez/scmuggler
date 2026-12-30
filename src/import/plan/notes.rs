@@ -9,7 +9,7 @@ use crate::client;
 use crate::diff::{self, Item, Snapshot, Which};
 use crate::error::Result;
 use crate::folders::Tree;
-use crate::import::{at_of, collection_named, home_of, Place, PlaceRef};
+use crate::import::{at_of, collection_named, home_of, Place, PlaceRef, Quiet};
 use crate::json::Value;
 use crate::snapshot::ObjectKey;
 use crate::text::printable;
@@ -380,6 +380,23 @@ pub(in crate::import) fn snapshot_lacks(why: &diff::Why) -> bool {
         // Shown: a new export brings these objects over.
         Why::TenantOlderForm(_) => false,
         _ => false,
+    }
+}
+
+/// The kind of a note about something that was not compared for `why`,
+/// when the short plan does not list it among the other notes: data the
+/// snapshot does not hold is counted, and data the tenant does not have or
+/// did not list has a heading of its own.
+pub(in crate::import) fn not_compared_kind(why: &diff::Why) -> Option<Quiet> {
+    use diff::Why;
+    if snapshot_lacks(why) {
+        return Some(Quiet::NotCompared);
+    }
+    match why {
+        Why::FolderSkipped(Which::A)
+        | Why::SnippetSkipped(Which::A)
+        | Why::Collection(diff::NoData::Refused, Which::A) => Some(Quiet::TenantLacks),
+        _ => None,
     }
 }
 

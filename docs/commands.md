@@ -886,11 +886,38 @@ plan: 1 to create, 1 to update, 1 to move, 1 to delete
 The short plan holds every operation. It leaves out the body of each create,
 and it shows the operations of a folder together, in the order they are sent
 within that folder. An update keeps its diff, because it changes an object
-the tenant has. Notes with the same reason are one entry with a count and the
-every place, a note with a diff shows its first line, and two kinds of note
-are only counted: objects the tenant already has with the same content, and
-data of the tenant that the snapshot does not hold. A note about something of
-the snapshot that was not written is always shown.
+the tenant has. Notes with the same reason are one entry with a count and
+every place, and so are notes that differ only in the name of their own
+object (the entry then shows `<name>` in its place). A note with a diff shows
+its first line. Two kinds of note are only counted: objects the tenant already
+has with the same content, and data of the tenant that the snapshot does not
+hold. A note about something of the snapshot that was not written is always
+shown.
+
+When a plan has such notes, the notes are under headings. The writes that are
+held back until a secret is given, or because they name something the plan
+leaves out, come first, each with its place. Notes of no special kind follow
+under "Other notes". Collections that the tenant does not have or did not
+list come last; more than three of one product or folder are a count there,
+and `-v` lists each one:
+
+```text
+Notes worth a look (9):
+  Held back: a secret is missing, or the write names something this plan leaves out (2):
+    ? Shared/ike-gateways/gw: it holds a secret that the snapshot does not have in a form that can be sent, so a write would be incomplete; not planned (create or change it by hand)
+    ? Shared/ipsec-tunnels/t: its `auto_key.ike_gateway.name` names `gw`, which this plan does not create (it holds a secret the snapshot does not have in a form that can be sent); the API refuses a write that names an object the tenant does not have, so this create is not planned either
+
+  Other notes (1):
+    ? Shared/certificates/GP_Log_Certificate: a write request cannot carry this object (the object holds no certificate in PEM form); not planned
+
+  Not in the tenant or not listed by it, so not compared (6):
+    ? 6 times: not available in tenant:lab (the API did not list it), not compared
+        at tenant iot (5 collections), tenant compliance/definitions
+        (-v lists every collection)
+```
+
+The last line of the plan counts every note, also the ones the short form
+folds or only counts.
 
 ### What an import reads
 

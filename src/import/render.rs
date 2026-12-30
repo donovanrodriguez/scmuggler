@@ -310,45 +310,7 @@ pub fn render_brief(plan: &Plan) -> String {
             }
         }
     }
-    let loud: Vec<&String> = plan
-        .notes
-        .iter()
-        .filter(|n| !plan.quiet.contains_key(*n))
-        .collect();
-    if !loud.is_empty() {
-        out.push_str(&format!("\nNotes worth a look ({}):\n", loud.len()));
-        // A note is `subject: reason`, and its first line is what the short
-        // form shows. Notes with one reason are one entry.
-        let split = |note: &'_ String| -> (String, String, bool) {
-            let mut lines = note.lines();
-            let first = lines.next().unwrap_or_default();
-            let more = lines.next().is_some();
-            match first.split_once(": ") {
-                Some((subject, reason)) => (reason.to_string(), subject.to_string(), more),
-                None => (first.to_string(), String::new(), more),
-            }
-        };
-        let parts = loud.iter().map(|n| {
-            let (reason, subject, more) = split(n);
-            ((reason, more), subject)
-        });
-        for ((reason, more), subjects) in grouped(parts) {
-            let detail = match more {
-                true => " (-v shows the difference)",
-                false => "",
-            };
-            match subjects.as_slice() {
-                [one] if one.is_empty() => out.push_str(&format!("  ? {reason}{detail}\n")),
-                [one] => out.push_str(&format!("  ? {one}: {reason}{detail}\n")),
-                many => {
-                    // Every subject is named: a note can be about a planned
-                    // write, and none may drop out of the short form.
-                    out.push_str(&format!("  ? {} times: {reason}{detail}\n", many.len()));
-                    out.push_str(&format!("      at {}\n", many.join(", ")));
-                }
-            }
-        }
-    }
+    out.push_str(&worth_a_look(plan));
     out.push_str(&by_hand(plan));
     let count = |kind: Quiet| {
         plan.notes
@@ -378,6 +340,261 @@ pub fn render_brief(plan: &Plan) -> String {
     if !tail.is_empty() {
         out.push('\n');
         out.push_str(&tail);
+    }
+    out
+}
+
+/// The widest line of a list of places in the short plan.
+const WIDTH: usize = 100;
+
+/// What stands for the name of each object in an entry that holds notes
+/// which differ only in that name.
+const NAME: &str = "<name>";
+
+/// More collections of one API or folder than this are a count in an
+/// entry about data that was not compared.
+const FOLD_OVER: usize = 3;
+
+/// The notes of one reason in the short plan.
+struct Entry {
+    reason: String,
+    /// The notes have more lines, which only the full plan shows.
+    more: bool,
+    /// What each note is about, in the order of the notes.
+    subjects: Vec<String>,
+    /// `reason` holds `NAME` where each note has the name of its object.
+    by_name: bool,
+}
+
+/// A note as `(subject, reason, more)`: a note is `subject: reason`, and
+/// its first line is what the short form shows.
+fn split_note(note: &str) -> (String, String, bool) {
+    let mut lines = note.lines();
+    let first = lines.next().unwrap_or_default();
+    let more = lines.next().is_some();
+    match first.split_once(": ") {
+        Some((subject, reason)) => (subject.to_string(), reason.to_string(), more),
+        None => (String::new(), first.to_string(), more),
+    }
+}
+
+/// The last part of a subject, the name of its object, when it is long
+/// enough to be told from a word of the note.
+fn own_name(subject: &str) -> Option<&str> {
+    let name = subject.rsplit_once('/')?.1;
+    (name.chars().count() >= 3).then_some(name)
+}
+
+/// `reason` with `NAME` in place of every whole word that is `name`, or
+/// `None` when it holds no such word. A reason that holds `NAME` already
+/// is left alone, so that the entry can be read back without doubt.
+fn with_name(reason: &str, name: &str) -> Option<String> {
+    if reason.contains(NAME) {
+        return None;
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    let mut out = String::new();
+    let (mut done, mut found) = (0, false);
+    for (at, _) in reason.match_indices(name) {
+        let end = at + name.len();
+        let inside = reason[..at].chars().next_back().is_some_and(word)
+            || reason[end..].chars().next().is_some_and(word);
+        if !inside {
+            out.push_str(&reason[done..at]);
+            out.push_str(NAME);
+            (done, found) = (end, true);
+        }
+    }
+    out.push_str(&reason[done..]);
+    found.then_some(out)
+}
+
+/// The entries of some notes: notes with one reason are one entry, and so
+/// are notes whose reasons differ only in the name of their own object.
+fn entries(notes: &[&String]) -> Vec<Entry> {
+    let parts = notes.iter().map(|n| {
+        let (subject, reason, more) = split_note(n);
+        ((reason, more), subject)
+    });
+    let exact = grouped(parts);
+    let templates: Vec<Option<(String, bool)>> = exact
+        .iter()
+        .map(|((reason, more), subjects)| match subjects.as_slice() {
+            [one] => Some((with_name(reason, own_name(one)?)?, *more)),
+            _ => None,
+        })
+        .collect();
+    let mut shared: BTreeMap<&(String, bool), usize> = BTreeMap::new();
+    for template in templates.iter().flatten() {
+        *shared.entry(template).or_default() += 1;
+    }
+    let mut out: Vec<Entry> = Vec::new();
+    let mut placed: BTreeMap<&(String, bool), usize> = BTreeMap::new();
+    for (((reason, more), mut subjects), template) in exact.into_iter().zip(&templates) {
+        let template = template.as_ref().filter(|t| shared[t] > 1);
+        match template.map(|t| (t, placed.get(t).copied())) {
+            Some((_, Some(at))) => out[at].subjects.append(&mut subjects),
+            Some((t, None)) => {
+                placed.insert(t, out.len());
+                out.push(Entry {
+                    reason: t.0.clone(),
+                    more,
+                    subjects,
+                    by_name: true,
+                });
+            }
+            None => out.push(Entry {
+                reason,
+                more,
+                subjects,
+                by_name: false,
+            }),
+        }
+    }
+    out
+}
+
+/// The places of an entry about data that was not compared: more than
+/// `FOLD_OVER` collections of one API or folder are a count. Also says
+/// whether any were.
+fn folded(subjects: &[String]) -> (Vec<String>, bool) {
+    let by_parent = grouped(subjects.iter().map(|s| match s.rsplit_once('/') {
+        Some((parent, _)) => (Some(parent), s),
+        None => (None, s),
+    }));
+    let mut out = Vec::new();
+    let mut any = false;
+    for (parent, members) in by_parent {
+        match parent.filter(|_| members.len() > FOLD_OVER) {
+            Some(parent) => {
+                any = true;
+                out.push(format!("{parent} ({} collections)", members.len()));
+            }
+            None => out.extend(members.into_iter().cloned()),
+        }
+    }
+    (out, any)
+}
+
+/// `places` as the lines below an entry: every place, with commas between
+/// them, in lines of at most `WIDTH` characters where a place fits.
+fn wrapped(places: &[String], pad: &str) -> String {
+    let (first, next) = (format!("{pad}    at "), format!("{pad}       "));
+    let mut out = String::new();
+    let mut line = first;
+    let mut held = 0;
+    for (i, place) in places.iter().enumerate() {
+        let piece = match i + 1 < places.len() {
+            true => format!("{place}, "),
+            false => place.clone(),
+        };
+        let fits = line.chars().count() + piece.trim_end().chars().count() <= WIDTH;
+        if held > 0 && !fits {
+            out.push_str(line.trim_end());
+            out.push('\n');
+            line = next.clone();
+            held = 0;
+        }
+        line.push_str(&piece);
+        held += 1;
+    }
+    out.push_str(line.trim_end());
+    out.push('\n');
+    out
+}
+
+/// One group of notes in the short plan. With `fold`, the notes are about
+/// data that was not compared, and many collections of one API or folder
+/// are a count; in every other group each place is named, because a note
+/// can be about a write that was left out.
+fn listed(notes: &[&String], pad: &str, fold: bool) -> String {
+    let mut out = String::new();
+    for entry in entries(notes) {
+        let Entry {
+            reason,
+            more,
+            subjects,
+            by_name,
+        } = entry;
+        let detail = match more {
+            true => " (-v shows the difference)",
+            false => "",
+        };
+        match subjects.as_slice() {
+            [one] if one.is_empty() => out.push_str(&format!("{pad}? {reason}{detail}\n")),
+            [one] => out.push_str(&format!("{pad}? {one}: {reason}{detail}\n")),
+            many => {
+                let naming = match by_name {
+                    true => format!(", with {NAME} for the last part of each place"),
+                    false => String::new(),
+                };
+                out.push_str(&format!(
+                    "{pad}? {} times{naming}: {reason}{detail}\n",
+                    many.len()
+                ));
+                let (places, counted) = match fold {
+                    true => folded(many),
+                    false => (many.to_vec(), false),
+                };
+                out.push_str(&wrapped(&places, pad));
+                if counted {
+                    out.push_str(&format!("{pad}    (-v lists every collection)\n"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The notes of the short plan that may need a look, those with the same
+/// reason as one entry: first the writes that wait for the reader, then
+/// the notes of no recorded kind, then what the tenant does not have or
+/// did not list. The groups have headings when there is more than the
+/// middle one.
+fn worth_a_look(plan: &Plan) -> String {
+    let of = |wanted: Option<Quiet>| -> Vec<&String> {
+        plan.notes
+            .iter()
+            .filter(|n| plan.quiet.get(*n).copied() == wanted)
+            .collect()
+    };
+    let (held, other, lacks) = (
+        of(Some(Quiet::HeldBack)),
+        of(None),
+        of(Some(Quiet::TenantLacks)),
+    );
+    let all = held.len() + other.len() + lacks.len();
+    if all == 0 {
+        return String::new();
+    }
+    let mut out = format!("\nNotes worth a look ({all}):\n");
+    if held.is_empty() && lacks.is_empty() {
+        out.push_str(&listed(&other, "  ", false));
+        return out;
+    }
+    let groups = [
+        (
+            "Held back: a secret is missing, or the write names something this plan leaves out",
+            held,
+            false,
+        ),
+        ("Other notes", other, false),
+        (
+            "Not in the tenant or not listed by it, so not compared",
+            lacks,
+            true,
+        ),
+    ];
+    let mut first = true;
+    for (heading, notes, fold) in groups {
+        if notes.is_empty() {
+            continue;
+        }
+        if !std::mem::take(&mut first) {
+            out.push('\n');
+        }
+        out.push_str(&format!("  {heading} ({}):\n", notes.len()));
+        out.push_str(&listed(&notes, "    ", fold));
     }
     out
 }

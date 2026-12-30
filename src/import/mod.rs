@@ -173,13 +173,16 @@ pub struct Plan {
     /// Lines about what a planned request holds besides the body the plan
     /// prints. Each is printed as a `note:` line; none leaves anything out.
     pub info: Vec<String>,
-    /// The notes that ask nothing of the reader, by their text, with what
-    /// they are about. The short plan counts them and does not list them.
+    /// The notes whose kind the planner recorded, by their text. The short
+    /// plan counts the ones that ask nothing of the reader and puts the
+    /// others under a heading of their own; a note without an entry is
+    /// listed among the other notes.
     pub quiet: BTreeMap<String, Quiet>,
 }
 
-/// What kind of note a note of a plan is, where it is not one to look at
-/// (`Plan::quiet`): one that needs no action, or work to do by hand.
+/// What kind of note a note of a plan is, where the planner recorded one
+/// (`Plan::quiet`): one that needs no action, work to do by hand, a write
+/// that waits for the reader, or data the tenant does not have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Quiet {
     /// Data the snapshot does not hold, which the comparison left out.
@@ -190,6 +193,14 @@ pub enum Quiet {
     /// hand. Such a note is shown under its own heading and again in the
     /// closing report.
     ByHand,
+    /// A write of the snapshot that is left out until the reader gives a
+    /// secret or decides something, or that names such a write. The short
+    /// plan lists these first, every one with its place.
+    HeldBack,
+    /// Data the tenant does not have or did not list, which was not
+    /// compared. The short plan lists these last and may give a count in
+    /// place of the collections of one API or folder.
+    TenantLacks,
 }
 
 /// Id and revision of tenant-level objects by API, collection, and name.
