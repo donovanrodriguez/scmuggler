@@ -2,9 +2,10 @@
 //! only that side holds, the two lines about one parent, and the delete
 //! notes.
 
-use super::item_26::Edit;
+use super::item_26::{set, Edit};
 use super::revrel::{
-    lan_of_the_second, lines, none, own_ids, rules_of_the_second, tenant_per, two_sets, two_sites,
+    exported, lan_of_the_second, lines, none, own_ids, rules_of_the_second, tenant, tenant_per,
+    two_sets, two_sites,
 };
 use super::*;
 
@@ -311,4 +312,79 @@ fn a_parent_without_a_line_of_the_comparison_keeps_the_note_of_the_planner() {
     let start = format!("? {SITE}: in the tenant and not in ");
     assert!(told[0].starts_with(&start), "{out}");
     assert!(told[0].contains("it is left alone"), "{out}");
+}
+
+/// `count` WAN networks next to the fixture's, named `example-wan-1` on.
+fn more_networks(count: usize) -> Edit {
+    (
+        "wannetworks",
+        Box::new(move |items| {
+            for n in 1..=count {
+                let mut other = items[0].clone();
+                set(&mut other, "name", json!(format!("example-wan-{n}")));
+                let id = format!("00000000-0000-4000-8000-00000000cc{n:02}");
+                set(&mut other, "id", json!(id));
+                items.push(other);
+            }
+        }),
+    )
+}
+
+/// The plan of an import that deletes `count` WAN networks from a tenant
+/// that did not list the WAN interfaces of its second site.
+fn deletes_next_to_unread_interfaces(count: usize) -> String {
+    let base = exported(&format!("unread2-deletes-{count}"), &[two_sites()], &none);
+    let edits = [two_sites(), more_networks(count)];
+    let (importer, _) = tenant("sdwan", &edits, &wan_of_the_second);
+    let (result, out, _) = run_with(&base.join("snap"), &[], false, Some(importer));
+    assert!(result.is_ok(), "{result:?}\n{out}");
+    out
+}
+
+/// The note about references that were not checked is one note for the
+/// collection that was not read, however many deletes it is about: it
+/// counts them and names them.
+#[test]
+fn the_deletes_whose_references_were_not_checked_share_one_note() {
+    let out = deletes_next_to_unread_interfaces(2);
+    assert_eq!(lines(&out, "delete tenant sdwan/wannetworks/").len(), 2);
+    let told = lines(&out, "were not checked");
+    assert_eq!(told.len(), 1, "{out}");
+    let start = "? tenant sdwan/site-waninterfaces: tenant:lab did not list it for \
+                 `example-sites-two` (the API refused that listing), so references from what \
+                 belongs there to the 2 object(s) this plan deletes were not checked: ";
+    assert!(told[0].starts_with(start), "{out}");
+    let end = "tenant sdwan/wannetworks/example-wan-1, tenant sdwan/wannetworks/example-wan-2 \
+               (the deletes stay planned)";
+    assert!(told[0].ends_with(end), "{out}");
+}
+
+/// Up to five deletes are named, and the others are counted.
+#[test]
+fn the_note_names_five_deletes_and_counts_the_others() {
+    let out = deletes_next_to_unread_interfaces(7);
+    assert_eq!(lines(&out, "delete tenant sdwan/wannetworks/").len(), 7);
+    let told = lines(&out, "were not checked");
+    assert_eq!(told.len(), 1, "{out}");
+    assert!(
+        told[0].contains("to the 7 object(s) this plan deletes"),
+        "{out}"
+    );
+    assert!(told[0].contains("example-wan-5, and 2 more (the"), "{out}");
+    assert!(!told[0].contains("example-wan-6"), "{out}");
+}
+
+/// One delete keeps its note, in the same form.
+#[test]
+fn one_delete_whose_references_were_not_checked_is_named() {
+    let out = deletes_next_to_unread_interfaces(1);
+    let told = lines(&out, "were not checked");
+    assert_eq!(told.len(), 1, "{out}");
+    assert!(
+        told[0].ends_with(
+            "to the 1 object(s) this plan deletes were not checked: tenant \
+             sdwan/wannetworks/example-wan-1 (the deletes stay planned)"
+        ),
+        "{out}"
+    );
 }

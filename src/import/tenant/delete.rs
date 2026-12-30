@@ -28,6 +28,10 @@ struct Deletes<'r> {
     /// How many objects of the collection at hand are left alone with each
     /// parent that stays, by the parent's name.
     left_with: BTreeMap<&'r str, usize>,
+    /// The planned deletes whose references from a collection were not
+    /// checked, because the tenant did not list that collection for some
+    /// of the objects it belongs to: by that collection, their labels.
+    unchecked: BTreeMap<&'static str, Vec<String>>,
 }
 
 /// The delete that is planned, with what every step reads.
@@ -50,8 +54,8 @@ struct Referrers {
     /// checked.
     unread: Vec<&'static str>,
     /// The collections the tenant did not list for some of the objects
-    /// they belong to, with those objects.
-    unread_for: Vec<(&'static str, Vec<String>)>,
+    /// they belong to.
+    unread_for: Vec<&'static str>,
 }
 
 /// Plans the deletes of an API, the last collection first, and puts the
@@ -80,10 +84,12 @@ pub(super) fn plan_deletes<'r>(
         staying,
         named_twice,
         left_with: BTreeMap::new(),
+        unchecked: BTreeMap::new(),
     };
     for c in cx.api.collections.iter().rev() {
         delete_collection(cx, st, &mut del, changes, c)?;
     }
+    note_unchecked(cx, st, &del.unchecked);
     release_before(cx, st, changes, first_delete);
     Ok(())
 }
@@ -238,6 +244,38 @@ fn delete_collection<'r>(
     Ok(())
 }
 
+/// One note for each collection that the tenant did not list for some of
+/// the objects it belongs to, about the planned deletes of what it can
+/// name: which objects those are, how many deletes, and the first of them.
+fn note_unchecked(cx: &ApiCx, st: &mut ApiState, unchecked: &BTreeMap<&'static str, Vec<String>>) {
+    let shown = |all: &[String], more: &str| {
+        let mut names: Vec<String> = all.iter().take(REFERRERS_SHOWN).cloned().collect();
+        match all.len().saturating_sub(REFERRERS_SHOWN) {
+            0 => {}
+            n => names.push(format!("{more} {n} more")),
+        }
+        names.join(", ")
+    };
+    for (referrer, labels) in unchecked {
+        let parents: Vec<String> = cx
+            .live
+            .unread_parents(cx.api.name, referrer)
+            .iter()
+            .map(|p| format!("`{}`", printable(p)))
+            .collect();
+        st.notes.push(format!(
+            "{}: {} did not list it for {} (the API refused that listing), so references from \
+             what belongs there to the {} object(s) this plan deletes were not checked: {} \
+             (the deletes stay planned)",
+            diff::tenant_subject(cx.api.name, Some(referrer)),
+            cx.live.shown(),
+            shown(&parents, "and"),
+            labels.len(),
+            shown(labels, "and")
+        ));
+    }
+}
+
 /// The collections below the object `name` of `c` that the tenant side
 /// did not read for it, because the API refused that listing.
 fn unread_below(cx: &ApiCx, c: &TenantCollection, name: &str) -> Vec<&'static str> {
@@ -312,24 +350,6 @@ fn delete_steps<'r>(
             live.shown()
         ));
     }
-    for (referrer, parents) in found.unread_for {
-        let shown: Vec<String> = parents
-            .iter()
-            .take(REFERRERS_SHOWN)
-            .map(|p| format!("`{}`", printable(p)))
-            .collect();
-        let more = match parents.len().saturating_sub(REFERRERS_SHOWN) {
-            0 => String::new(),
-            n => format!(" and {n} more"),
-        };
-        st.notes.push(format!(
-            "{}: {} did not list it for {}{more} (the API refused that listing), so references \
-             from what belongs there to {label} were not checked (the delete stays planned)",
-            diff::tenant_subject(api.name, Some(referrer)),
-            live.shown(),
-            shown.join(", ")
-        ));
-    }
     if !cx.usable(c, change.name) {
         st.problems.push(format!(
             "cannot delete {label}: the tenant listed no usable id for it"
@@ -361,6 +381,12 @@ fn delete_steps<'r>(
             at: cx.at(c, change, revision),
             id: stored.id.clone(),
         });
+    }
+    for referrer in found.unread_for {
+        del.unchecked
+            .entry(referrer)
+            .or_default()
+            .push(label.clone());
     }
     if !c.notes.delete_effect.is_empty() {
         st.notes.push(format!(
@@ -519,7 +545,7 @@ fn referrers(
     // Stored revisions of remaining objects that name it.
     let mut revisions_naming: Vec<String> = Vec::new();
     let mut unread: Vec<&'static str> = Vec::new();
-    let mut unread_for: Vec<(&'static str, Vec<String>)> = Vec::new();
+    let mut unread_for: Vec<&'static str> = Vec::new();
     for referrer in api.collections {
         let by_name = referrer.names.iter().any(|(_, to)| *to == c.name);
         let by_id = referrer
@@ -546,9 +572,8 @@ fn referrers(
             unread.push(referrer.name);
             continue;
         };
-        let parents = cx.live.unread_parents(api.name, referrer.name);
-        if !parents.is_empty() {
-            unread_for.push((referrer.name, parents.to_vec()));
+        if !cx.live.unread_parents(api.name, referrer.name).is_empty() {
+            unread_for.push(referrer.name);
         }
         let names_it = |v: &Value| {
             let by_ref = referrer
