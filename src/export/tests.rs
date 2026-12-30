@@ -4170,8 +4170,19 @@ fn a_pull_with_workers_gives_the_same_snapshot_as_one_without() {
         .iter()
         .any(|u| u.ends_with("/general-settings?folder=Prisma%20Access")));
 
+    let cursor_gate = t
+        .api_requests("browser")
+        .first()
+        .map(|r| r.url.clone())
+        .unwrap();
     for jobs in [1, 4] {
         let workers = ByUrl::default();
+        let absent = (404, String::new());
+        workers
+            .answers
+            .lock()
+            .unwrap()
+            .insert(cursor_gate.clone(), absent);
         for (c, url) in shaped.iter().zip(&shaped_urls) {
             let empty = (200, client::answer_of(c, &[]));
             workers.answers.lock().unwrap().insert(url.clone(), empty);
@@ -4207,6 +4218,11 @@ fn a_pull_with_workers_gives_the_same_snapshot_as_one_without() {
         seen.sort();
         let mut wanted = urls.clone();
         wanted.extend(shaped_urls.iter().cloned());
+        // With more than one job the first listing of an API with cursor
+        // listings is asked ahead too; this tenant lacks the product.
+        if jobs > 1 {
+            wanted.push(cursor_gate.clone());
+        }
         wanted.sort();
         assert_eq!(
             seen, wanted,
@@ -10762,7 +10778,16 @@ mod tenant_first_pages {
                         "{}",
                         api.name
                     );
-                    assert!(main.seen().contains(&first), "{}: {first}", api.name);
+                    // The first listing of an API whose cursor listings
+                    // are followed is asked by the worker, and only that
+                    // one until it answered.
+                    let followed = api.name == "browser" && jobs > 1;
+                    assert_eq!(
+                        main.seen().contains(&first),
+                        !followed,
+                        "{}: {first}",
+                        api.name
+                    );
                 }
             }
         }
@@ -10816,7 +10841,16 @@ mod tenant_first_pages {
             log.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
         in_order.sort();
         assert_eq!(asked, in_order);
-        for name in ["adns", "sdwan", "browser", "dlp"] {
+        // The one request of the browser API is its first listing, which
+        // the worker that follows its cursor listings asks for.
+        let browser: Vec<String> = workers
+            .seen()
+            .into_iter()
+            .filter(|k| of_api(&scope::BROWSER, k))
+            .collect();
+        assert_eq!(browser.len(), 1, "{browser:?}");
+        assert!(!main.seen().iter().any(|k| of_api(&scope::BROWSER, k)));
+        for name in ["adns", "sdwan", "dlp"] {
             let api = scope::api(name).unwrap();
             assert!(
                 !workers.seen().iter().any(|k| of_api(api, k)),
@@ -10825,6 +10859,197 @@ mod tenant_first_pages {
             );
         }
         assert!(workers.seen().iter().any(|k| of_api(&scope::IOT, k)));
+    }
+
+    /// Queues the fixtures of every product API, with the browser's
+    /// application listing in three cursor pages.
+    fn with_a_long_cursor_listing(t: &FakeTransport) {
+        let app = |n: usize, kind: &str| {
+            json!({"id": (format!("00000000-0000-4000-8000-0000000009{n:02}")),
+                "name": (format!("app-{n}")), "type": kind, "classification": "Sanctioned",
+                "tags": []})
+        };
+        let page = |items: Vec<Value>, next: Option<&str>| {
+            let mut info = json!({"hasNextPage": (next.is_some()), "totalCount": 5});
+            if let (Value::Object(fields), Some(next)) = (&mut info, next) {
+                fields.insert("cursor".to_string(), Value::from(next));
+            }
+            json!({"pageInfo": (info), "data": (Value::Array(items))}).to_string()
+        };
+        for api in &TENANT_APIS[2..] {
+            for (name, c, body) in fixtures::listings().into_iter().filter(|f| f.0 == api.name) {
+                if (*name, *c) != ("browser", "applications") {
+                    t.respond_api(name, 200, body);
+                    continue;
+                }
+                let first = vec![app(1, "private"), app(2, "catalog")];
+                t.respond_api(name, 200, &page(first, Some("c1")));
+                let second = vec![app(3, "catalog"), app(4, "custom")];
+                t.respond_api(name, 200, &page(second, Some("c2")));
+                t.respond_api(name, 200, &page(vec![app(5, "catalog")], None));
+            }
+        }
+    }
+
+    /// A cursor listing that a worker follows ahead gives the pull that
+    /// the same answers give in order: the same files, manifest, warnings
+    /// in the same order, ids, and left-out keys, from the same requests.
+    #[test]
+    fn a_pull_that_follows_a_cursor_listing_ahead_gives_what_the_pull_in_order_gives() {
+        let (expected, log) = recorded(&with_a_long_cursor_listing);
+        let apps = format!(
+            "GET {}{}?",
+            scope::BROWSER.base_url,
+            scope::BROWSER.collection("applications").unwrap().list_path
+        );
+        let in_order: Vec<String> = log.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+        let pages = in_order.iter().filter(|k| k.starts_with(&apps)).count();
+        assert_eq!(pages, 3, "the recorded run paged the listing");
+        assert!(files_text(&expected).contains("app-4"));
+        for jobs in [1, 2, 4] {
+            let (pulled, main, workers) = replayed(&log, jobs);
+            let why = format!("jobs {jobs}");
+            same(&pulled, &expected, &why);
+            assert_eq!(pulled.files, expected.files, "{why}");
+            assert_eq!(pulled.warnings, expected.warnings, "{why}");
+            assert_eq!(pulled.left_out, expected.left_out, "{why}");
+            assert_eq!(pulled.unserved, expected.unserved, "{why}");
+            let mut manifest = pulled.manifest.clone();
+            manifest.exported_at = expected.manifest.exported_at.clone();
+            assert_eq!(format!("{manifest:?}"), format!("{:?}", expected.manifest));
+            let mut asked = main.seen();
+            asked.extend(workers.seen());
+            asked.sort();
+            let mut sorted = in_order.clone();
+            sorted.sort();
+            assert_eq!(asked, sorted, "{why}: the same requests, each once");
+            let by_worker = workers
+                .seen()
+                .iter()
+                .filter(|k| k.starts_with(&apps))
+                .count();
+            assert_eq!(by_worker, if jobs > 1 { 3 } else { 0 }, "{why}");
+            assert!(workers.other_headers.lock().unwrap().is_empty());
+        }
+    }
+
+    /// A pull of the whole tenant in order by `client_of`, and the same
+    /// pull with workers; the result is what the workers asked for.
+    fn followed_by(
+        prepare: &dyn Fn(&FakeTransport),
+        client_of: &dyn Fn(ScmClient) -> ScmClient,
+    ) -> Vec<String> {
+        let t = FakeTransport::default();
+        t.respond(200, &token_body("tok-1", 900));
+        t.respond(200, &folder_listing(&[("Shared", "")]));
+        for c in EXPORT_PATHS {
+            t.respond(200, &one_rule_or_object(c, "a"));
+        }
+        prepare(&t);
+        let log = Log::default();
+        let recording = Recording {
+            inner: t,
+            log: log.clone(),
+        };
+        let auth = || authenticator(&FakeClock::new());
+        let mut plain = client_of(ScmClient::new(Box::new(recording), auth()));
+        let expected = pull(&mut plain, "0", &[], &DEFAULT, Purpose::Diff).unwrap();
+        let main = Replay::of(&log);
+        let workers = main.sharing();
+        let shared = workers.clone();
+        let factory: client::TransportFactory =
+            Box::new(move || Ok(Box::new(shared.clone()) as Box<dyn Transport>));
+        let client = ScmClient::new(Box::new(main.clone()), auth()).with_workers(factory, 3);
+        let mut client = client_of(client);
+        let pulled = pull(&mut client, "0", &[], &DEFAULT, Purpose::Diff).unwrap();
+        same(&pulled, &expected, "with workers");
+        let mut asked = main.seen();
+        asked.extend(workers.seen());
+        asked.sort();
+        let mut in_order: Vec<String> =
+            log.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+        in_order.sort();
+        assert_eq!(asked, in_order);
+        workers.seen()
+    }
+
+    /// Nothing is followed ahead for an API the pull does not read: one
+    /// the subscription does not list, one `--tenant-api` leaves out, and
+    /// one the other side of a comparison does not hold.
+    #[test]
+    fn a_listing_is_followed_only_for_an_api_the_pull_reads() {
+        let of_browser =
+            |seen: &[String]| seen.iter().filter(|k| of_api(&scope::BROWSER, k)).count();
+        let read = followed_by(&with_a_long_cursor_listing, &|c| c);
+        assert!(of_browser(&read) > 3, "{read:?}");
+
+        let unlicensed = followed_by(
+            &|t| {
+                t.respond_subscription(200, r#"[{"app_id": "dlp"}]"#);
+                fixtures::queue(t, "dlp");
+            },
+            &|c| c,
+        );
+        assert_eq!(of_browser(&unlicensed), 0, "{unlicensed:?}");
+
+        let unnamed = followed_by(&|t| fixtures::queue(t, "dlp"), &|c| {
+            c.with_tenant_apis(&["dlp".to_string()])
+        });
+        assert_eq!(of_browser(&unnamed), 0, "{unnamed:?}");
+
+        let named = followed_by(&with_a_long_cursor_listing, &|c| {
+            c.with_tenant_apis(&["browser".to_string()])
+        });
+        assert!(of_browser(&named) > 3, "{named:?}");
+
+        let not_held = followed_by(&|t| fixtures::queue(t, "dlp"), &|c| {
+            c.with_compared_apis(vec!["setup".to_string(), "dlp".to_string()])
+        });
+        assert_eq!(of_browser(&not_held), 0, "{not_held:?}");
+    }
+
+    /// A pull that fails while a worker follows a listing leaves none of
+    /// that worker's answers in the client.
+    #[test]
+    fn a_pull_that_fails_leaves_nothing_of_a_followed_listing_behind() {
+        let (_, log) = recorded(&with_a_long_cursor_listing);
+        let browser = &scope::BROWSER;
+        let apps = browser.collection("applications").unwrap();
+        let at = format!("GET {}{}?", browser.base_url, apps.list_path);
+        // An API that is read before the browser's fails, so the pull
+        // ends while every followed page still waits.
+        let dlp = &scope::DLP;
+        let position = |api: &scope::TenantApi| TENANT_APIS.iter().position(|a| a.name == api.name);
+        assert!(position(dlp) < position(browser));
+        let mut hit = false;
+        for (key, answer) in log.lock().unwrap().iter_mut() {
+            if of_api(dlp, key) {
+                answer.status = 500;
+                answer.body = b"down".to_vec();
+                hit = true;
+            }
+        }
+        assert!(hit);
+        let main = Replay::of(&log);
+        let workers = main.sharing();
+        let shared = workers.clone();
+        let factory: client::TransportFactory =
+            Box::new(move || Ok(Box::new(shared.clone()) as Box<dyn Transport>));
+        let mut client = ScmClient::new(Box::new(main.clone()), authenticator(&FakeClock::new()))
+            .with_region(Some("americas".to_string()))
+            .with_workers(factory, 3);
+        let failed = pull(
+            &mut client,
+            "0",
+            &[],
+            &DEFAULT,
+            Purpose::Export { previous: None },
+        );
+        assert!(failed.is_err());
+        let asked = |m: &Replay| m.seen().iter().filter(|k| k.starts_with(&at)).count();
+        assert_eq!(asked(&main), 0);
+        let _ = client.list_tenant(browser, apps);
+        assert!(asked(&main) > 0, "answered from what a worker left");
     }
 
     /// Review (`revpages`): a pull that fails in the middle of an API

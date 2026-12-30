@@ -161,6 +161,11 @@ and takes about 170 seconds with the default: 15 folders with up to
 133 collections each, and eleven snippets with 123 collections each. Before
 snippets were read for more than their rules it sent 2,086 requests in about
 130 seconds.
+With two or more jobs, one more connection reads the long listings of a
+tenant-level product whose pages must be asked for one after the other (the
+application catalog of Prisma Access Browser) while the folders and snippets
+are read, so one request more than N can be under way. Nothing is asked
+that the run would not ask anyway, and the result is the same.
 The API's rate limit is not documented; no request was refused for its rate
 in these runs. Lower the number if you see `retrying` lines.
 

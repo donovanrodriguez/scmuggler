@@ -131,13 +131,7 @@ impl ScmClient {
         // request of an API with a session call goes ahead only with the
         // token that call was made with.
         let sessions = &self.sessions;
-        wanted.retain(|url| {
-            crate::scope::TENANT_APIS.iter().all(|api| {
-                api.session_path.is_none()
-                    || !url.starts_with(&format!("{}{}/", api.base_url, api.prefix))
-                    || sessions.get(api.name) == Some(&token)
-            })
-        });
+        wanted.retain(|url| super::follow::session_made(sessions, url, &token));
         if wanted.len() < 2 {
             return Ok(Vec::new());
         }

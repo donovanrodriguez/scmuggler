@@ -6,7 +6,7 @@ use super::rulebases::{
     content_warning, inferred_rules, list_rulebases, position_warning, rulebase, split_position,
     Listed,
 };
-use super::tenant::{named_definitions, pull_tenant};
+use super::tenant::{follow_listings_ahead, named_definitions, pull_tenant};
 use super::time::{rfc3339_utc, unix_now};
 use super::{
     bound_note, collections_left_out, device_warning, drop_device_items, ensure_predefined_kept,
@@ -157,7 +157,7 @@ impl<'a> PullCx<'a> {
     /// Whether this pull reads the tenant-level APIs. Tenant-level config
     /// belongs to no folder, so a pull that is limited to some folders
     /// leaves it out.
-    fn reads_tenant_level(&self) -> bool {
+    pub(super) fn reads_tenant_level(&self) -> bool {
         self.whole()
             && !self.by_snippet()
             && (self.only.is_empty() || self.wanted.tenant_with_folders)
@@ -1601,15 +1601,36 @@ impl TenantScope {
     }
 }
 
-/// Reads the tenant level as far as `scope` says. The subscription is read
-/// first, when every API is read and none is named, to leave out the
-/// products the tenant does not have.
+/// Which products the tenant has, from its subscription, for a pull that
+/// reads every tenant-level API: the ones it lacks are left out. A failure
+/// says nothing about any product, so every API is asked then. Named APIs
+/// are read whatever the subscription says, so it is read only when no
+/// API is named.
+fn licensed_products(client: &mut ScmClient, cx: &PullCx) -> Option<BTreeSet<String>> {
+    if !cx.reads_tenant_level() || !cx.named_apis.is_empty() {
+        return None;
+    }
+    match client.licensed_apps() {
+        Ok(apps) => Some(apps),
+        Err(e) => {
+            eprintln!(
+                "note: the subscription's list of products could not be read ({e}); every \
+                 tenant-level API is asked"
+            );
+            None
+        }
+    }
+}
+
+/// Reads the tenant level as far as `scope` says, without the products
+/// that `licensed` says the tenant does not have.
 fn read_tenant_level(
     client: &mut ScmClient,
     cx: &PullCx,
     out: &mut PullOut,
     work: &mut Working,
     scope: TenantScope,
+    licensed: Option<&BTreeSet<String>>,
 ) -> Result<Option<Vec<snapshot::TenantEntry>>> {
     let read_tenant = matches!(scope, TenantScope::Apis);
     if !read_tenant && !cx.named_apis.is_empty() {
@@ -1618,25 +1639,8 @@ fn read_tenant_level(
              limited with --folder, --snippet, or --collection)"
         );
     }
-    // Which products the tenant has, from its subscription. A failure says
-    // nothing about any product, so every API is asked then. Named APIs are
-    // read whatever the subscription says, so it is read only when no API is
-    // named.
-    let licensed = match read_tenant && cx.named_apis.is_empty() {
-        false => None,
-        true => match client.licensed_apps() {
-            Ok(apps) => Some(apps),
-            Err(e) => {
-                eprintln!(
-                    "note: the subscription's list of products could not be read ({e}); every \
-                     tenant-level API is asked"
-                );
-                None
-            }
-        },
-    };
     Ok(match scope {
-        TenantScope::Apis => Some(pull_tenant(client, cx, out, work, licensed.as_ref())?),
+        TenantScope::Apis => Some(pull_tenant(client, cx, out, work, licensed)?),
         TenantScope::NamedSnippets(raw) => Some(vec![named_definitions(
             raw,
             &cx.wanted.only_snippets,
@@ -1720,6 +1724,21 @@ pub fn pull(
     wanted: &Wanted,
     purpose: Purpose,
 ) -> Result<Pulled> {
+    let pulled = pull_all(client, tsg_id, only, wanted, purpose);
+    // The worker that read listings ahead ends with the pull, however the
+    // pull ended, and nothing it kept stays.
+    client.stop_following();
+    pulled
+}
+
+/// The phases of `pull`.
+fn pull_all(
+    client: &mut ScmClient,
+    tsg_id: &str,
+    only: &[String],
+    wanted: &Wanted,
+    purpose: Purpose,
+) -> Result<Pulled> {
     let cx = PullCx::new(client, tsg_id, only, wanted, &purpose);
     let mut out = PullOut::default();
     let mut work = Working::new(&cx)?;
@@ -1743,6 +1762,11 @@ pub fn pull(
     list_setup_ahead(client, &cx, &mut work, &listing)?;
     let locked = locked_snippets(client, &cx, &work, definitions.as_deref())?;
     let prep = Prepared::of(&found, named, locked);
+    // The subscription is read before the folders, so that the long
+    // listings of the tenant level can be read ahead while the folders
+    // and snippets are read.
+    let licensed = licensed_products(client, &cx);
+    follow_listings_ahead(client, &cx, &work, licensed.as_ref())?;
     for (folder, dir) in selected.iter().zip(dirs) {
         read_folder(client, &cx, &prep, &mut out, &mut work, (folder, dir))?;
     }
@@ -1763,7 +1787,7 @@ pub fn pull(
         read_snippet(client, &cx, &mut out, &mut work, &mut snippet_dirs, name)?;
     }
     let scope = TenantScope::of(&cx, definitions);
-    let tenant = read_tenant_level(client, &cx, &mut out, &mut work, scope)?;
+    let tenant = read_tenant_level(client, &cx, &mut out, &mut work, scope, licensed.as_ref())?;
     if cx.records_left_out() {
         record_read_collections(&mut out, tenant.as_deref());
     }

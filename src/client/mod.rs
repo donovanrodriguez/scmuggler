@@ -36,6 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 mod collection;
+mod follow;
 mod list;
 mod registry;
 mod send;
@@ -43,6 +44,8 @@ mod tenant;
 mod write;
 
 pub use collection::*;
+use follow::Follower;
+pub use follow::Following;
 use list::*;
 pub use registry::*;
 use send::*;
@@ -312,7 +315,7 @@ fn worker_transport() -> Result<RetryTransport<Traced<ReqwestTransport>>, HttpEr
 
 /// Makes one more transport of the kind the client sends through, for a
 /// worker thread of `ScmClient::prefetch`.
-pub type TransportFactory = Box<dyn Fn() -> Result<Box<dyn Transport>, HttpError> + Sync>;
+pub type TransportFactory = Box<dyn Fn() -> Result<Box<dyn Transport>, HttpError> + Send + Sync>;
 
 /// List requests `ScmClient::prefetch` sends at the same time unless
 /// `--jobs` says otherwise.
@@ -337,11 +340,14 @@ pub struct ScmClient {
     auth: Authenticator,
     /// `None` for a client that sends everything in order, as every test
     /// client does.
-    workers: Option<TransportFactory>,
+    workers: Option<std::sync::Arc<TransportFactory>>,
     jobs: usize,
     /// Answers to the first page of list requests, by URL, fetched ahead
     /// by `prefetch`. `send_to` takes an answer from here once.
     prefetched: std::collections::HashMap<String, Result<Response, HttpError>>,
+    /// The worker that reads cursor listings ahead (`follow_ahead`), with
+    /// the answers it kept. `send_to` takes those like the ones above.
+    follower: Option<Follower>,
     /// The size of the predefined catalog of each collection that has one
     /// (`Collection::catalog`), asked once per run.
     catalogs: std::collections::HashMap<&'static str, usize>,
@@ -411,9 +417,9 @@ impl ScmClient {
         );
         let transport = production_transport()?;
         let mut client = Self::new(Box::new(transport), auth).with_region(tenant.region.clone());
-        client.workers = Some(Box::new(|| {
+        client.workers = Some(std::sync::Arc::new(Box::new(|| {
             worker_transport().map(|t| Box::new(t) as Box<dyn Transport>)
-        }));
+        })));
         client.interrupt = crate::interrupt::Interrupt::of_the_process();
         Ok(client)
     }
@@ -422,7 +428,7 @@ impl ScmClient {
     /// for tests outside this module.
     #[cfg(test)]
     pub fn with_workers(mut self, factory: TransportFactory, jobs: usize) -> Self {
-        self.workers = Some(factory);
+        self.workers = Some(std::sync::Arc::new(factory));
         self.jobs = jobs;
         self
     }
@@ -476,6 +482,7 @@ impl ScmClient {
             reading: false,
             jobs: DEFAULT_JOBS,
             prefetched: std::collections::HashMap::new(),
+            follower: None,
             catalogs: std::collections::HashMap::new(),
             served: BTreeMap::new(),
             unset_answer: false,
@@ -697,6 +704,10 @@ mod pages;
 /// Review of the answers fetched ahead beyond first pages.
 #[cfg(test)]
 mod revpages;
+
+/// Cursor listings that a worker follows ahead.
+#[cfg(test)]
+mod follows;
 
 /// Review of the migration fixes of 2026-12-29.
 #[cfg(test)]

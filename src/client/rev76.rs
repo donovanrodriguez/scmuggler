@@ -125,9 +125,9 @@ fn rev76_mut_an_unserved_path_is_not_fetched_ahead_for_the_next_folder() {
     let workers = Workers::default();
     let mut c = client(&t, 200);
     let shared = workers.clone();
-    c.workers = Some(Box::new(move || {
+    c.workers = Some(std::sync::Arc::new(Box::new(move || {
         Ok(Box::new(shared.clone()) as Box<dyn Transport>)
-    }));
+    })));
     c.jobs = 2;
     let of = |name: &str| collection_named(name).unwrap().1;
     let (steering, templates, tags) = (of("steering-rules"), of("ha-templates"), of("tags"));
