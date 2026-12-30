@@ -258,25 +258,98 @@ pub(super) fn ensure_replaceable(out: &Path, tsg_id: &str) -> Result<Option<Mani
     Ok(Some(manifest))
 }
 
-/// A directory with entries at `<out>.old-<pid>` is what an earlier swap
-/// left when it stopped half way: the entries of the previous snapshot that
-/// were moved out of `out`. An export never removes it, so it stops before
-/// the token request when it finds one.
+/// A directory with entries at `<out>.old-<digits>` is what an earlier run
+/// left when it stopped while it moved entries: the entries of the previous
+/// snapshot that were moved out of `out`. The digits are the process id of
+/// that run, so every such sibling is looked for, not only the one this
+/// process would make. An export never removes one, so it stops before the
+/// token request when it finds one.
 fn ensure_no_backup(out: &Path) -> Result<()> {
-    let backup = sibling(out, "old")?;
-    let holds_entries = std::fs::symlink_metadata(&backup).is_ok_and(|m| m.is_dir())
-        && std::fs::read_dir(&backup).map_or(true, |mut d| d.next().is_some());
-    if holds_entries {
-        bail!(
-            "{} is there and not empty; an earlier run that stopped half way left entries of \
-             the previous snapshot in it. When {} holds no {}, move them back to restore that \
-             snapshot; otherwise move what you need out of it. Then remove it and run again",
-            backup.display(),
-            out.display(),
-            snapshot::MANIFEST
-        );
-    }
-    Ok(())
+    let backups = leftovers(out, "old");
+    let Some(first) = backups.first() else {
+        return Ok(());
+    };
+    let whole =
+        out.join(snapshot::MANIFEST).is_file() || out.join(snapshot::OLD_MANIFEST).is_file();
+    let advice = match whole {
+        false => format!(
+            "{} holds no {}, so the previous snapshot is in there: move them back to restore \
+             it (`mv {}/* {}/`, and the entries of its `{}` and `{}` directories one by one \
+             when {} still holds those), then remove the directory and run again",
+            shown(out),
+            snapshot::MANIFEST,
+            shown(first),
+            shown(out),
+            snapshot::SNIPPETS_DIR,
+            snapshot::TENANT_DIR,
+            shown(out)
+        ),
+        true => format!(
+            "{} holds a whole snapshot, so nothing has to be restored; to go back to the \
+             snapshot before it, move them back to restore it, and otherwise move what you \
+             need out of the directory. Then remove it and run again",
+            shown(out)
+        ),
+    };
+    let more = match backups.len() {
+        1 => String::new(),
+        n => format!(" ({} more such directories are next to it)", n - 1),
+    };
+    let staged = leftovers(out, "partial");
+    let staged = match staged.first() {
+        Some(dir) => format!(
+            ". {} is the staging directory of such a run; delete it when no export into {} \
+             is running",
+            shown(dir),
+            shown(out)
+        ),
+        None => String::new(),
+    };
+    bail!(
+        "{} is there and not empty{more}; an earlier run that stopped half way left entries \
+         of the previous snapshot in it. {advice}{staged}",
+        shown(first)
+    );
+}
+
+fn shown(path: &Path) -> String {
+    text::printable(&path.display().to_string())
+}
+
+/// The siblings `<out>.<tag>-<digits>` that are real directories with
+/// entries, sorted. A link is never one. A sibling that cannot be read
+/// counts as holding entries.
+fn leftovers(out: &Path, tag: &str) -> Vec<PathBuf> {
+    let Some(name) = out.file_name() else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.{tag}-", name.to_string_lossy());
+    let parent = match out.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let mut found: Vec<PathBuf> = std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.strip_prefix(&prefix)
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(|entry| out.with_file_name(entry.file_name()))
+        .collect();
+    // The parent may not be readable; the directory of this process is
+    // looked at all the same.
+    found.extend(sibling(out, tag));
+    found.sort();
+    found.dedup();
+    found.retain(|dir| {
+        std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+            && std::fs::read_dir(dir).map_or(true, |mut d| d.next().is_some())
+    });
+    found
 }
 
 /// False when the directory's mode has no write bit for its owner. Then

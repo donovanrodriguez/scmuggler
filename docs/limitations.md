@@ -440,8 +440,9 @@ and other shapes](collections.md#settings-and-other-shapes)). A snapshot made be
 - A snapshot file larger than 256 MiB, and a symbolic link anywhere inside
   a snapshot directory, are refused (see [Snapshot
   format](snapshot-format.md#reading-a-snapshot)).
-- An export stops while `<out>.old-<pid>` holds entries from an earlier
-  run that stopped half way; move them back or out of it and remove it.
+- An export stops while a directory `<out>.old-<digits>` next to `--out`
+  holds entries from an earlier run that stopped half way, whichever
+  process left it; move them back or out of it and remove it.
 - An object of a folder or snippet listing that carries a `device` key is
   left out of every snapshot, with a warning that counts it.
 - A `diff` of two directories, one of which holds only named snippets,

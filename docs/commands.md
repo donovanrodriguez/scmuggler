@@ -329,10 +329,15 @@ Exporting into a directory that already holds a snapshot follows these rules:
   `*.old-*/`.
 - When a run was killed while the entries were moved, or a failed move
   could not be undone, `--out` holds no `manifest.yaml` and the entries of
-  the previous snapshot that were moved away are in `<out>.old-<pid>`;
-  move them back to restore it. A later export into the same `--out` stops
-  before it asks for a token while that directory exists and is not empty,
-  so nothing you still need is removed. An empty one is removed.
+  the previous snapshot that were moved away are in `<out>.old-<pid>`,
+  where `<pid>` is the process id of that run; move them back to restore
+  it. A later export into the same `--out` looks for every directory
+  `<out>.old-<digits>` next to `--out`, whichever run left it, and stops
+  before it asks for a token while one of them holds entries. Its message
+  names the directory, says how to restore the snapshot, and names a
+  leftover `<out>.partial-<digits>` directory when there is one. Nothing
+  in such a directory is removed by a later run. An empty
+  `<out>.old-<pid>` of the run's own process id is removed.
 
 ### Predefined content
 
