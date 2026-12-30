@@ -115,6 +115,62 @@ fn rev5c_a_delete_that_a_left_alone_object_names_does_not_fail_the_plan() {
     assert!(entry_goes || !zone_goes, "{out}");
 }
 
+/// What the fix does in that case: the zone is left alone with a line
+/// that names the entry and the listing the API refused, and nothing
+/// tells the user to change the snapshot's source.
+#[test]
+fn what_an_object_left_for_a_refused_listing_names_is_left_with_a_line() {
+    let (result, out) = plan(
+        "zone-unread-line",
+        (vec![two_sites()], &none, &no_zone_of_the_second),
+        (
+            vec![two_sites(), zone_b()],
+            &lan_of_the_second,
+            &zone_b_of_the_second,
+        ),
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(lines(&out, "delete tenant sdwan/").is_empty(), "{out}");
+    let told = lines(&out, &format!("? {ZONE_B}: "));
+    assert_eq!(told.len(), 1, "{out}");
+    assert!(
+        told[0].contains(&format!("still named by {ENTRY}")),
+        "{out}"
+    );
+    assert!(
+        told[0].contains("tenant:lab did not list `site-lannetworks`"),
+        "{out}"
+    );
+    assert!(told[0].contains("left alone too"), "{out}");
+    assert!(!out.contains("snapshot's source"), "{out}");
+}
+
+/// The same for what belongs to a parent that is left alone: the tenant
+/// alone holds the second site, whose WAN interfaces it could not list,
+/// and a zone that the site's entry names. The site stays, its entry
+/// stays with it, and the zone stays with a line; the plan does not fail.
+#[test]
+fn what_the_parts_of_a_parent_left_for_a_refused_listing_name_is_left_too() {
+    let wan = |c: &str, n: usize| c == "site-waninterfaces" && n == 1;
+    let (result, out) = plan(
+        "zone-of-a-left-site",
+        (Vec::new(), &none, &own_ids),
+        (vec![two_sites(), zone_b()], &wan, &zone_b_of_the_second),
+    );
+    assert!(result.is_ok(), "{result:?}\n{out}");
+    assert!(lines(&out, "delete tenant sdwan/").is_empty(), "{out}");
+    let told = lines(&out, &format!("? {ZONE_B}: "));
+    assert_eq!(told.len(), 1, "{out}");
+    assert!(
+        told[0].contains(&format!("still named by {ENTRY}")),
+        "{out}"
+    );
+    assert!(
+        told[0].contains("tenant:lab did not list `site-waninterfaces`"),
+        "{out}"
+    );
+}
+
 const SITE: &str = "tenant sdwan/sites/example-sites-two";
 
 /// A site that only the snapshot holds, whose WAN interfaces the export
@@ -140,6 +196,26 @@ fn rev5c_the_line_of_a_parent_that_the_plan_creates_does_not_say_it_is_not_creat
         "the plan creates the site, and its line says: {}",
         told[0]
     );
+}
+
+/// The line of such a parent says what an import does write and how to
+/// get the rest: by exporting the snapshot again.
+#[test]
+fn the_line_of_a_parent_the_snapshot_read_in_part_says_to_export_again() {
+    let wan = |c: &str, n: usize| c == "site-waninterfaces" && n == 1;
+    let (result, out) = plan(
+        "site-again",
+        (vec![two_sites()], &wan, &own_ids),
+        (Vec::new(), &none, &own_ids),
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let told = lines(&out, &format!("? {SITE}: "));
+    assert_eq!(told.len(), 1, "{out}");
+    assert!(
+        told[0].contains("writes the object and what was read for it"),
+        "{out}"
+    );
+    assert!(told[0].contains("export it again"), "{out}");
 }
 
 /// Control: the same line for a site only the tenant holds is right: the

@@ -23,7 +23,10 @@ struct Deletes<'r> {
     /// place in the changes of the API.
     named_twice: BTreeSet<usize>,
     /// The objects the snapshot holds another object of the same name
-    /// for, which the comparison took apart from the tenant's.
+    /// for, which the comparison took apart from the tenant's
+    /// (`diff::apart_by_standing`). The plan never creates that other
+    /// object while the tenant's has the name (`guard::twin`), so the
+    /// tenant's object keeps the name and is not deleted.
     twins: BTreeSet<(&'static str, String)>,
     /// How many objects of the collection at hand are left alone with each
     /// parent that stays, by the parent's name.
@@ -32,7 +35,16 @@ struct Deletes<'r> {
     /// checked, because the tenant did not list that collection for some
     /// of the objects it belongs to: by that collection, their labels.
     unchecked: BTreeMap<&'static str, Vec<String>>,
+    /// The objects only the tenant holds that are left alone because the
+    /// tenant read did not list a collection in whole, with that
+    /// collection: what the comparison left, what belongs to a parent
+    /// with an unread listing, and what such an object names.
+    unread: Unread,
 }
+
+/// Objects by collection and name, each with a collection the tenant read
+/// did not list in whole.
+type Unread = BTreeMap<(&'static str, String), &'static str>;
 
 /// The delete that is planned, with what every step reads.
 struct Deleting<'c, 'r> {
@@ -56,6 +68,11 @@ struct Referrers {
     /// The collections the tenant did not list for some of the objects
     /// they belong to.
     unread_for: Vec<&'static str>,
+    /// Objects that name this one and are left alone because the tenant
+    /// read did not list a collection in whole: their labels, and the
+    /// first such collection.
+    left_unread: Vec<String>,
+    not_listed: Option<&'static str>,
 }
 
 /// Plans the deletes of an API, the last collection first, and puts the
@@ -72,12 +89,12 @@ pub(super) fn plan_deletes<'r>(
         .filter(|ch| ch.kind == Kind::Delete)
         .map(|ch| (ch.c.name, ch.name))
         .collect();
-    let (staying, named_twice) = staying(cx, changes, &st.written)?;
-    let twins = changes
+    let twins: BTreeSet<(&'static str, String)> = changes
         .iter()
         .filter(|ch| ch.kind == Kind::Create && ch.c.plan.standing.is_some())
         .map(|ch| (ch.c.name, ch.name.to_string()))
         .collect();
+    let (staying, named_twice, unread) = staying(cx, changes, &twins)?;
     let mut del = Deletes {
         twins,
         deleting,
@@ -85,6 +102,7 @@ pub(super) fn plan_deletes<'r>(
         named_twice,
         left_with: BTreeMap::new(),
         unchecked: BTreeMap::new(),
+        unread,
     };
     for c in cx.api.collections.iter().rev() {
         delete_collection(cx, st, &mut del, changes, c)?;
@@ -103,18 +121,10 @@ type Named<'r> = BTreeSet<(&'static str, &'r str)>;
 fn staying<'r>(
     cx: &ApiCx,
     changes: &[TenantChange<'r>],
-    written: &[&TenantChange],
-) -> Result<(Named<'r>, BTreeSet<usize>)> {
+    twins: &BTreeSet<(&'static str, String)>,
+) -> Result<(Named<'r>, BTreeSet<usize>, Unread)> {
     let api = cx.api;
     let mut named_twice = BTreeSet::new();
-    let creates =
-        |all: &mut dyn Iterator<Item = &TenantChange>| -> BTreeSet<(&'static str, String)> {
-            all.filter(|ch| ch.kind == Kind::Create)
-                .map(|ch| (ch.c.name, ch.name.to_string()))
-                .collect()
-        };
-    let wanted = creates(&mut changes.iter());
-    let made = creates(&mut written.iter().copied());
     // The objects the snapshot lacks that stay in the tenant all the same,
     // because the tool never deletes them. What belongs to such an object
     // (`within`) stays with it: the snapshot says nothing about the parent,
@@ -134,10 +144,16 @@ fn staying<'r>(
                 || cx.held_back(ch.c, ch.name).is_some()
                 || !ch.c.name_ok(ch.name)
                 || !unread_below(cx, ch.c, ch.name).is_empty()
-                || namesake_not_created(ch, &wanted, &made)
+                || twins.contains(&(ch.c.name, ch.name.to_string()))
         })
         .map(|ch| (ch.c.name, ch.name))
         .collect();
+    let mut unread = cx.left_unread.clone();
+    for ch in changes.iter().filter(|ch| ch.kind == Kind::Delete) {
+        if let Some(child) = unread_below(cx, ch.c, ch.name).first() {
+            unread.insert((ch.c.name, ch.name.to_string()), child);
+        }
+    }
     let deletes = changes.iter().enumerate();
     for (index, ch) in deletes.filter(|(_, ch)| ch.kind == Kind::Delete) {
         if two_of_a_name(cx.listings, api, ch)? {
@@ -153,34 +169,28 @@ fn staying<'r>(
             .iter()
             .filter(|ch| std::ptr::eq(ch.c, c) && ch.kind == Kind::Delete)
         {
-            let by_parent = c.within.is_some_and(|w| {
-                ch.current.and_then(|v| c.parent_of(v)).is_some_and(|p| {
-                    staying.contains(&(w.parent, p)) || cx.locked[w.parent].contains(p)
-                })
-            });
-            let by_view = c
-                .links
-                .view_of
-                .is_some_and(|of| staying.contains(&(of, ch.name)));
+            let parent = c
+                .within
+                .and_then(|w| Some((w.parent, ch.current.and_then(|v| c.parent_of(v))?)));
+            let by_parent = parent
+                .is_some_and(|(of, p)| staying.contains(&(of, p)) || cx.locked[of].contains(p));
+            let view = c.links.view_of.map(|of| (of, ch.name));
+            let by_view = view.is_some_and(|of| staying.contains(&of));
             if by_parent || by_view {
                 staying.insert((c.name, ch.name));
             }
+            // What stays with an object that an unread listing keeps in
+            // place stays for that listing too.
+            let with = [parent, view].into_iter().flatten();
+            let why = with
+                .filter_map(|(of, name)| unread.get(&(of, name.to_string())).copied())
+                .next();
+            if let Some(why) = why {
+                unread.insert((c.name, ch.name.to_string()), why);
+            }
         }
     }
-    Ok((staying, named_twice))
-}
-
-/// True for the delete of one half of a pair that the comparison took
-/// apart (`diff::apart_by_standing`) while the plan does not create the
-/// other half: the tenant's object keeps its name until the snapshot's
-/// object of that name is written.
-fn namesake_not_created(
-    ch: &TenantChange,
-    wanted: &BTreeSet<(&'static str, String)>,
-    made: &BTreeSet<(&'static str, String)>,
-) -> bool {
-    let key = (ch.c.name, ch.name.to_string());
-    ch.c.plan.standing.is_some() && wanted.contains(&key) && !made.contains(&key)
+    Ok((staying, named_twice, unread))
 }
 
 /// Plans the deletes of one collection in name order, and notes what the
@@ -334,6 +344,23 @@ fn delete_steps<'r>(
         ));
         return Err(Stop::Skip);
     }
+    if let Some(not_listed) = found.not_listed {
+        // One listing that the API refused never fails the plan: what
+        // such an object names stays with it.
+        st.notes.push(format!(
+            "{label}: in the tenant and not in {}; still named by {}, which this plan leaves \
+             alone because {} did not list `{not_listed}` for every object it belongs to (the \
+             API refused that listing, which may be a passing failure), so it is left alone \
+             too; run the import again",
+            cx.snap.shown(),
+            shown(&found.left_unread),
+            live.shown()
+        ));
+        del.staying.insert((c.name, change.name));
+        del.unread
+            .insert((c.name, change.name.to_string()), not_listed);
+        return Err(Stop::Skip);
+    }
     if !found.revisions_naming.is_empty() {
         st.notes.push(format!(
             "{label}: still named by {}; the API keeps every revision of an object and \
@@ -478,11 +505,7 @@ fn left_alone<'r>(
         st.notes.push(unaddressable(label, c));
         return Err(Stop::Skip);
     }
-    let key = (c.name, change.name.to_string());
-    let created =
-        |w: &&TenantChange| w.kind == Kind::Create && key == (w.c.name, w.name.to_string());
-    let twin_left = del.twins.contains(&key) && !st.written.iter().any(created);
-    if twin_left {
+    if del.twins.contains(&(c.name, change.name.to_string())) {
         st.notes.push(format!(
             "{label}: {} holds another {} of this name, which this plan does not create (see \
              its own line), so the one of {} is not deleted either and keeps the name",
@@ -546,6 +569,8 @@ fn referrers(
     let mut revisions_naming: Vec<String> = Vec::new();
     let mut unread: Vec<&'static str> = Vec::new();
     let mut unread_for: Vec<&'static str> = Vec::new();
+    let mut left_unread: Vec<String> = Vec::new();
+    let mut not_listed = None;
     for referrer in api.collections {
         let by_name = referrer.names.iter().any(|(_, to)| *to == c.name);
         let by_id = referrer
@@ -606,6 +631,15 @@ fn referrers(
             if del.deleting.contains(&key) && !del.staying.contains(&key) {
                 continue;
             }
+            // An object that is left alone for a listing the API refused
+            // keeps what it names in place, without a problem.
+            if let Some(why) = del.unread.get(&(referrer.name, name.to_string())) {
+                if names_it(item) || links_it(item) {
+                    left_unread.push(label_of(api, referrer, name));
+                    not_listed.get_or_insert(*why);
+                }
+                continue;
+            }
             // A write that names an object the plan deletes is never
             // planned, so a written referrer no longer names it.
             // The same goes for a write of another view of it.
@@ -647,6 +681,8 @@ fn referrers(
         revisions_naming,
         unread,
         unread_for,
+        left_unread,
+        not_listed,
     })
 }
 

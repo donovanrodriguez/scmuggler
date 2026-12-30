@@ -728,6 +728,10 @@ pub enum OneSided {
     OnlyNamesUnread {
         side: Which,
         collection: &'static str,
+        /// The API, the collection, and the key of the object itself.
+        api: &'static str,
+        of: &'static str,
+        key: String,
     },
 }
 
