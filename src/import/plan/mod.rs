@@ -282,6 +282,9 @@ fn plan_pass(
     for note in std::mem::take(&mut tenant.by_hand) {
         st.quiet.insert(note, crate::import::Quiet::ByHand);
     }
+    for note in std::mem::take(&mut tenant.held) {
+        st.quiet.insert(note, crate::import::Quiet::HeldBack);
+    }
     let cx = Containers::build(&inp, scope.converted, &tenant)?;
     let pass = Pass {
         inp: &inp,
@@ -296,9 +299,7 @@ fn plan_pass(
         notes,
         quiet,
     } = classify(&report, pass);
-    for text in quiet {
-        st.quiet.insert(text, crate::import::Quiet::NotCompared);
-    }
+    st.quiet.extend(quiet);
     st.notes.extend(notes);
     let index = ReportIndex::of(&report);
     let (items, unplanned) =

@@ -179,6 +179,8 @@ fn plan_value(plan: &Plan, planned_at: u64) -> Value {
                 Quiet::NotCompared => "not_compared",
                 Quiet::AlreadyThere => "already_there",
                 Quiet::ByHand => "by_hand",
+                Quiet::HeldBack => "held_back",
+                Quiet::TenantLacks => "tenant_lacks",
             };
             object(vec![
                 ("note", Value::from(note.as_str())),
@@ -641,6 +643,8 @@ pub fn decode(text: &str, key: &[u8]) -> Result<Saved> {
             "not_compared" => Quiet::NotCompared,
             "already_there" => Quiet::AlreadyThere,
             "by_hand" => Quiet::ByHand,
+            "held_back" => Quiet::HeldBack,
+            "tenant_lacks" => Quiet::TenantLacks,
             _ => return bad("an entry of `quiet` has a kind this version does not know"),
         };
         quiet.insert(text_of(entry, "note", what)?, kind);
