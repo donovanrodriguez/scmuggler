@@ -164,8 +164,17 @@ snippets were read for more than their rules it sent 2,086 requests in about
 With two or more jobs, one more connection reads the long listings of a
 tenant-level product whose pages must be asked for one after the other (the
 application catalog of Prisma Access Browser) while the folders and snippets
-are read, so one request more than N can be under way. Nothing is asked
-that the run would not ask anyway, and the result is the same.
+are read, so one request more than N can be under way. The result is the
+same. A run that gets to the tenant-level products sends no request that
+it would not send anyway. For that, the list of licensed products is read
+before the folders, whatever `--jobs` says. A run that fails while it
+reads the folders or snippets has by then sent that request and, with two
+or more jobs, the first requests of such a listing, none of which it
+would have sent had it read everything in order. All of them are reads.
+A request of that connection that is answered with HTTP 429 or a server
+error is repeated there and then asked for again in its turn, so its
+`retrying` lines can be printed twice. It keeps at most 256 pages that the
+run has not come to yet.
 The API's rate limit is not documented; no request was refused for its rate
 in these runs. Lower the number if you see `retrying` lines.
 
