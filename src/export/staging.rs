@@ -480,15 +480,19 @@ pub(super) fn park<'a>(
     Ok(())
 }
 
-/// Moves the staged entries into `out`, the manifest last. A staged
-/// directory whose name `out` still holds is a shared one (`snippets`,
-/// `tenant`), and its entries are moved one by one.
+/// Moves the staged entries into `out`, the manifest last. The entries of
+/// a staged shared directory (`snippets`, `tenant`) that `out` still holds
+/// as a real directory are moved one by one. Anything else in the place of
+/// a staged entry, a link included, fails the move and is never followed.
 pub(super) fn place(staging: &Path, out: &Path, placed: &mut Vec<PathBuf>) -> Result<()> {
     let read = || format!("read {}", staging.display());
+    let real_dir = |path: PathBuf| path.symlink_metadata().is_ok_and(|m| m.is_dir());
     let mut staged = Vec::new();
     for entry in std::fs::read_dir(staging).with_context(read)? {
         let name = PathBuf::from(entry.with_context(read)?.file_name());
-        if out.join(&name).is_dir() && staging.join(&name).is_dir() {
+        let shared =
+            name == Path::new(snapshot::SNIPPETS_DIR) || name == Path::new(snapshot::TENANT_DIR);
+        if shared && real_dir(out.join(&name)) && real_dir(staging.join(&name)) {
             for child in std::fs::read_dir(staging.join(&name)).with_context(read)? {
                 staged.push(name.join(child.with_context(read)?.file_name()));
             }
