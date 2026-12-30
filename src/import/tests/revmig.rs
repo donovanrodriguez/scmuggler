@@ -47,16 +47,14 @@ fn sides_of(theirs: Files, ours: Files) -> ((Snapshot, IdMap), Snapshot) {
 
 /// `note_keys` as the command calls it.
 fn noted(mut plan: Plan, tenant: &(Snapshot, IdMap), snap: &Snapshot) -> Plan {
-    let with_key = keys_in_plan(&plan);
-    let writes = keyed_writes(&plan);
-    note_keys(&mut plan, &|at, body| {
+    note_keys(&mut plan, &|with_key, writes, at, body| {
         let place = (at.collection, at.folder.as_str());
         let arrivals = Arrivals {
             sides: (&tenant.0, snap),
             written: &|home, name| {
                 writes.contains(&(at.collection, home.to_string(), name.to_string()))
             },
-            keys: &with_key,
+            keys: with_key,
         };
         issuer_absent(body, place, &arrivals).unwrap()
     });

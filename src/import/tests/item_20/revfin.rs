@@ -215,3 +215,39 @@ fn revfin_ok_a_key_from_a_file_counts_for_a_copy_from_above_in_a_new_folder() {
         lines(&plan)
     );
 }
+
+/// The case the review named and did not test: the keyless certificate
+/// comes from a snippet that the plan creates and attaches to the new
+/// folder. It arrives as the snapshot has it, without a key, so the rule
+/// of the new folder waits for it.
+#[test]
+fn a_rule_of_a_new_folder_waits_for_a_keyless_certificate_of_a_snippet_the_plan_creates() {
+    let live = base();
+    let mut snap = base();
+    snap.folders.push(("New", "Shared"));
+    let mut definitions = snap.definitions.take().unwrap();
+    definitions.push(custom(52, "fresh"));
+    snap.definitions = Some(definitions);
+    snap.attached.push(("New", vec!["fresh"]));
+    let own = json!({"id": (id(1)), "name": "site", "snippet": "fresh", "public_key": PEM});
+    let copy = json!({"id": (id(1)), "name": "site", "folder": "New", "snippet": "fresh",
+        "public_key": PEM});
+    snap.snippets = vec![("fresh", vec![("certificates", vec![own])])];
+    snap.files.push(("New", "certificates", vec![copy]));
+    snap.files.push(("New", "decryption-rules", vec![rule()]));
+    let (tenant, ids) = live.build("tenant:lab", "tsg-lab");
+    let (wanted, _) = snap.build("snap", "tsg-src");
+    let plan = plan(&tenant, &wanted, &ids, &live.tree()).unwrap();
+    assert!(
+        lines(&plan).contains(&"create snippet fresh/certificates/site".to_string()),
+        "setup: {:#?}\n{:#?}",
+        lines(&plan),
+        plan.notes
+    );
+    assert!(
+        !lines(&plan).contains(&RULE.to_string()),
+        "{:#?}\n{:#?}",
+        lines(&plan),
+        plan.notes
+    );
+}
