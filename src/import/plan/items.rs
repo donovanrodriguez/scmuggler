@@ -1508,7 +1508,12 @@ impl<'c, 'a, 'r> ItemPlanner<'c, 'a, 'r> {
             ));
             return None;
         }
-        if only_unseen_secrets_differ(&old, &new, c.secret.paths) {
+        if snapshot::differ_at_most_in_unseen_secrets(
+            &old,
+            &new,
+            c.secret.paths,
+            snapshot::Unseen::OnFirst,
+        ) {
             let note = format!(
                 "{label}: differs at most in a secret the tenant does not give out, so \
                  whether the secret changed cannot be seen; not planned (to change the \
@@ -2085,25 +2090,4 @@ fn not_compared_texts<'s>(item: &Item, shown: &dyn Fn(&Which) -> &'s str) -> Vec
             .collect(),
         _ => diff::shipped_on_one_side(item, shown).into_iter().collect(),
     }
-}
-
-/// True when `old` and `new` are the same but for secret places where the
-/// tenant's object holds no text that can be compared (the placeholder),
-/// so nothing shows that the two differ.
-fn only_unseen_secrets_differ(old: &Value, new: &Value, secrets: &[&str]) -> bool {
-    let hidden = |v: &Value| {
-        let mut v = v.clone();
-        snapshot::hide_secret_values(&mut v, secrets);
-        v
-    };
-    if secrets.is_empty() || hidden(old) != hidden(new) {
-        return false;
-    }
-    let theirs = snapshot::secret_values(old, secrets);
-    let ours = snapshot::secret_values(new, secrets);
-    theirs.len() == ours.len()
-        && theirs
-            .iter()
-            .zip(&ours)
-            .all(|(t, o)| t == o || t.as_str() == Some(snapshot::SECRET_PLACEHOLDER))
 }

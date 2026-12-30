@@ -1594,21 +1594,7 @@ pub(super) fn differ(place: &Place, a: &Value, b: &Value) -> bool {
     let plain = |v: &Value| snapshot::plain_outside_secrets(v, &[]);
     if plain(a) || plain(b) {
         let secrets = secret_paths(place);
-        let (at_a, at_b) = (
-            snapshot::secret_values(a, secrets),
-            snapshot::secret_values(b, secrets),
-        );
-        let hidden = |v: &Value| v.as_str() == Some(snapshot::SECRET_PLACEHOLDER);
-        let unknown = |x: &Value, y: &Value| {
-            (hidden(x) && snapshot::plain_text(y).is_some())
-                || (hidden(y) && snapshot::plain_text(x).is_some())
-        };
-        if at_a.len() != at_b.len()
-            || at_a
-                .iter()
-                .zip(&at_b)
-                .any(|(x, y)| x != y && !unknown(x, y))
-        {
+        if snapshot::secrets_seen_to_differ(a, b, secrets, snapshot::Unseen::AgainstPlain) {
             return true;
         }
         let (mut a, mut b) = (a.clone(), b.clone());
