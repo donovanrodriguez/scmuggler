@@ -82,32 +82,110 @@ impl TenantCollection {
             }
         }
         let taken: BTreeSet<String> = by_key.keys().cloned().collect();
+        let mut ranks: Option<Vec<usize>> = None;
         for (key, all) in by_key.iter().filter(|(_, copies)| copies.len() > 1) {
             // Shipped content keeps the plain name.
             let copies = all.iter().filter(|i| !self.is_locked(&raw[**i]));
             let copies: Vec<usize> = copies.copied().collect();
             let plain = usize::from(copies.len() == all.len());
             let id = |v: &Value| v.get(self.id_key).map(Value::to_string);
-            let mut order: Vec<(String, Option<String>, usize)> = copies
+            let mut order: Vec<(String, usize, Option<String>, usize)> = copies
                 .iter()
                 .map(|i| {
                     let shown = seen.map_or(&raw[*i], |seen| &seen[*i]);
                     let text = self.canonical_one(shown.clone()).to_string();
-                    (text, id(&raw[*i]), *i)
+                    (text, 0, id(&raw[*i]), *i)
                 })
                 .collect();
             order.sort();
+            // Copies of one text may still differ in which object of the
+            // collection each of them names, which `seen` does not show.
+            let tied = order.windows(2).any(|pair| pair[0].0 == pair[1].0);
+            if let Some(seen) = seen.filter(|_| tied) {
+                let ranks = ranks.get_or_insert_with(|| self.ranks_by_own_names(raw, seen));
+                order.iter_mut().for_each(|copy| copy.1 = ranks[copy.3]);
+                order.sort();
+            }
             if self.identity.same_name_twice {
                 order.dedup_by(|a, b| a.0 == b.0);
             }
             // An object really named `x (copy 2)` keeps that key.
             let mut free = (2u64..).filter(|n| !taken.contains(&format!("{key} (copy {n})")));
-            for (_, _, i) in order.iter().skip(plain) {
+            for (_, _, _, i) in order.iter().skip(plain) {
                 if let (Some(fields), Some(n)) = (raw[*i].as_object_mut(), free.next()) {
                     fields.insert(COPY.to_string(), Value::from(n));
                 }
             }
         }
+    }
+
+    /// A rank for each object of `raw` that tells apart objects of one name
+    /// and one text in `seen` by what they name of their own collection:
+    /// `seen` is `raw` with the name in the place of every such id, so the
+    /// two differ exactly there. An object that names itself is told from
+    /// one that names another, and then, round by round until nothing new
+    /// is told, objects are told apart by the ranks of what they name. No
+    /// id decides a rank, so the same objects get the same ranks in every
+    /// tenant, and the order of the ranks keeps the order of the texts.
+    /// Objects that are still tied are alike in every such respect.
+    fn ranks_by_own_names(&self, raw: &[Value], seen: &[Value]) -> Vec<usize> {
+        let plain = |v: &Value| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        };
+        let mut by_id: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, item) in raw.iter().enumerate() {
+            if let Some(id) = item.get(self.id_key).and_then(plain) {
+                by_id.entry(id).or_insert(i);
+            }
+        }
+        let named: Vec<Vec<Option<usize>>> = raw
+            .iter()
+            .zip(seen)
+            .map(|(with_ids, with_names)| {
+                let mut ids = Vec::new();
+                swapped(with_ids, with_names, &mut ids);
+                ids.iter().map(|id| by_id.get(id).copied()).collect()
+            })
+            .collect();
+        fn dense<T: Ord>(of: &[T]) -> Vec<usize> {
+            let distinct: BTreeSet<&T> = of.iter().collect();
+            let place: BTreeMap<&T, usize> = distinct.into_iter().zip(0..).collect();
+            of.iter().map(|one| place[one]).collect()
+        }
+        let texts: Vec<(Option<String>, String)> = raw
+            .iter()
+            .zip(seen)
+            .map(|(item, shown)| {
+                let text = self.canonical_one(shown.clone()).to_string();
+                (self.key_without_copy(item), text)
+            })
+            .collect();
+        let mut ranks = dense(&texts);
+        // Each round that tells more splits at least one group, so there
+        // are fewer rounds than objects.
+        for _ in 0..raw.len() {
+            // 0 for the object itself, 1 for an object that is not listed.
+            let told: Vec<(usize, Vec<usize>)> = (0..raw.len())
+                .map(|i| {
+                    let of = |to: &Option<usize>| match to {
+                        Some(to) if *to == i => 0,
+                        Some(to) => ranks[*to] + 2,
+                        None => 1,
+                    };
+                    (ranks[i], named[i].iter().map(of).collect())
+                })
+                .collect();
+            let next = dense(&told);
+            let groups = |ranks: &[usize]| ranks.iter().max().copied();
+            let settled = groups(&next) == groups(&ranks);
+            ranks = next;
+            if settled {
+                break;
+            }
+        }
+        ranks
     }
 
     fn key_without_copy(&self, v: &Value) -> Option<String> {
@@ -397,5 +475,40 @@ impl TenantCollection {
             }
         }
         item
+    }
+}
+
+/// The ids `with_ids` holds where `with_names`, the same value with names
+/// in the place of some ids, holds something else, in the order of the
+/// values. A text of several ids with commas between gives each of them.
+fn swapped(with_ids: &Value, with_names: &Value, found: &mut Vec<String>) {
+    match (with_ids, with_names) {
+        (Value::Object(ids), Value::Object(names)) => {
+            for (key, id) in ids {
+                if let Some(name) = names.get(key) {
+                    swapped(id, name, found);
+                }
+            }
+        }
+        (Value::Array(ids), Value::Array(names)) if ids.len() == names.len() => {
+            for (id, name) in ids.iter().zip(names) {
+                swapped(id, name, found);
+            }
+        }
+        (id, name) if id == name => {}
+        (Value::String(ids), Value::String(names)) => {
+            let parts =
+                |s: &str| -> Vec<String> { s.split(',').map(|p| p.trim().to_string()).collect() };
+            let (ids, names) = (parts(ids), parts(names));
+            match ids.len() == names.len() {
+                true => {
+                    let differ = ids.into_iter().zip(names).filter(|(id, name)| id != name);
+                    found.extend(differ.map(|(id, _)| id));
+                }
+                false => found.push(ids.join(",")),
+            }
+        }
+        (Value::Number(id), _) => found.push(id.to_string()),
+        _ => {}
     }
 }

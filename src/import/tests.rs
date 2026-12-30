@@ -34249,3 +34249,6 @@ mod revset;
 
 /// What a side did not read below a parent, second part.
 mod unread2;
+
+/// Copies of one name that name each other.
+mod copies2;
